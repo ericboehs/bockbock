@@ -551,6 +551,53 @@ fn completed(p: &Pair) -> String {
         .unwrap()[..8]
         .into()
 }
+fn publish_race(existing: bool) {
+    let p = Pair::new();
+    let opts = ["--bring", "out"];
+    p.put(".gitignore", "out\n");
+    if existing {
+        check(&mut p.run(&opts, "echo old >out"), 0);
+    }
+    let gate = p.local.root.join("gate");
+    let lock = fs::File::create(&gate).unwrap();
+    lock.lock().unwrap();
+    let mut job = p
+        .run(&opts, "echo new >out")
+        .env("BOCK_TEST_PUBLISH_GATE", gate)
+        .spawn()
+        .unwrap();
+    until(|| {
+        fs::read_dir(&p.repo).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with(".bock-") && e.path().join("ready").exists()
+        })
+    });
+    if existing {
+        fs::rename(p.repo.join("out"), p.local.root.join("saved")).unwrap();
+    }
+    p.put("out", "mine");
+    drop(lock);
+    let code = job.wait().unwrap().code();
+    assert_eq!(read(p.repo.join("out")), "mine");
+    assert_eq!(code, Some(76));
+}
+#[test]
+fn race_vacant() {
+    publish_race(false)
+}
+#[test]
+fn race_exchange() {
+    publish_race(true)
+}
+#[test]
+fn rollback_database() {
+    let p = Pair::new();
+    p.put(".gitignore", "out\n");
+    let opts = ["--bring", "out"];
+    check(&mut p.run(&opts, "mkdir out; echo old >out/file"), 0);
+    fs::create_dir(p.local.state.join("brought.tmp")).unwrap();
+    check(&mut p.run(&opts, "echo new >out"), 76);
+    assert_eq!(read(p.repo.join("out/file")), "old\n");
+}
 #[test]
 fn newer_nested_result() {
     let p = Pair::new();

@@ -532,7 +532,7 @@ pub fn publish(
     s: &Store,
     dest: &Destination,
     path: &str,
-    stage: Option<(&File, &File)>,
+    stage: Option<(&File, &File, &str, &mut bool)>,
 ) -> Result<()> {
     use std::time::SystemTime;
     let _lock = s.lock()?;
@@ -548,45 +548,93 @@ pub fn publish(
     }) {
         return Err(format!("{path}: newer results already brought").into());
     }
-    let identity = || {
-        target
-            .symlink_metadata()
+    let identity = |p: &Path| {
+        p.symlink_metadata()
             .map(|m| (m.dev(), m.ino(), m.created().ok()))
     };
-    let exists = match identity() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        r => {
-            let id = r?;
-            match map.get(&target) {
-                Some((saved, _)) if *saved == id => true,
-                _ => return Err(format!(
-                    "{path} exists and wasn't brought by bock; move it away or name another path"
-                )
-                .into()),
-            }
+    let old = match identity(&target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Ok(id) if map.get(&target).is_some_and(|v| v.0 == id) => Some(id),
+        Ok(_) => {
+            return Err(format!(
+                "{path} exists and wasn't brought by bock; move it away or name another path"
+            )
+            .into());
         }
+        Err(e) => return Err(e.into()),
     };
-    if let Some((d, tmp)) = stage {
-        let n = split(path).1;
-        if !exists {
-            renameat(tmp, "new", d, n)?
-        } else {
-            match renameat_with(tmp, "new", d, n, RenameFlags::EXCHANGE) {
-                Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => {
-                    renameat(d, n, tmp, "old")?;
-                    if let Err(e) = renameat(tmp, "new", d, n) {
-                        renameat(tmp, "old", d, n)?;
-                        return Err(e.into());
+    let Some((d, tmp, name, keep)) = stage else {
+        if before != map.len() {
+            store::save(&db, &map)?
+        }
+        return Ok(());
+    };
+    let dir = target.with_file_name(name);
+    let new = identity(&dir.join("new"))?;
+    let n = split(path).1;
+    let exchange = || renameat_with(tmp, "new", d, n, RenameFlags::EXCHANGE);
+    let place = |from: &str| match renameat_with(tmp, from, d, n, RenameFlags::NOREPLACE) {
+        Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => renameat(tmp, from, d, n),
+        other => other,
+    };
+    if std::env::var_os("BOCK_TEST_PUBLISH_GATE").is_some() {
+        mkdirat(tmp, "ready", Mode::RWXU)?;
+        crate::folders::gate("BOCK_TEST_PUBLISH_GATE")?;
+    }
+    let mut exchanged = false;
+    let mut installed = false;
+    let commit = (|| -> Result<()> {
+        if old.is_some() {
+            match exchange() {
+                Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => renameat(d, n, tmp, "old")?,
+                other => {
+                    other?;
+                    exchanged = true;
+                }
+            }
+            *keep = true;
+        }
+        if !exchanged {
+            place("new")?;
+        }
+        installed = true;
+        if let Some(expected) = old
+            && identity(&dir.join(if exchanged { "new" } else { "old" }))? != expected
+        {
+            return Err("result changed during publication".into());
+        }
+        map.insert(target.clone(), (new, dest.called));
+        store::save(&db, &map)
+    })();
+    if let Err(e) = commit {
+        if installed || *keep {
+            let rollback = (|| -> Result<()> {
+                if exchanged {
+                    exchange()?
+                } else {
+                    if installed {
+                        renameat(d, n, tmp, "new")?
+                    }
+                    if old.is_some() {
+                        place("old")?
                     }
                 }
-                other => other?,
+                if identity(&dir.join("new"))? != new {
+                    return Err("unexpected replacement".into());
+                }
+                Ok(())
+            })();
+            if let Err(r) = rollback {
+                *keep = true;
+                return Err(
+                    format!("{e}; rollback failed: {r}; preserved {}", dir.display()).into(),
+                );
             }
         }
-        map.insert(target.clone(), (identity()?, dest.called));
+        *keep = false;
+        return Err(e);
     }
-    if stage.is_some() || before != map.len() {
-        store::save(&db, &map)?
-    }
+    *keep = false;
     Ok(())
 }
 pub fn checkout(path: &Path) -> Result<(File, (u64, u64))> {
@@ -617,13 +665,14 @@ pub fn install(dest: &Destination, list: &List, cache: &Path) -> Result<()> {
         let tmp = format!(".bock-{}", random()?);
         mkdirat(&d, tmp.as_str(), Mode::RWXU)?;
         let stage = open(&d, &tmp, OFlags::DIRECTORY)?;
+        let mut keep = false;
         let result = (|| -> Result<()> {
             for (p, k) in list.iter().filter(|(p, _)| below(p, path)) {
                 apply(&stage, &format!("new{}", &p[path.len()..]), k, cache, mask)?
             }
-            publish(&s, dest, path, Some((&d, &stage)))
+            publish(&s, dest, path, Some((&d, &stage, &tmp, &mut keep)))
         })();
-        if kind(&stage, "old") == Err(Errno::NOENT) || result.is_ok() {
+        if !keep {
             remove(&d, tmp.as_str())?;
         }
         result?;
