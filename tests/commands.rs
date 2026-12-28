@@ -1,0 +1,150 @@
+mod common;
+use common::*;
+use std::{fs, os::unix::fs::symlink, process::Stdio};
+
+#[test]
+fn exits_and_output() {
+    let h = Home::new();
+    for (cmd, code) in [
+        ("echo first; echo last >&2", 0),
+        ("exit 3", 3),
+        ("exit 76", 76),
+        ("kill -TERM $$", 143),
+    ] {
+        let out = h.call(&["run", "--here", "--", "sh", "-c", cmd], code);
+        assert_eq!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap(),
+            format!("bock: command exited ({code})")
+        );
+        if code == 0 {
+            assert_eq!(out.stdout, b"first\nlast\n")
+        }
+    }
+    let mut timed = h.spawn("limited", &["--limit", "1s"], "sleep 12");
+    timed.end(143);
+}
+
+#[test]
+fn full_megabyte() {
+    let h = Home::new();
+    let out = h.call(
+        &["run", "--", "dd", "if=/dev/zero", "bs=1048576", "count=1"],
+        0,
+    );
+    assert!(out.stdout.starts_with(&vec![0; 1048576]));
+}
+
+#[test]
+fn cancel_and_interrupt() {
+    let h = Home::new();
+    let mut first = h.spawn("first", &["--alone"], "echo $$ > first; sleep 20");
+    h.pid("first");
+    let mut second = h.spawn("second", &[], "touch bad");
+    h.find("second");
+    let s = h.status();
+    assert_eq!(s["waiting"][0]["place"], 1);
+    assert!(s["waiting"][0]["why"].as_str().unwrap().contains("alone"));
+    for (kind, job) in [("waiting", &mut second), ("running", &mut first)] {
+        h.call(&["cancel", &s[kind][0]["id"].as_str().unwrap()[..7]], 0);
+        job.end(143);
+    }
+    assert!(!h.root.join("bad").exists());
+    for sig in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+        let name = format!("sig{sig}");
+        let mut r = h.spawn(&name, &[], &format!("echo $$ > {name}; sleep 20"));
+        h.pid(&name);
+        signal(r.child.id() as i32, sig);
+        r.end(143);
+    }
+    let mut r = h.spawn("keeper", &[], "echo $$ > keeper; sleep 20");
+    h.pid("keeper");
+    signal(
+        h.find("keeper")["keeper"].as_i64().unwrap() as i32,
+        libc::SIGTERM,
+    );
+    r.end(143);
+}
+
+#[test]
+fn broken_pipe() {
+    let h = Home::new();
+    let mut c = h
+        .cmd()
+        .args(["run", "--", "sh", "-c", "echo hello; sleep 10"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(c.stdout.take());
+    let o = c.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(143), "{o:?}");
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("panic"));
+}
+
+#[test]
+fn room_and_nesting() {
+    let h = Home::new();
+    h.call(&["run", "--cpu", "7", "--", "touch", "bad"], 2);
+    let out=h.call(&["run","--alone","--","sh","-c",r#"echo "$BOCK_JOB $BOCK_CPU $BOCK_MEM_GB"; "$BIN" run -- sh -c 'echo "$BOCK_JOB $BOCK_CPU $BOCK_MEM_GB"'"#],0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], lines[1]);
+    assert!(lines[0].ends_with(" 3 4"));
+    let out = h
+        .cmd()
+        .env("BOCK_JOB", &lines[0][..8])
+        .args(["run", "--", "sh", "-c", "echo $BOCK_JOB"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_ne!(out.stdout.trim_ascii(), &lines[0].as_bytes()[..8]);
+    let mut a = h.spawn("a", &["--alone"], "echo $$ > ready; sleep 15");
+    h.pid("ready");
+    let mut b = h.spawn("b", &["--cpu", "6"], "touch bad");
+    h.find("b");
+    h.room(2, 2);
+    b.end(2);
+    assert_eq!(h.status()["running"][0]["what"], "a");
+    signal(a.child.id() as i32, libc::SIGINT);
+    a.end(143);
+    assert!(!h.root.join("bad").exists());
+}
+
+#[test]
+fn reject_invalid_state_and_options() {
+    let h = Home::new();
+    for args in [
+        &["run", "--on", "studio", "--", "true"][..],
+        &["run", "--now", "--night", "--", "true"],
+        &["wait"],
+        &["status", "--bad"],
+        &["run", "--", ""],
+        &["run", "test"],
+    ] {
+        h.call(args, 2);
+    }
+    h.call(&["--help"], 0);
+    h.call(&["--version"], 0);
+    let q = h.state.join("queue.json");
+    for bad in ["{", r#"{"version":2,"jobs":[],"counter":0,"turns":{}}"#] {
+        write(&q, bad);
+        h.call(&["run", "--", "true"], 76);
+        assert_eq!(fs::read_to_string(&q).unwrap(), bad);
+    }
+    fs::remove_file(&q).unwrap();
+    private(&h.state, 0o755);
+    h.call(&["status"], 76);
+    private(&h.state, 0o700);
+    private(&h.state.join("room.toml"), 0o644);
+    h.call(&["status"], 76);
+    private(&h.state.join("room.toml"), 0o600);
+    let link = h.state.join("jobs/abcdef12");
+    symlink(&h.root, &link).unwrap();
+    h.call(&["status"], 76);
+    assert!(link.is_symlink());
+}
