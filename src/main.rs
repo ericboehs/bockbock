@@ -4,6 +4,7 @@ mod process;
 mod queue;
 mod status;
 mod store;
+mod wire;
 
 use std::{
     env,
@@ -15,6 +16,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct Timing {
     lease: Duration,
+    extended: Duration,
+    silence: Duration,
+    retry: Duration,
     patience: Duration,
     look: Duration,
 }
@@ -31,9 +35,15 @@ impl Timing {
         };
         Self {
             lease: ms("BOCK_TEST_LEASE_MS", 120000),
+            extended: ms("BOCK_TEST_EXTENDED_MS", 900000),
+            silence: ms("BOCK_TEST_SILENCE_MS", 45000),
+            retry: ms("BOCK_TEST_RETRY_MS", 1000),
             patience: ms("BOCK_TEST_PATIENCE_MS", 10000),
             look: ms("BOCK_TEST_LOOK_MS", 1000),
         }
+    }
+    fn beat(&self) -> Duration {
+        (self.lease / 8).min(self.silence / 3)
     }
     fn tick(&self) -> Duration {
         self.look.min(Duration::from_millis(50))
@@ -52,13 +62,50 @@ fn dispatch() -> Result<Option<Outcome>> {
     match (action.as_str(), rest.as_slice()) {
         ("--help" | "-h", []) => writeln!(
             io::stdout(),
-            "run [--here] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json]\ncancel ID\n--help | --version"
+            "run [--here | --on NAME] [--for DURATION] [--env NAME] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json] [--on NAME]\nwait [--for DURATION] ID\ncancel ID\n--help | --version"
         )?,
         ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
-        ("status", []) => status::show(&Store::open()?, false)?,
-        ("status", [flag]) if flag == "--json" => status::show(&Store::open()?, true)?,
-        ("cancel", [id]) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            status::cancel(&Store::open()?, id)?
+        ("far", []) => wire::far(mask)?,
+        ("status", _) => {
+            let flags: Vec<_> = rest.iter().map(String::as_str).collect();
+            let (json, on) = match flags.as_slice() {
+                [] => (false, None),
+                ["--json"] => (true, None),
+                ["--on", host] => (false, Some(*host)),
+                ["--json", "--on", host] | ["--on", host, "--json"] => (true, Some(*host)),
+                _ => return Err("invalid status option".into()),
+            };
+            if let Some(host) = on {
+                let mut req = caller::Request {
+                    status: Some(json),
+                    ..Default::default()
+                };
+                let end = wire::remote(host, &mut req, None)?;
+                return Ok((end.code != 0).then_some(end));
+            } else {
+                status::show(&Store::open()?, json, &mut io::stdout().lock())?
+            }
+        }
+        ("wait", args) => {
+            let (id, budget) = match args {
+                [id] => (id, None),
+                [flag, d, id] if flag == "--for" => (id, Some(caller::duration(d)?)),
+                _ => return Err("expected wait [--for DURATION] ID".into()),
+            };
+            return Ok(Some(
+                caller::resume(id, false, budget)
+                    .unwrap_or_else(|e| Outcome::new(76, &e.to_string())),
+            ));
+        }
+        ("cancel", [id]) => {
+            let end = caller::resume(id, true, None)?;
+            if end.code != 0 {
+                return Ok(Some(end));
+            }
+            if end.reason.ends_with("already over") {
+                let reason = end.reason.replace(char::is_control, " ");
+                writeln!(io::stderr(), "bock: {reason}")?
+            }
         }
         ("run", _) => {
             let opts = caller::parse(rest)?;
@@ -70,6 +117,8 @@ fn dispatch() -> Result<Option<Outcome>> {
 }
 
 fn main() {
+    // SAFETY: restore normal child reaping before any fork or spawn.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let end = match dispatch() {
         Ok(None) => return,
         Ok(Some(o)) => o,
@@ -78,12 +127,8 @@ fn main() {
     if !process::CANCEL.load(std::sync::atomic::Ordering::Relaxed)
         || process::writable(2, Duration::from_millis(100))
     {
-        let _ = writeln!(
-            io::stderr(),
-            "bock: {} ({})",
-            end.reason.replace(char::is_control, " "),
-            end.code
-        );
+        let reason = end.reason.replace(char::is_control, " ");
+        let _ = writeln!(io::stderr(), "bock: {reason} ({})", end.code);
     }
     std::process::exit(end.code.into());
 }

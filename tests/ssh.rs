@@ -1,0 +1,859 @@
+mod common;
+use common::*;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant, SystemTime},
+};
+
+struct Pair {
+    local: Home,
+    far: Home,
+}
+impl Pair {
+    fn new() -> Self {
+        let p = Self {
+            local: Home::new(),
+            far: Home::new(),
+        };
+        p.far.room(10, 12);
+        let ssh = p.local.root.join("ssh");
+        write(
+            &ssh,
+            r##"#!/bin/sh
+set -eu
+test "$*" = '-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- studio exec ~/.local/bin/bock far' || exit 255
+export HOME="$FAR" BOCK_HOME="$FAR/state"
+unset MESSAGE BOCK_JOB
+echo $$ >> "$FAR/connections"
+case ${MODE:-} in
+  ignored) export BOCK_TEST_FAR_HELPER=1; exec "$TEST_EXE" --nocapture --exact far_reaps_with_ignored_sigchld;;
+  slow) exec sleep 10;;
+  banner) echo welcome; echo greeting;;
+  version) echo '{"bock":2}'; exit 0;;
+  fail) echo 'no route' >&2; exit 255;;
+  pending)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        echo '{"bock":1}'
+        read -r request
+        printf '%s\n' "$request" > "$FAR/request"
+        touch "$FAR/sent"
+        while ! test -f "$FAR/go"; do sleep .05; done
+        exit 0
+    fi;;
+  first|blind|junk|down)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        echo '{"bock":1}'
+        read -r request
+        if test "$MODE" = blind; then
+            printf '%s\n' "$request" | "$BIN" far >/dev/null
+            i=0
+            while ! test -s "$FAR/count" && test "$i" -lt 60; do
+                sleep .02
+                i=$((i+1))
+            done
+            test ! -s "$FAR/count" || touch "$FAR/ran-before-retry"
+        fi
+        test "$MODE" != junk || echo 'not a frame'
+        exit 0
+    fi
+    test "$MODE" != down || exit 255;;
+  controls) echo '{"bock":1}'; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
+esac
+exec "$BIN" far
+"##,
+        );
+        private(&ssh, 0o700);
+        p
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = self.local.cmd();
+        c.env("BOCK_SSH", self.local.root.join("ssh"))
+            .env("FAR", &self.far.root)
+            .env("BOCK_TEST_RETRY_MS", "70")
+            .env("BOCK_TEST_SILENCE_MS", "2000")
+            .env("BOCK_TEST_LEASE_MS", "5000")
+            .env("BOCK_TEST_EXTENDED_MS", "18000")
+            .args(args);
+        c
+    }
+    fn run(&self, script: &str) -> Command {
+        self.cmd(&["run", "--on", "studio", "--", "sh", "-c", script])
+    }
+    fn connections(&self) -> Vec<i32> {
+        fs::read_to_string(self.far.root.join("connections"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    }
+    fn ssh(&self) -> i32 {
+        until(|| !self.connections().is_empty());
+        self.connections()[0]
+    }
+    fn dir(&self) -> std::path::PathBuf {
+        self.far
+            .state
+            .join("jobs")
+            .join(self.far.find("sh")["id"].as_str().unwrap())
+    }
+    fn release(&self) {
+        write(&self.far.root.join("go"), "")
+    }
+}
+struct Running(Option<Child>);
+impl Running {
+    fn start(cmd: &mut Command) -> Self {
+        Self(Some(
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ))
+    }
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+    fn end(mut self, code: i32) -> Output {
+        check(self.0.take().unwrap().wait_with_output().unwrap(), code)
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+fn check(o: Output, code: i32) -> Output {
+    assert_eq!(
+        o.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    o
+}
+fn call(cmd: &mut Command, code: i32) -> Output {
+    check(cmd.output().unwrap(), code)
+}
+fn says(o: &Output, s: &str) {
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains(s), "{err}");
+}
+fn elapsed(ms: u64) {
+    let start = Instant::now();
+    until(|| start.elapsed() >= Duration::from_millis(ms))
+}
+const GATE: &str =
+    "echo $$ > ready; printf first; while ! test -f go; do sleep .05; done; printf last";
+
+#[test]
+fn far_reaps_with_ignored_sigchld() {
+    if std::env::var_os("BOCK_TEST_FAR_HELPER").is_some() {
+        use std::os::unix::process::CommandExt;
+        println!(); // Terminate the test harness banner before the hello.
+        // SAFETY: this dedicated ssh helper replaces itself immediately.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        panic!("{}", Command::new(BIN).arg("far").exec());
+    }
+    let p = Pair::new();
+    let mut cmd = p.run("exit 3");
+    cmd.env("MODE", "ignored")
+        .env("TEST_EXE", std::env::current_exe().unwrap());
+    says(&call(&mut cmd, 3), "command exited");
+    assert_eq!(p.connections().len(), 1);
+}
+#[test]
+fn stream_and_codes() {
+    let p = Pair::new();
+    let o=call(&mut p.run("if read x; then exit 4; fi; printf a; dd if=/dev/zero bs=1048576 count=1 2>/dev/null; printf b >&2; printf %s,$BOCK_MEM_GB $BOCK_CPU"),0);
+    assert_eq!(o.stdout.len(), 1048581);
+    assert_eq!(o.stdout[0], b'a');
+    assert!(o.stdout[1..1048577].iter().all(|n| *n == 0));
+    assert_eq!(&o.stdout[1048577..], b"b5,6");
+    call(&mut p.run("exit 3"), 3);
+    call(&mut p.run("kill -TERM $$"), 143);
+    call(
+        &mut p.cmd(&["run", "--on", "studio", "--", "./missing"]),
+        127,
+    );
+    call(
+        &mut p.cmd(&["run", "--on", "studio", "--cpu", "11", "--", "true"]),
+        2,
+    );
+}
+
+#[test]
+fn cut_waiting_running_and_finished() {
+    for stage in ["waiting", "running", "finished"] {
+        let p = Pair::new();
+        let mut blocker = (stage == "waiting").then(|| {
+            p.far
+                .spawn("blocker", &["--alone"], "echo $$ > held; exec sleep 60")
+        });
+        if blocker.is_some() {
+            p.far.pid("held");
+        }
+        let mut run = Running::start(&mut p.run(&format!("echo once >> count; {GATE}")));
+        let dir = p.dir();
+        let mut prefix = vec![];
+        if stage != "waiting" {
+            prefix.resize(5, 0);
+            run.child()
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut prefix)
+                .unwrap();
+        }
+        let stopped = Stopped::new(p.ssh());
+        if stage == "finished" {
+            p.release();
+            until(|| dir.join("result.json").exists());
+        }
+        stopped.kill();
+        if let Some(ref mut b) = blocker {
+            signal(b.child.id() as i32, libc::SIGTERM);
+            b.end(143);
+        }
+        p.release();
+        prefix.extend(run.end(0).stdout);
+        assert!(p.connections().len() >= 2);
+        assert_eq!(prefix, b"firstlast");
+        assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+    }
+}
+#[test]
+fn cut_before_answer() {
+    for mode in ["first", "blind"] {
+        let p = Pair::new();
+        let o = call(p.run("echo once >> count; printf ok").env("MODE", mode), 0);
+        assert_eq!(o.stdout, b"ok");
+        if mode == "blind" {
+            assert!(p.far.root.join("ran-before-retry").exists());
+        }
+        assert_eq!(p.connections().len(), 2);
+        assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+    }
+}
+#[test]
+fn retry_refusal_is_uncertain() {
+    let p = Pair::new();
+    let mut first = far_request(&p);
+    let stopped = Stopped::new(first.child().id() as i32);
+    let mut r = Running::start(
+        p.run("echo once >> count")
+            .env("MODE", "pending")
+            .env("BOCK_TEST_SILENCE_MS", "30000"),
+    );
+    until(|| p.far.root.join("sent").exists());
+    // Deliver the submission to a separate far process that survives the disconnect.
+    let request = fs::read(p.far.root.join("request")).unwrap();
+    first
+        .child()
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&request)
+        .unwrap();
+    write(&p.far.state.join("room.toml"), "cpu =");
+    p.release();
+    let out = r.0.take().unwrap().wait_with_output().unwrap();
+    p.far.room(10, 12);
+    drop(stopped);
+    first.end(0);
+    until(|| p.far.root.join("count").exists() && p.far.empty());
+    assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+    says(&check(out, 76), "room.toml");
+    let p = Pair::new();
+    says(
+        &call(p.run("exit 2").env("MODE", "first"), 2),
+        "command exited",
+    );
+    assert_eq!(p.connections().len(), 2);
+}
+#[test]
+fn local_follow_after_cleanup() {
+    let p = Pair::new();
+    let h = &p.local;
+    let mut r = Running::start(
+        h.cmd()
+            .args(["run", "--", "sh", "-c", GATE])
+            .env("BOCK_TEST_LEASE_MS", "30000"),
+    );
+    r.child()
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut [0; 5])
+        .unwrap();
+    let stopped = Stopped::new(r.child().id() as i32);
+    let dir = h
+        .state
+        .join("jobs")
+        .join(h.find("sh")["id"].as_str().unwrap());
+    write(&h.root.join("go"), "");
+    until(|| dir.join("result.json").exists() && h.empty());
+    fs::File::open(&dir)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(90000))
+        .unwrap();
+    h.call(&["status"], 0);
+    assert!(!dir.exists());
+    drop(stopped);
+    r.end(76);
+}
+#[test]
+fn disconnect_is_not_cancel() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        let p = Pair::new();
+        let r = Running::start(&mut p.run(GATE));
+        p.far.pid("ready");
+        signal(p.ssh(), sig);
+        until(|| p.connections().len() > 1);
+        p.release();
+        assert_eq!(r.end(0).stdout, b"firstlast");
+    }
+}
+
+fn far_request(p: &Pair) -> Running {
+    let mut cmd = p.far.cmd();
+    let mut r = Running::start(
+        cmd.env("HOME", &p.far.root)
+            .arg("far")
+            .stdin(Stdio::piped()),
+    );
+    let mut hello = String::new();
+    BufReader::new(r.child().stdout.as_mut().unwrap())
+        .read_line(&mut hello)
+        .unwrap();
+    assert_eq!(hello, "{\"bock\":1}\n");
+    r
+}
+fn submit(r: &mut Running, id: &str, cmd: &str) {
+    let request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["sh","-c",cmd],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
+    writeln!(r.child().stdin.as_mut().unwrap(), "{request}").unwrap();
+}
+fn answer(mut r: Running, code: i32) {
+    let mut data = String::new();
+    r.child()
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut data)
+        .unwrap();
+    r.end(0);
+    let end: Value = serde_json::from_str(data.lines().last().unwrap()).unwrap();
+    assert_eq!(end["end"]["code"], code, "{data}");
+}
+#[test]
+fn concurrent_replay() {
+    let p = Pair::new();
+    for i in 0..20 {
+        let id = format!("{i:08x}");
+        let cmd = format!("echo {i} >> count");
+        let mut a = far_request(&p);
+        let mut b = far_request(&p);
+        submit(&mut a, &id, &cmd);
+        submit(&mut b, &id, &cmd);
+        answer(a, 0);
+        answer(b, 0);
+        let mut again = far_request(&p);
+        submit(&mut again, &id, &cmd);
+        answer(again, 0);
+        let mut bad = far_request(&p);
+        submit(&mut bad, &id, "echo bad >> count");
+        answer(bad, 76);
+        assert_eq!(
+            fs::read_to_string(p.far.root.join("count"))
+                .unwrap()
+                .lines()
+                .count(),
+            i + 1
+        );
+    }
+}
+#[test]
+fn eof_is_only_lease_loss() {
+    let p = Pair::new();
+    let mut r = far_request(&p);
+    submit(&mut r, "ab12ab12", "echo $$ > ready; exec sleep 60");
+    let pid = p.far.pid("ready");
+    let dir = p.far.state.join("jobs/ab12ab12");
+    drop(r.child().stdin.take());
+    until(|| r.child().try_wait().unwrap().is_some());
+    assert!(!dir.join("cancel").exists());
+    until(|| p.far.empty());
+    assert!(!live(pid));
+    assert!(
+        fs::read_to_string(dir.join("result.json"))
+            .unwrap()
+            .contains("caller gone")
+    );
+}
+#[test]
+fn killed_or_interrupted() {
+    for kill in [true, false] {
+        let p = Pair::new();
+        let mut r = Running::start(&mut p.run("printf again; echo $$ > ready; exec sleep 60"));
+        let pid = p.far.pid("ready");
+        let ssh = p.ssh();
+        let dir = p.dir();
+        if kill {
+            r.child()
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut [0; 5])
+                .unwrap();
+            r.child().kill().unwrap();
+            r.child().wait().unwrap();
+            until(|| p.far.empty());
+            let id = dir.file_name().unwrap().to_str().unwrap();
+            let o = call(&mut p.cmd(&["wait", id]), 143);
+            says(&o, "caller gone");
+            assert_eq!(o.stdout, b"again");
+        } else {
+            signal(r.child().id() as i32, libc::SIGINT);
+            says(&r.end(143), "cancelled");
+        }
+        until(|| !live(ssh));
+        assert!(!live(pid));
+        assert!(p.far.empty());
+    }
+}
+#[test]
+fn silent_peer() {
+    let p = Pair::new();
+    let mut r = Running::start(p.run(GATE).env("BOCK_TEST_LEASE_MS", "4500"));
+    p.far.pid("ready");
+    let stopped = Stopped::new(p.ssh());
+    until(|| p.connections().len() > 1 || r.child().try_wait().unwrap().is_some());
+    if !live(p.ssh()) {
+        std::mem::forget(stopped);
+    } else {
+        drop(stopped)
+    }
+    p.release();
+    assert_eq!(r.end(0).stdout, b"firstlast");
+    assert_eq!(p.connections().len(), 2);
+}
+#[test]
+fn stalled_stdout() {
+    let p = Pair::new();
+    let r=Running::start(p.run("dd if=/dev/zero bs=1048576 count=3 2>/dev/null; echo $$ > ready; while ! test -f go; do sleep .05; done").env("BOCK_TEST_LEASE_MS","1600"));
+    let pid = p.far.pid("ready");
+    elapsed(2600);
+    let alive = live(pid);
+    p.release();
+    assert_eq!(r.end(0).stdout.len(), 3145728);
+    assert!(alive);
+    assert_eq!(p.connections().len(), 1);
+}
+#[test]
+fn handshake_and_frames() {
+    for (mode, code, count) in [
+        ("banner", 0, 1),
+        ("fail", 2, 1),
+        ("version", 2, 1),
+        ("junk", 0, 2),
+        ("controls", 3, 1),
+    ] {
+        let p = Pair::new();
+        let o = call(p.run("true").env("MODE", mode), code);
+        if mode == "fail" {
+            says(&o, "no route")
+        }
+        if mode == "controls" {
+            assert!(!o.stderr.contains(&27));
+        }
+        assert_eq!(p.connections().len(), count);
+    }
+}
+#[test]
+fn restart() {
+    let p = Pair::new();
+    let mut a = Running::start(&mut p.cmd(&[
+        "run",
+        "--on",
+        "studio",
+        "--alone",
+        "--what",
+        "one",
+        "--",
+        "sh",
+        "-c",
+        "echo once >> count; echo $$ > ready; exec sleep 60",
+    ]));
+    let pid = p.far.pid("ready");
+    let b = Running::start(&mut p.run("echo twice >> count"));
+    p.far.find("sh");
+    let peers: Vec<_> = p.connections().into_iter().map(Stopped::new).collect();
+    let mut q = p.far.queue();
+    for entry in q["jobs"].as_array_mut().unwrap() {
+        let keeper = Stopped::new(entry["keeper"].as_i64().unwrap() as i32);
+        if let Some(guard) = entry["guard"]["pid"].as_i64() {
+            let guard = Stopped::new(guard as i32);
+            signal(pid, libc::SIGKILL);
+            guard.kill();
+        }
+        keeper.kill();
+        entry["boot"] = json!("before");
+    }
+    write(&p.far.state.join("queue.json"), &q.to_string());
+    for peer in peers {
+        peer.kill()
+    }
+    until(|| a.child().try_wait().unwrap().is_some());
+    says(&a.end(76), "lost, it may have done part of its work");
+    says(&b.end(76), "never started, safe to run again");
+    assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+}
+fn number(o: &Output) -> &str {
+    std::str::from_utf8(&o.stderr)
+        .unwrap()
+        .split("bock wait --for ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+}
+#[test]
+fn budget_and_resume() {
+    for (far, queued) in [(false, false), (true, false), (true, true)] {
+        let p = Pair::new();
+        let h = if far { &p.far } else { &p.local };
+        let mut blocker =
+            queued.then(|| h.spawn("block", &["--alone"], "echo $$ > held; exec sleep 60"));
+        if queued {
+            h.pid("held");
+        }
+        let mut cmd = p.cmd(&["run", "--for", "2s"]);
+        cmd.env("BOCK_TEST_LEASE_MS", "1600");
+        if far {
+            cmd.args(["--on", "studio"]);
+        }
+        let o = call(cmd.args(["--", "sh", "-c", GATE]), 75);
+        let id = number(&o);
+        let lease = h.state.join("jobs").join(id).join("lease");
+        elapsed(2100);
+        assert!(!lease.parent().unwrap().join("result.json").exists());
+        assert_eq!(h.find("sh")["id"], id);
+        let w = Running::start(&mut p.cmd(&["wait", &id[..7]]));
+        assert_eq!(fs::metadata(&lease).unwrap().len(), 1);
+        if let Some(ref mut b) = blocker {
+            signal(b.child.id() as i32, libc::SIGTERM);
+            b.end(143);
+        }
+        h.pid("ready");
+        write(&h.root.join("go"), "");
+        let mut all = o.stdout.clone();
+        all.extend(w.end(0).stdout);
+        assert_eq!(all, b"firstlast");
+        assert!(call(&mut p.cmd(&["wait", id]), 0).stdout.is_empty());
+    }
+}
+#[test]
+fn repeated_wait_budget() {
+    let p = Pair::new();
+    let mut o=call(p.cmd(&["run","--on","studio","--for","1s","--","sh","-c","echo once >> count; printf first; while ! test -f mid; do sleep .05; done; printf middle; while ! test -f go; do sleep .05; done; printf last"]).env("BOCK_TEST_LEASE_MS","1200"),75);
+    let id = number(&o).to_owned();
+    elapsed(1600);
+    write(&p.far.root.join("mid"), "");
+    let w = call(&mut p.cmd(&["wait", "--for", "1s", &id]), 75);
+    assert_eq!(number(&w), id);
+    o.stdout.extend(w.stdout);
+    elapsed(1600);
+    p.release();
+    o.stdout
+        .extend(call(&mut p.cmd(&["wait", "--for", "3s", &id]), 0).stdout);
+    assert_eq!(o.stdout, b"firstmiddlelast");
+    assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+}
+#[test]
+fn wait_promotes_lease() {
+    let p = Pair::new();
+    let r = Running::start(p.run(GATE).env("BOCK_TEST_LEASE_MS", "1400"));
+    p.far.pid("ready");
+    let dir = p.dir();
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let lease = dir.join("lease");
+    assert_eq!(fs::metadata(&lease).unwrap().len(), 0);
+    call(&mut p.cmd(&["wait", "--for", "1s", id]), 75);
+    assert_ne!(fs::metadata(&lease).unwrap().len(), 0);
+    drop(r);
+    elapsed(1900);
+    p.release();
+    let o = call(&mut p.cmd(&["wait", id]), 0);
+    assert_eq!(o.stdout, b"last");
+    assert_ne!(fs::metadata(&lease).unwrap().len(), 0);
+}
+#[test]
+fn interrupt_beats_budget() {
+    let p = Pair::new();
+    let r = Running::start(
+        p.cmd(&[
+            "run",
+            "--on",
+            "studio",
+            "--for",
+            "2s",
+            "--",
+            "sh",
+            "-c",
+            "echo $$ > ready; exec sleep 20",
+        ])
+        .env("BOCK_TEST_SILENCE_MS", "4000"),
+    );
+    p.far.pid("ready");
+    let stopped = Stopped::new(p.ssh());
+    signal(r.0.as_ref().unwrap().id() as i32, libc::SIGINT);
+    elapsed(2200);
+    drop(stopped);
+    says(&r.end(143), "cancelled");
+}
+#[test]
+fn confirmed_job_expires() {
+    let p = Pair::new();
+    let o = call(&mut p.run("echo $BOCK_JOB"), 0);
+    let id = std::str::from_utf8(&o.stdout).unwrap().trim();
+    let path = p.far.state.join("jobs").join(id);
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(90000))
+        .unwrap();
+    says(&call(&mut p.cmd(&["wait", id]), 76), "not known there");
+}
+#[test]
+fn budget_disconnected_and_expiry() {
+    let p = Pair::new();
+    let o = call(
+        p.cmd(&["run", "--on", "studio", "--for", "1s", "--", "true"])
+            .env("MODE", "down"),
+        75,
+    );
+    let id = number(&o);
+    says(
+        &call(&mut p.cmd(&["wait", id]), 76),
+        "not known there; look at bock status before running it again",
+    );
+    let path = p.local.state.join(format!("calls/{id}.json"));
+    let tmp = path.with_extension("tmp");
+    write(&tmp, "");
+    for file in [&path, &tmp] {
+        fs::File::open(file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(180000))
+            .unwrap();
+    }
+    p.local.call(&["status"], 0);
+    assert!(!path.exists() && !tmp.exists());
+    says(&p.local.call(&["wait", "1234abcd"], 76), "not known there");
+}
+fn clean(path: &Path, needle: &str) {
+    for f in fs::read_dir(path).unwrap() {
+        let path = f.unwrap().path();
+        if path.is_dir() {
+            clean(&path, needle)
+        } else {
+            assert!(
+                !String::from_utf8_lossy(&fs::read(&path).unwrap()).contains(needle),
+                "{path:?}"
+            )
+        }
+    }
+}
+#[test]
+fn environment_in_memory() {
+    let p = Pair::new();
+    let args = [
+        "run",
+        "--on",
+        "studio",
+        "--env",
+        "MESSAGE",
+        "--",
+        "sh",
+        "-c",
+        r#"test "$MESSAGE" = "$(printf 'sample-%s' 314)""#,
+    ];
+    call(p.cmd(&args).env_remove("MESSAGE"), 2);
+    call(
+        p.cmd(&["run", "--on", "studio", "--env", "BOCK_JOB", "--", "true"])
+            .env("BOCK_JOB", "abcd1234"),
+        2,
+    );
+    call(p.run("true").env("BOCK_JOB", "abcd1234"), 0);
+    clean(&p.far.state, "abcd1234");
+    let value = "sample-314";
+    call(p.cmd(&args).env("MESSAGE", value), 0);
+    clean(&p.local.state, value);
+    clean(&p.far.state, value);
+}
+#[test]
+fn note_failure_preserves_code() {
+    let p = Pair::new();
+    let o = call(
+        &mut p.cmd(&[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            r#"mkdir "$BOCK_HOME/calls/$BOCK_JOB.tmp"; exit 3"#,
+        ]),
+        3,
+    );
+    says(&o, "wait may show output again");
+    says(&o, "command exited");
+}
+#[test]
+fn wait_retries_and_login_timeout() {
+    let p = Pair::new();
+    let o = call(
+        p.cmd(&["run", "--on", "studio", "--for", "1s", "--", "true"])
+            .env("MODE", "slow"),
+        2,
+    );
+    says(&o, "not reached in time, nothing ran");
+    let o = call(&mut p.run("echo $BOCK_JOB"), 0);
+    let id = std::str::from_utf8(&o.stdout).unwrap().trim();
+    let n = p.connections().len();
+    let o = call(
+        p.cmd(&["wait", id])
+            .env("MODE", "fail")
+            .env("BOCK_TEST_LEASE_MS", "1200"),
+        76,
+    );
+    says(&o, "job may still be there");
+    assert!(p.connections().len() > n + 1);
+}
+#[test]
+fn failed_output() {
+    for far in [true, false] {
+        let p = Pair::new();
+        let h = if far { &p.far } else { &p.local };
+        let mut cmd = p.cmd(&["run"]);
+        if far {
+            cmd.args(["--on", "studio"]);
+        }
+        let o = call(cmd.args(["--", "sh", "-c", "echo $BOCK_JOB; exit 3"]), 3);
+        let id = std::str::from_utf8(&o.stdout).unwrap().trim();
+        let note = p.local.state.join(format!("calls/{id}.json"));
+        let mut data: Value = serde_json::from_slice(&fs::read(&note).unwrap()).unwrap();
+        data["offset"] = json!(0);
+        write(&note, &data.to_string());
+        let dir = h.state.join("jobs").join(id);
+        assert!(dir.join("result.json").exists());
+        fs::create_dir(dir.join("cancel")).unwrap();
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let err = call(
+            p.cmd(&["wait", id])
+                .stdout(std::os::fd::OwnedFd::from(writer)),
+            76,
+        );
+        says(&err, "output failed");
+        says(&err, "command exited (3)");
+        assert_eq!(call(&mut p.cmd(&["wait", id]), 3).stdout, o.stdout);
+    }
+}
+#[test]
+fn uncertain_errors() {
+    let p = Pair::new();
+    call(
+        &mut p.cmd(&["run", "--on", "studio", "--cpu", "11", "--", "true"]),
+        2,
+    );
+    assert_eq!(fs::read_dir(p.far.state.join("jobs")).unwrap().count(), 0);
+    let r = Running::start(&mut p.run(GATE));
+    p.far.pid("ready");
+    let dir = p.dir();
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let stopped = Stopped::new(*p.connections().last().unwrap());
+    p.release();
+    // Do not race the keeper's final queue rename after publishing result.json.
+    until(|| p.far.queue()["jobs"].as_array().is_some_and(Vec::is_empty));
+    write(&p.far.state.join("queue.json"), "bad");
+    stopped.kill();
+    says(&r.end(76), "queue.json");
+    says(&call(&mut p.cmd(&["wait", id]), 76), "queue.json");
+    write(&p.local.state.join("queue.json"), "bad");
+    says(&call(&mut p.cmd(&["wait", id]), 76), "queue.json");
+}
+#[test]
+fn unreadable_result() {
+    let p = Pair::new();
+    let r = Running::start(&mut p.run(GATE));
+    p.far.pid("ready");
+    let dir = p.dir();
+    let stopped = Stopped::new(p.ssh());
+    p.release();
+    until(|| dir.join("result.json").exists());
+    write(&dir.join("result.json"), "bad");
+    stopped.kill();
+    r.end(76);
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    call(&mut p.cmd(&["wait", id]), 76);
+}
+#[test]
+fn reattached_dead_keeper() {
+    let p = Pair::new();
+    let o = call(
+        &mut p.cmd(&[
+            "run", "--on", "studio", "--for", "2s", "--", "sh", "-c", GATE,
+        ]),
+        75,
+    );
+    let dir = p.dir();
+    fs::create_dir(dir.join("result.tmp")).unwrap();
+    p.release();
+    let w = call(&mut p.cmd(&["wait", "--for", "10s", number(&o)]), 76);
+    says(&w, "keeper lost");
+}
+#[test]
+fn ambiguous_route() {
+    let p = Pair::new();
+    let mut r = p
+        .local
+        .spawn("local", &[], "echo $$ > ready; exec sleep 30");
+    p.local.pid("ready");
+    let job = p.local.find("local");
+    let id = job["id"].as_str().unwrap();
+    let prefix = &id[..7];
+    let far = format!("{prefix}{}", if id.ends_with('0') { "1" } else { "0" });
+    write(
+        &p.local.state.join(format!("calls/{far}.json")),
+        r#"{"on":"studio","offset":0}"#,
+    );
+    for (action, code) in [("cancel", 2), ("wait", 76)] {
+        let o = p.local.call(&[action, prefix], code);
+        says(&o, id);
+        says(&o, &far);
+    }
+    assert!(!p.local.state.join("jobs").join(id).join("cancel").exists());
+    p.local.call(&["cancel", id], 0);
+    r.end(143);
+}
+#[test]
+fn status_cancel_and_nested() {
+    let p = Pair::new();
+    let r = Running::start(&mut p.run(GATE));
+    p.far.pid("ready");
+    let out = call(&mut p.cmd(&["status", "--json", "--on", "studio"]), 0);
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &status["running"][0];
+    assert_eq!(
+        row["project"],
+        p.local.root.file_name().unwrap().to_str().unwrap()
+    );
+    let id = row["id"].as_str().unwrap();
+    says(&call(p.run("true").env("BOCK_JOB", id), 2), "without --on");
+    call(&mut p.cmd(&["cancel", &id[..7]]), 0);
+    r.end(143);
+}

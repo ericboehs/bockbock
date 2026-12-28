@@ -20,10 +20,11 @@ impl Room {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {
     Now,
+    #[default]
     Normal,
     Night,
 }

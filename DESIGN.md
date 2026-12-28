@@ -28,7 +28,7 @@ bock status [--json]
 bock cancel 7f3a9c2e
 
 bock run --for 9m ...                                  (step 2)
-bock wait 7f3a9c2e                                     (step 2)
+bock wait --for 9m 7f3a9c2e                            (step 2)
 bock run --on studio --bring build/report.xml ...      (step 2 and 3)
 bock add studio                                        (step 3)
 bock files                                             (step 3)
@@ -50,7 +50,7 @@ bock run --on any ...                                  (step 5)
 |---|---|
 | the command's own | the command ended. A command killed by signal N gives 128+N |
 | 2 | nothing ran: `bock` was called wrongly, its files can't be used, or the job asks for more than the computer gives |
-| 75 | not finished yet: run `bock wait ID` *(step 2)* |
+| 75 | not finished yet: run the `bock wait` that the last line names *(step 2)* |
 | 76 | the computer lost the job, or `bock` can't tell what became of it |
 | 126, 127 | the program may not be executed, or doesn't exist |
 | 143 | `bock` stopped the job: cancelled, over its time limit, or its caller was gone |
@@ -73,6 +73,7 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `jobs/ID/output` | written directly by the command |
 | `jobs/ID/result.json` | exit code or reason. When it exists, the job is over and `output` is complete |
 | `history.jsonl` | one line per finished job: project, words, needs, waited, ran, how it ended. Never the command |
+| `calls/ID.json` | for `wait` and `cancel`: on which computer the job is, how much of its output was shown *(step 2)* |
 | `folders/` | warm build folders *(step 3)* |
 
 `queue.json` and `result.json` are replaced whole (write a new file, sync, rename), so a reader never sees half of one. `queue.json` has a format number; a program that finds a newer one, or a file that is missing or that it can't read, stops with an error and never starts over with an empty queue.
@@ -149,11 +150,9 @@ A process that leaves the group on purpose, such as a build daemon, is not stopp
 
 ### Lease
 
-Every job has a lease of 2 minutes, and the caller renews it every 15 seconds by setting the time of `jobs/ID/lease`. The keeper notes when it last saw that time change, on a clock that stands still while the computer sleeps. When the lease has run out, the keeper stops the job and frees its place.
+Every job has a lease of 2 minutes (15 if it was called with `--for`), and the caller renews it every 15 seconds by setting the time of `jobs/ID/lease`. The keeper notes when it last saw that time change, on a clock that stands still while the computer sleeps. When the lease has run out, the keeper stops the job and frees its place.
 
 Ctrl-C, SIGTERM or SIGHUP to the caller cancels the job at once. The lease is for callers that can't say goodbye.
-
-Over ssh *(step 2)* the caller sends a heartbeat through the connection, and the far end renews the lease only when it hears one. A dead connection that nobody has noticed yet doesn't keep a job alive.
 
 ### What happens when
 
@@ -166,10 +165,10 @@ Over ssh *(step 2)* the caller sends a heartbeat through the connection, and the
 | guard dies | – | the keeper stops the group; 76 | nothing |
 | keeper and guard die | – | the next look stops the group if it can identify it; 76 | nothing |
 | the computer sleeps | everything stands still, the lease too | the same | nothing |
-| the computer restarts | the caller puts it back at its old place *(step 2)* | lost, 76; **never started again by itself**, because nobody knows what it had already done | the result stays |
+| the computer restarts | 76, "never started, safe to run again" | lost, 76; **never started again by itself**, because nobody knows what it had already done | the result stays |
 | disk full | can't start; the caller gets an error | if the result can't be written: 76 | – |
 | same request sent again *(step 2)* | finds the job | finds the job | gets the result |
-| `--for` runs out *(step 2)* | 75, lease becomes 15 minutes | the same | the result |
+| `--for` runs out *(step 2)* | 75, the job stays in line | 75, the job goes on | the result |
 
 ### A job inside a job
 
@@ -177,12 +176,28 @@ A job finds its own number in `BOCK_JOB`, and everything it starts inherits it. 
 
 ## Over ssh *(step 2)*
 
-`--on NAME` uses `ssh NAME`, with whatever your ssh settings say about that name. `bock` starts itself on the other side and talks to it through that one connection. It opens no port, makes no keys, and passes on no agent and no environment variables except those named with `--env`.
+`--on NAME` uses `ssh NAME`, with whatever your ssh settings say about that name. On the other side it starts `~/.local/bin/bock` and talks to it through that one connection. It opens no port, makes no keys, asks no questions (`BatchMode`), and passes on no agent and no environment variables except those named with `--env`.
 
-- The caller makes the job number before it connects. If the connection breaks, it connects again and asks for the same number, telling how much output it already has. It never tries another computer for a job that may exist.
-- If it can't reach the computer again within the lease, it ends with 76 and says so.
-- `--for 9m` ends the call after that time with 75; `bock wait ID` goes on. This is for agents whose tools have a time limit.
-- On a Linux system set to end all of a user's processes at logout (`KillUserProcesses=yes`), keepers die with the connection, and jobs are lost with 76. `bock add` checks for this.
+The queue, the keeper and the guard are on the other computer. What runs here is only a caller: it passes on output, says "I'm still here", and waits.
+
+**Talking.** The far end first says which version it speaks. Only then does the caller send its request, so before that nothing can have been started. After that:
+
+- The caller sends a heartbeat every 15 seconds, and only a heartbeat makes the far end renew the lease. The far end sends one too. If the caller hears nothing for 45 seconds, it takes the connection for dead, even if nothing has reported that.
+- When a connection ends, the far end does nothing about the job. The caller connects again, asks for the same job number, and says how much output it already has.
+- If it hears nothing from the computer for 2 minutes in which it was awake itself, it ends with 76 and says so. The job may have finished; `bock wait ID` tells, once the computer can be reached again. The caller never tries another computer for a job that may exist, and never sends a request again that is older than 12 hours, because the far computer forgets a job after a day.
+- Ctrl-C is passed on as a cancel, and the caller waits until the far end confirms the end of the job. Without a connection it says that the job will be stopped when its lease runs out.
+
+**One job number, one job.** The caller makes the number. If the same request arrives twice, the second finds the first one's job, whether it waits, runs or is over. A request for a number that exists with different contents is refused.
+
+**`--for 9m`** ends the call after that time with 75, for agents whose tools have a time limit. `bock wait --for 9m ID` goes on, as often as needed, with the output that hasn't been shown yet. A job that was once called with `--for` keeps a lease of 15 minutes, which leaves time between the calls. All this works for jobs on this computer too. If in doubt, output is shown twice rather than left out. `bock` notes in `calls/ID.json` on which computer a job is and how much of its output was shown, so `wait` and `cancel` need only the number.
+
+**After a restart** of the far computer, a job that ran is lost, and one that waited never started. Both give 76, and the last line says which it was: "never started, safe to run again" or "lost, it may have done part of its work". `bock` never starts a job again by itself.
+
+**Environment.** `--env NAME` sends one variable of the caller to the job, but none that starts with `BOCK_`. The names are kept with the request, the values are not written to disk.
+
+On a Linux system set to end all of a user's processes at logout (`KillUserProcesses=yes`), keepers die with the connection, and jobs are lost with 76. `bock add` checks for this.
+
+Until step 3 there is no copying: the command runs in the far home folder.
 
 ## Copying *(step 3)*
 

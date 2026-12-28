@@ -19,6 +19,7 @@ pub struct Task<'a> {
     pub store: &'a Store,
     pub job: Job,
     pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
     pub limit: Duration,
     pub time: Timing,
     pub mask: u32,
@@ -30,31 +31,47 @@ struct Lease {
     seen: Duration,
 }
 impl Task<'_> {
-    fn cancelled(&self, lease: &mut Lease) -> Result<bool> {
+    fn stop_reason(&self, lease: &mut Lease) -> Result<Option<&'static str>> {
         let dir = self.store.dir(&self.job.id);
-        let current = Some(dir.join("lease").symlink_metadata()?.modified()?);
+        let meta = dir.join("lease").symlink_metadata()?;
+        let current = Some(meta.modified()?);
         if lease.last != current {
             lease.seen = clock();
             lease.last = current;
         }
-        Ok(p::CANCEL.load(Ordering::Relaxed)
-            || dir.join("cancel").try_exists()?
-            || clock() - lease.seen >= self.time.lease)
+        let ttl = if meta.len() == 0 {
+            self.time.lease
+        } else {
+            self.time.extended
+        };
+        Ok(
+            if p::CANCEL.load(Ordering::Relaxed) || dir.join("cancel").try_exists()? {
+                Some("cancelled")
+            } else {
+                (clock() - lease.seen >= ttl).then_some("caller gone")
+            },
+        )
     }
 
-    pub fn keep(&self, registered: &mut bool) -> Result<()> {
+    pub fn keep(&self) -> Result<()> {
         p::detach()?;
         let dir = self.store.dir(&self.job.id);
         // Both supervisor processes inherit this open description. Never explicitly unlock it.
+        let mut l = self.store.look()?;
         let alive = store::file(&dir.join("alive"))?;
-        alive.try_lock()?;
+        match alive.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            other => other?,
+        }
         let mut lease = Lease {
             last: None,
             seen: clock(),
         };
         {
-            let mut l = self.store.look()?;
             let q = &mut l.q;
+            if self.index(q).is_ok() || store::read(&dir.join("result.json"))?.is_some() {
+                return Ok(());
+            }
             q.counter += 1;
             q.jobs.push(Entry {
                 job: self.job.clone(),
@@ -67,20 +84,21 @@ impl Task<'_> {
                 command: None,
             });
             l.save()?;
+            drop(l);
         }
-        *registered = true;
         let mut room = self.room;
         let mut last = clock();
-        let mut cancelled = false;
+        let mut cancelled = None;
         loop {
             let look = self.store.look();
-            cancelled |= self.cancelled(&mut lease).unwrap_or(true);
+            cancelled =
+                cancelled.or_else(|| self.stop_reason(&mut lease).unwrap_or(Some("cancelled")));
             match look {
                 Ok(mut l) => {
                     last = clock();
                     let i = self.index(&l.q)?;
-                    if cancelled {
-                        return l.finish(i, Outcome::new(143, "cancelled"));
+                    if let Some(reason) = cancelled {
+                        return l.finish(i, Outcome::new(143, reason));
                     }
                     room = self.store.room().unwrap_or(room);
                     if !self.job.needs.fits(room) {
@@ -147,15 +165,13 @@ impl Task<'_> {
                     ) => {}
                 Err(_) => break,
             }
-            if result.is_none() {
-                let over = clock() - start >= self.limit;
-                if over || self.cancelled(lease).unwrap_or(true) {
-                    result = Some(Outcome::new(
-                        143,
-                        if over { "time limit" } else { "cancelled" },
-                    ));
-                    let _ = control.shutdown(Shutdown::Write);
-                }
+            if result.is_none()
+                && let Some(reason) = (clock() - start >= self.limit)
+                    .then_some("time limit")
+                    .or_else(|| self.stop_reason(lease).unwrap_or(Some("cancelled")))
+            {
+                result = Some(Outcome::new(143, reason));
+                let _ = control.shutdown(Shutdown::Write);
             }
         }
         // The unreaped guard pins the group number even if it died in mid-cleanup.
@@ -232,6 +248,7 @@ impl Task<'_> {
         store::mask(self.mask);
         Command::new(&self.args[0])
             .args(&self.args[1..])
+            .envs(&self.env)
             .env("BOCK_JOB", &self.job.id)
             .env("BOCK_CPU", self.job.needs.cpu.to_string())
             .env("BOCK_MEM_GB", self.job.needs.mem_gb.to_string())
