@@ -18,6 +18,11 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+pub fn old(path: &Path, secs: u64) -> bool {
+    path.symlink_metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > secs))
+}
 pub fn valid(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -211,6 +216,18 @@ impl Store {
             }
         }
         store.clean(&store.lock()?.q)?;
+        for e in fs::read_dir(&store.0)?.flatten() {
+            let p = e.path();
+            if e.file_name()
+                .to_string_lossy()
+                .strip_prefix("transfer-")
+                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                && let Ok(pin) = store.lock().and_then(|_l| file(&p.join("pin")))
+                && pin.try_lock().is_ok()
+            {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
         Ok(store)
     }
     pub fn dir(&self, id: &str) -> PathBuf {
@@ -221,12 +238,8 @@ impl Store {
             let path = e.path();
             if path.extension().is_some_and(|s| s == "json" || s == "tmp")
                 && path.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
-                && let Ok(Some(file)) = open(&path, false)
-                && file
-                    .metadata()?
-                    .modified()?
-                    .elapsed()
-                    .is_ok_and(|d| d.as_secs() > 172800)
+                && let Ok(Some(_)) = open(&path, false)
+                && old(&path, 172800)
             {
                 let _ = fs::remove_file(path);
             }
@@ -234,14 +247,18 @@ impl Store {
         for e in fs::read_dir(self.0.join("jobs"))?.flatten() {
             let id = e.file_name().to_string_lossy().into_owned();
             let p = e.path();
-            if !valid(&id)
-                || q.jobs.iter().any(|j| j.job.id == id)
-                || directory(&p).is_err()
-                || !p
-                    .symlink_metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 86400))
-            {
+            if !valid(&id) || q.jobs.iter().any(|j| j.job.id == id) || directory(&p).is_err() {
+                continue;
+            }
+            let expired = old(&p, 86400);
+            let results = p.join("results");
+            if results.is_dir() && (expired || old(&p.join("result.json"), 7200)) {
+                let trash = self.0.join("trash");
+                fs::create_dir_all(&trash)?;
+                directory(&trash)?;
+                fs::rename(results, trash.join(crate::files::random()?))?;
+            }
+            if !expired {
                 continue;
             }
             let Ok(alive) = open(&p.join("alive"), false) else {
@@ -253,7 +270,6 @@ impl Store {
             if open(&p.join("copying"), false)?.is_some_and(|f| f.try_lock().is_err()) {
                 continue;
             }
-            let _ = fs::remove_dir_all(p.join("results"));
             for name in [
                 "plan.json",
                 "plan.tmp",

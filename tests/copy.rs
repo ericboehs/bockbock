@@ -62,7 +62,7 @@ case ${MODE:-} in
  count) tee "$FAR/bytes" | "$BIN" far;;
  cutin) if mkdir "$FAR/once" 2>/dev/null; then { IFS= read -r req; printf '%s\\n' "$req"; head -c 200000; } | "$BIN" far; else exec "$BIN" far; fi;;
  cutout) if mkdir "$FAR/once" 2>/dev/null; then "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec "$BIN" far; fi;;
- pause) echo '{"bock":3}'; read -r request; exec sleep 5;;
+ pause) echo '{"bock":3}'; read -r request; touch "$FAR/paused"; cat >/dev/null;;
  fake) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW";;
  *) exec "$BIN" far;;
 esac
@@ -199,6 +199,41 @@ fn interrupted_union() {
             "test -f keep; test $(cat old) = next; test ! -e new0; test ! -e new1; test ! -e new2",
         );
     }
+}
+#[test]
+fn abandoned_transfer() {
+    let p = Pair::new();
+    p.put("file", "copy");
+    let mut job = p.run(&[], "true").env("MODE", "pause").spawn().unwrap();
+    until(|| p.far.root.join("paused").exists());
+    let scratch = fs::read_dir(&p.local.state)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("transfer-"))
+        .unwrap()
+        .path();
+    p.local.status();
+    assert!(scratch.exists());
+    job.kill().unwrap();
+    job.wait().unwrap();
+    p.local.status();
+    assert!(!scratch.exists());
+}
+#[test]
+fn trash_and_parts() {
+    let p = Pair::new();
+    p.call("true");
+    let part = p.work().parent().unwrap().join("blobs/.part-1234");
+    fs::File::create(&part)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90000))
+        .unwrap();
+    let trash = p.far.state.join("trash/old");
+    fs::create_dir_all(&trash).unwrap();
+    write(&trash.join("file"), "left");
+    private(&trash, 0o500);
+    p.call("true");
+    until(|| !part.exists() && !trash.exists());
 }
 #[test]
 fn cleanup_pins() {

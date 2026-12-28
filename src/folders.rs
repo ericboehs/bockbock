@@ -25,16 +25,20 @@ pub struct Destination {
     pub bring: Vec<String>,
     pub mask: u32,
 }
-pub struct Scratch(pub PathBuf);
+pub struct Scratch(pub PathBuf, File);
 impl Scratch {
     pub fn new(s: &Store) -> Result<Self> {
         let p = s.0.join(format!("transfer-{}", files::random()?));
+        let _lock = s.lock()?;
         fs::create_dir(&p)?;
-        Ok(Self(p))
+        let pin = store::file(&p.join("pin"))?;
+        pin.try_lock()?;
+        Ok(Self(p, pin))
     }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        let _pin = &self.1;
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -220,11 +224,14 @@ fn hashes(list: List) -> HashSet<String> {
 pub fn clean(s: &Store) -> Result<()> {
     let cfg = s.config()?;
     let base = s.0.join("folders");
-    store::directory(&base)?;
+    directory(&base)?;
     let trash = s.0.join("trash");
     directory(&trash)?;
-    while let Some(p) = retire(s, &base, &trash, &cfg)? {
-        fs::remove_dir_all(p)?
+    while retire(s, &base, &trash, &cfg)?.is_some() {}
+    let d = File::open(&trash)?;
+    for entry in fs::read_dir(trash)? {
+        let name = entry?.file_name();
+        let _ = files::remove(&d, name.as_os_str());
     }
     Ok(())
 }
@@ -268,7 +275,9 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
         for b in fs::read_dir(blobs)? {
             let b = b?;
             let h = b.file_name().to_string_lossy().into_owned();
-            if h.len() == 64 && h.bytes().all(|v| v.is_ascii_hexdigit()) && !keep.contains(&h) {
+            if h.starts_with(".part-") && store::old(&b.path(), 86400)
+                || h.len() == 64 && h.bytes().all(|v| v.is_ascii_hexdigit()) && !keep.contains(&h)
+            {
                 fs::remove_file(b.path())?
             }
         }
