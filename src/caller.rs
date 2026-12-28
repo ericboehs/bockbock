@@ -184,8 +184,11 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     if o.on.is_some() && !o.no_copy {
         p::signals(false);
         let temp = Scratch::new(&s)?;
-        let (plan, target) =
-            Plan::new(&s, o.project.as_ref().unwrap(), &o.bring, mask, &temp.path)?;
+        let planned = Plan::new(&s, o.project.as_ref().unwrap(), &o.bring, mask, &temp.path);
+        if p::CANCEL.load(Ordering::Relaxed) {
+            return Ok(Outcome::new(143, "cancelled while copying, nothing ran"));
+        }
+        let (plan, target) = planned?;
         o.plan = Some(plan);
         scratch = Some(temp);
         dest = Some(target);
@@ -587,11 +590,6 @@ fn follow(
                 }
                 link.append(&buf[..n]);
             } else if let Some(end) = result {
-                if let Some(child) = pid
-                    && !dir.join("plan.json").exists()
-                {
-                    p::wait(child, true)?;
-                }
                 r.followed = true;
                 return Ok(end);
             } else {

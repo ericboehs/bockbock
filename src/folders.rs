@@ -212,10 +212,7 @@ impl Plan {
             files::clear(&root, path)?;
         }
         let cwd = files::walk(&root, &self.sub, Some(self.mask), true)?.unwrap();
-        if let Some(path) = std::env::var_os("BOCK_TEST_PREPARE_GATE") {
-            let gate = File::open(path)?;
-            gate.lock()?;
-        }
+        gate("BOCK_TEST_PREPARE_GATE")?;
         rustix::process::fchdir(cwd)?;
         store::save(&path, &self.list)
     }
@@ -260,7 +257,14 @@ pub fn clean(s: &Store) -> Result<()> {
     }
     Ok(())
 }
+pub fn gate(key: &str) -> Result<()> {
+    if let Some(path) = std::env::var_os(key) {
+        File::open(path)?.lock()?
+    }
+    Ok(())
+}
 pub fn empty_trash(s: &Store) -> Result<()> {
+    gate("BOCK_TEST_TRASH_GATE")?;
     let trash = s.0.join("trash");
     store::directory(&trash)?;
     let d = File::open(&trash)?;

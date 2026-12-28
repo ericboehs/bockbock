@@ -126,29 +126,32 @@ impl Task<'_> {
             }
             sleep(self.time.look);
         }
-        let result = if let Some(plan) = &self.plan {
-            match plan.prepare(self.store) {
-                Err(e) => Outcome::new(2, &format!("cannot prepare work folder: {e}; nothing ran")),
-                Ok(()) => match self.stop_reason(&mut lease).unwrap_or(Some("cancelled")) {
-                    Some(reason) => Outcome::new(143, reason),
-                    None => {
-                        let mut result = self.supervise(&mut lease)?;
-                        if !result.reason.starts_with("can't start")
-                            && let Err(e) = plan.collect(self.store, &dir)
-                        {
-                            result.delivery = Some(format!("cannot collect results: {e}"));
-                        }
-                        result
-                    }
-                },
-            }
-        } else {
-            self.supervise(&mut lease)?
-        };
+        let result = self.execute(&mut lease)?;
         let mut l = self.store.lock()?;
         l.finish(self.index(&l.q)?, result)
     }
 
+    fn execute(&self, lease: &mut Lease) -> Result<Outcome> {
+        if let Some(plan) = &self.plan {
+            if let Err(e) = plan.prepare(self.store) {
+                return Ok(Outcome::new(
+                    2,
+                    &format!("cannot prepare work folder: {e}; nothing ran"),
+                ));
+            }
+            if let Some(reason) = self.stop_reason(lease).unwrap_or(Some("cancelled")) {
+                return Ok(Outcome::new(143, reason));
+            }
+        }
+        let (mut end, released) = self.supervise(lease)?;
+        if released
+            && let Some(plan) = &self.plan
+            && let Err(e) = plan.collect(self.store, &self.store.dir(&self.job.id))
+        {
+            end.delivery = Some(format!("cannot collect results: {e}"));
+        }
+        Ok(end)
+    }
     fn index(&self, q: &Queue) -> Result<usize> {
         Ok(q.jobs
             .iter()
@@ -156,7 +159,7 @@ impl Task<'_> {
             .ok_or("missing job")?)
     }
 
-    fn supervise(&self, lease: &mut Lease) -> Result<Outcome> {
+    fn supervise(&self, lease: &mut Lease) -> Result<(Outcome, bool)> {
         let start = clock();
         let (mut control, other) = UnixStream::pair()?;
         let group = p::fork()?;
@@ -167,17 +170,20 @@ impl Task<'_> {
         }
         drop(other);
         let mut result = None;
+        let mut released = false;
         control.set_read_timeout(Some(self.time.look.min(Duration::from_millis(100))))?;
         loop {
             let mut byte = [0];
             match control.read(&mut byte) {
                 Ok(0) => break,
+                Ok(_) if !released => released = true,
                 Ok(_) => {
                     let mut errno = [0; 4];
                     if control.read_exact(&mut errno).is_err() {
                         break;
                     }
                     let n = i32::from_ne_bytes(errno);
+                    released = n == 0;
                     result.get_or_insert_with(|| {
                         if n == 0 {
                             Outcome::command(byte[0])
@@ -208,7 +214,10 @@ impl Task<'_> {
             sleep(self.time.tick())
         }
         p::wait(group, true)?;
-        Ok(result.unwrap_or_else(|| Outcome::new(76, "guard lost")))
+        Ok((
+            result.unwrap_or_else(|| Outcome::new(76, "guard lost")),
+            released,
+        ))
     }
 
     fn stop(&self, group: i32) -> Result<()> {
@@ -294,9 +303,21 @@ fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<bool> {
     }
     control.set_nonblocking(false)?;
     gate.write_all(&[1])?;
+    control.write_all(&[1])?;
     Ok(true)
 }
 
+#[test]
+fn reports_release() {
+    let (mut keeper, mut control) = UnixStream::pair().unwrap();
+    let (mut go, mut gate) = UnixStream::pair().unwrap();
+    assert!(release(&mut control, &mut go).unwrap());
+    for stream in [&mut keeper, &mut gate] {
+        let mut b = [0];
+        stream.read_exact(&mut b).unwrap();
+        assert_eq!(b, [1]);
+    }
+}
 #[test]
 fn closed_control_blocks_exec() {
     for cancel in [true, false] {

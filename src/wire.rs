@@ -310,20 +310,24 @@ pub fn far(mask: u32) -> Result<()> {
                 && dir.join("result.json").exists()
                 && let Some(data) = store::read(&dir.join("results.json"))?
             {
-                if !dir.join("results").is_dir() {
-                    end.delivery = Some("results are gone".into());
-                    return Ok(end);
-                }
                 let list: files::List = serde_json::from_slice(&data)?;
                 let plan: folders::Plan = serde_json::from_slice(
                     &store::read(&dir.join("plan.json"))?.ok_or("missing plan")?,
                 )?;
                 let blobs = files::check(&list, Some(&plan.bring))?;
-                link.send(Frame::Results(list))?;
-                if link
-                    .contents(&dir.join("results"), &blobs, true, None)
-                    .is_err()
+                let cache = dir.join("results");
+                if store::directory(&cache).is_err()
+                    || blobs.iter().any(|(h, n)| {
+                        !store::required(&cache.join(h))
+                            .and_then(|f| Ok(f.metadata()?.len()))
+                            .is_ok_and(|size| size == *n)
+                    })
                 {
+                    end.delivery = Some("results are gone".into());
+                    return Ok(end);
+                }
+                link.send(Frame::Results(list))?;
+                if link.contents(&cache, &blobs, true, None).is_err() {
                     std::process::exit(76)
                 }
             }

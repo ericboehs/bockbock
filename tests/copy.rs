@@ -649,6 +649,80 @@ fn cancel_pending() {
     assert!(!p.work().join("ran").exists());
 }
 #[test]
+fn damaged_results() {
+    let p = Pair::new();
+    check(&mut p.run(&["--bring", "out"], "echo x >out; exit 8"), 8);
+    let id = completed(&p);
+    let blob = p
+        .far
+        .state
+        .join("jobs")
+        .join(&id)
+        .join("results")
+        .join(digest(b"x\n"));
+    for missing in [false, true] {
+        if missing {
+            fs::remove_file(&blob).unwrap()
+        } else {
+            write(&blob, "")
+        }
+        let o = check(p.cmd().args(["wait", "--for", "3s", &id]), 76);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("results are gone") && err.contains("(8)"),
+            "{err}"
+        );
+    }
+}
+#[test]
+fn cancel_inventory() {
+    let p = Pair::new();
+    let shim = p.local.root.join("git");
+    write(&shim, "#!/bin/sh\nkill -INT $PPID\nexit 1\n");
+    private(&shim, 0o700);
+    let o = check(
+        p.run(&[], "false").env(
+            "PATH",
+            format!(
+                "{}:{}",
+                p.local.root.display(),
+                std::env::var("PATH").unwrap()
+            ),
+        ),
+        143,
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cancelled while copying"));
+    assert!(!p.far.root.join("connections").exists());
+}
+#[test]
+fn trash_outlives_budget() {
+    let h = Home::new();
+    let trash = h.state.join("trash");
+    fs::create_dir(&trash).unwrap();
+    private(&trash, 0o700);
+    for i in 0..500 {
+        fs::File::create(trash.join(i.to_string())).unwrap();
+    }
+    let gate = h.root.join("gate");
+    let lock = fs::File::create(&gate).unwrap();
+    lock.lock().unwrap();
+    let mut child = h
+        .cmd()
+        .env("BOCK_TEST_TRASH_GATE", gate)
+        .args(["run", "--for", "2s", "--", "true"])
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let done = child.try_wait().unwrap();
+    drop(lock);
+    child.wait().unwrap();
+    until(|| fs::read_dir(&trash).unwrap().next().is_none());
+    assert_eq!(done.and_then(|s| s.code()), Some(0));
+}
+#[test]
 fn aged_results() {
     let p = Pair::new();
     check(&mut p.run(&["--bring", "out"], "echo x >out"), 0);
