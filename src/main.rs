@@ -72,6 +72,21 @@ fn dispatch() -> Result<Option<Outcome>> {
                 writeln!(io::stdout(), "{path}")?
             }
         }
+        ("add", [host]) => wire::add(host, env::current_exe()?)?,
+        ("add", [host, flag, path]) if flag == "--binary" => wire::add(host, path.into())?,
+        ("init-room", []) => {
+            let s = Store::open()?;
+            let path = s.0.join("room.toml");
+            let room = s.room()?;
+            if !path.try_exists()? {
+                writeln!(
+                    std::fs::File::create_new(path)?,
+                    "cpu = {}\nmem_gb = {}",
+                    room.cpu,
+                    room.mem_gb
+                )?
+            }
+        }
         ("far", []) => wire::far(mask)?,
         ("status", _) => {
             let flags: Vec<_> = rest.iter().map(String::as_str).collect();

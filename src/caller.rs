@@ -1,3 +1,4 @@
+use crate::folders::{Destination, Plan, Scratch};
 use crate::wire::{self, Frame, Link};
 use crate::{
     Result, Timing,
@@ -24,6 +25,11 @@ use std::{
 #[derive(Default, Serialize, Deserialize)]
 pub struct Options {
     on: Option<String>,
+    #[serde(skip)]
+    no_copy: bool,
+    #[serde(skip)]
+    bring: Vec<String>,
+    pub plan: Option<Plan>,
     #[serde(skip)]
     budget: Option<Duration>,
     parent: Option<String>,
@@ -60,6 +66,8 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
         match arg {
             Long("here") if o.on.is_none() => here = true,
             Long("on") if !here && o.on.is_none() => o.on = Some(parser.value()?.string()?),
+            Long("no-copy") => o.no_copy = true,
+            Long("bring") => o.bring.push(parser.value()?.string()?),
             Long("env") => {
                 let name = parser.value()?.string()?;
                 if name.is_empty() || name.contains('=') || name.starts_with("BOCK_") {
@@ -84,6 +92,10 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     }
     if o.cpu == Some(0) || o.mem == Some(0) {
         return Err("needs and limit must be positive".into());
+    }
+    if (o.on.is_none() && (o.no_copy || !o.bring.is_empty())) || (o.no_copy && !o.bring.is_empty())
+    {
+        return Err("copy options require --on; --bring needs copying".into());
     }
     Ok(o)
 }
@@ -145,10 +157,15 @@ pub struct Request {
     pub long: bool,
     #[serde(skip)]
     pub write_error: Option<String>,
+    #[serde(skip)]
+    pub dest: Option<Destination>,
+    #[serde(skip)]
+    pub scratch: Option<Scratch>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct Call {
+    dest: Option<Destination>,
     on: Option<String>,
     offset: u64,
 }
@@ -161,17 +178,29 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     let mut bytes = [0; 4];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let id = format!("{:08x}", u32::from_ne_bytes(bytes));
+    let s = Store::open()?;
+    let mut scratch = None;
+    let mut dest = None;
+    if o.on.is_some() && !o.no_copy {
+        let temp = Scratch::new(&s)?;
+        let (plan, target) = Plan::new(&s, o.project.as_ref().unwrap(), &o.bring, mask, &temp.0)?;
+        o.plan = Some(plan);
+        scratch = Some(temp);
+        dest = Some(target);
+    }
     let call = Call {
+        dest,
         on: o.on.take(),
         offset: 0,
     };
     let budget = o.budget;
     let req = Request {
         id,
+        scratch,
         run: Some(o),
         ..Default::default()
     };
-    invoke(&Store::open()?, call, req, mask, start, budget)
+    invoke(&s, call, req, mask, start, budget)
 }
 
 pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Outcome> {
@@ -243,6 +272,10 @@ fn invoke(
 ) -> Result<Outcome> {
     p::signals(false);
     req.offset = call.offset;
+    req.dest = call.dest.clone();
+    if req.dest.is_some() && req.scratch.is_none() {
+        req.scratch = Some(Scratch::new(s)?);
+    }
     req.long = budget.is_some();
     let deadline = budget.and_then(|d| start.checked_add(d));
     let path = s.0.join(format!("calls/{}.json", req.id));
@@ -307,7 +340,10 @@ pub fn serve(
             return Err("invalid job number".into());
         }
         let dir = store.dir(id);
-        let l = store.look()?;
+        if let Some(plan) = r.run.as_ref().and_then(|o| o.plan.as_ref()) {
+            plan.check()?
+        }
+        let mut l = store.look()?;
         let mut task = None;
         let queued = l.q.jobs.iter().any(|e| e.job.id == *id);
         let exists = dir.try_exists()?;
@@ -348,6 +384,10 @@ pub fn serve(
 
             let request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
+            let mut request = request;
+            if let Some(plan) = &o.plan {
+                request["copy"] = serde_json::json!([plan.name, plan.bring, plan.sub, plan.mask]);
+            }
             let path = dir.join("request.json");
             let old = if exists { store::read(&path)? } else { None };
             if let Some(bytes) = &old {
@@ -377,7 +417,7 @@ pub fn serve(
                     priority: o.priority,
                     alone: o.alone,
                     since: store::now(),
-                    warm: None,
+                    warm: o.plan.as_ref().map(|p| p.name.clone()),
                 };
                 if !exists {
                     fs::create_dir(&dir)?;
@@ -386,12 +426,32 @@ pub fn serve(
                 if old.is_none() {
                     store::save(&path, &request)?;
                 }
+                if let Some(plan) = &o.plan {
+                    let plan_path = dir.join("plan.json");
+                    if let Some(data) = store::read(&plan_path)? {
+                        if data != serde_json::to_vec(plan)? {
+                            return Err("different list for same number".into());
+                        }
+                    } else {
+                        store::save(&plan_path, plan)?
+                    }
+                    let cache = plan.folder(store)?.join("blobs");
+                    let pin = store::file(&dir.join("copying"))?;
+                    pin.lock_shared()?;
+                    drop(l);
+                    link.upload(plan, &cache)?;
+                    l = store.look()?;
+                    if started.is_some_and(|t| wire::expired(t, store::now())) {
+                        return Err("connection too old".into());
+                    }
+                }
                 store::file(&dir.join("output"))?;
                 let alive = store::file(&dir.join("alive"))?;
                 if alive.try_lock().is_ok() {
                     task = Some(Task {
                         store,
                         job,
+                        plan: o.plan,
                         args: store.config()?.front.into_iter().chain(o.args).collect(),
                         env: o.env,
                         limit: o.limit,
@@ -515,7 +575,9 @@ fn follow(
                 }
                 link.append(&buf[..n]);
             } else if let Some(end) = result {
-                if let Some(child) = pid {
+                if let Some(child) = pid
+                    && !dir.join("plan.json").exists()
+                {
                     p::wait(child, true)?;
                 }
                 return Ok(end);

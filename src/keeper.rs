@@ -18,6 +18,7 @@ use std::{
 pub struct Task<'a> {
     pub store: &'a Store,
     pub job: Job,
+    pub plan: Option<crate::folders::Plan>,
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
     pub limit: Duration,
@@ -54,6 +55,13 @@ impl Task<'_> {
     }
 
     pub fn keep(&self) -> Result<()> {
+        let result = self.run();
+        if self.plan.is_some() {
+            let _ = crate::folders::clean(self.store);
+        }
+        result
+    }
+    fn run(&self) -> Result<()> {
         p::detach()?;
         let dir = self.store.dir(&self.job.id);
         // Both supervisor processes inherit this open description. Never explicitly unlock it.
@@ -116,7 +124,26 @@ impl Task<'_> {
             }
             sleep(self.time.look);
         }
-        let result = self.supervise(&mut lease)?;
+        let result = if let Some(plan) = &self.plan {
+            match plan.prepare(self.store) {
+                Err(e) => Outcome::new(2, &format!("cannot prepare work folder: {e}; nothing ran")),
+                Ok(()) => {
+                    let mut result = if let Some(reason) = self.stop_reason(&mut lease)? {
+                        Outcome::new(143, reason)
+                    } else {
+                        self.supervise(&mut lease)?
+                    };
+                    if let Err(e) = plan.collect(self.store, &dir) {
+                        result
+                            .reason
+                            .push_str(&format!("; cannot collect results: {e}"))
+                    }
+                    result
+                }
+            }
+        } else {
+            self.supervise(&mut lease)?
+        };
         let mut l = self.store.lock()?;
         l.finish(self.index(&l.q)?, result)
     }

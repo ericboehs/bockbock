@@ -250,7 +250,16 @@ impl Store {
             if alive.as_ref().is_some_and(|f| f.try_lock().is_err()) {
                 continue;
             }
+            if open(&p.join("copying"), false)?.is_some_and(|f| f.try_lock().is_err()) {
+                continue;
+            }
+            let _ = fs::remove_dir_all(p.join("results"));
             for name in [
+                "plan.json",
+                "plan.tmp",
+                "results.json",
+                "results.tmp",
+                "copying",
                 "request.json",
                 "request.tmp",
                 "alive",
