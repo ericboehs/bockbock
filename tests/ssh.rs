@@ -741,15 +741,16 @@ fn failed_output() {
         let mut data: Value = serde_json::from_slice(&fs::read(&note).unwrap()).unwrap();
         data["offset"] = json!(0);
         write(&note, &data.to_string());
-        assert!(h.state.join("jobs").join(id).join("result.json").exists());
-        let mut c = p
-            .cmd(&["wait", id])
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        drop(c.stdout.take());
-        let err = check(c.wait_with_output().unwrap(), 76);
+        let dir = h.state.join("jobs").join(id);
+        assert!(dir.join("result.json").exists());
+        fs::create_dir(dir.join("cancel")).unwrap();
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(reader);
+        let err = call(
+            p.cmd(&["wait", id])
+                .stdout(std::os::fd::OwnedFd::from(writer)),
+            76,
+        );
         says(&err, "output failed");
         says(&err, "command exited (3)");
         assert_eq!(call(&mut p.cmd(&["wait", id]), 3).stdout, o.stdout);

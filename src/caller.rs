@@ -477,15 +477,17 @@ fn follow(
         if link.far() {
             match link.receive() {
                 Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
-                Ok(Some(Frame::Cancel(true))) => {
+                Ok(Some(Frame::Cancel(true))) if result.is_none() => {
                     store::file(&dir.join("cancel"))?;
                 }
-                Ok(None) => (),
+                Ok(None | Some(Frame::Cancel(true))) => (),
                 // A dead peer may still hold the output pipe open. Don't flush into it.
                 _ => std::process::exit(0),
             }
         } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
-            store::file(&dir.join("cancel"))?;
+            if result.is_none() {
+                store::file(&dir.join("cancel"))?;
+            }
             cancelled = true;
             link.clear();
         }
