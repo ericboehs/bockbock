@@ -256,7 +256,7 @@ fn invoke(
     let mut end = if let Some(host) = &call.on {
         wire::remote(host, &mut req, deadline)?
     } else {
-        serve(s, &mut req, mask, &mut Link::stdio(false)?, deadline)?
+        serve(s, &mut req, mask, &mut Link::stdio(false)?, deadline, None)?
     };
     if !req.cancel {
         call.offset = req.offset;
@@ -298,8 +298,9 @@ pub fn serve(
     mask: u32,
     link: &mut Link,
     deadline: Option<Duration>,
+    started: Option<u64>,
 ) -> Result<Outcome> {
-    let run = r.run.is_some();
+    let mut can_refuse = r.run.is_some();
     let result = (|| -> Result<Outcome> {
         let id = &r.id;
         if !store::valid(id) {
@@ -310,6 +311,7 @@ pub fn serve(
         let mut task = None;
         let queued = l.q.jobs.iter().any(|e| e.job.id == *id);
         let exists = dir.try_exists()?;
+        can_refuse &= !exists;
         let done = exists && store::read(&dir.join("result.json"))?.is_some();
         if let Some(o) = r.run.take() {
             if o.args.first().is_none_or(String::is_empty)
@@ -356,6 +358,9 @@ pub fn serve(
                 return Err("missing request".into());
             }
             if !queued && !done {
+                if started.is_some_and(|t| wire::expired(t, store::now())) {
+                    return Ok(Outcome::new(76, "connection too old to start a job"));
+                }
                 let room = store.room()?;
                 let needs = Room {
                     cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
@@ -375,6 +380,7 @@ pub fn serve(
                 };
                 if !exists {
                     fs::create_dir(&dir)?;
+                    can_refuse = false;
                 }
                 if old.is_none() {
                     store::save(&path, &request)?;
@@ -415,7 +421,7 @@ pub fn serve(
     })();
     Ok(result.unwrap_or_else(|e| {
         let refused =
-            run && store::valid(&r.id) && matches!(store.dir(&r.id).try_exists(), Ok(false));
+            can_refuse && store::valid(&r.id) && matches!(store.dir(&r.id).try_exists(), Ok(false));
         Outcome::new(if refused { 2 } else { 76 }, &e.to_string())
     }))
 }

@@ -34,6 +34,15 @@ case ${MODE:-} in
   banner) echo welcome; echo greeting;;
   version) echo '{"bock":2}'; exit 0;;
   fail) echo 'no route' >&2; exit 255;;
+  pending)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        echo '{"bock":1}'
+        read -r request
+        printf '%s\n' "$request" > "$FAR/request"
+        touch "$FAR/sent"
+        while ! test -f "$FAR/go"; do sleep .05; done
+        exit 0
+    fi;;
   first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
         echo '{"bock":1}'
@@ -214,6 +223,73 @@ fn cut_before_answer() {
         assert_eq!(p.connections().len(), 2);
         assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
     }
+}
+#[test]
+fn retry_refusal_is_uncertain() {
+    let p = Pair::new();
+    let mut first = far_request(&p);
+    let stopped = Stopped::new(first.child().id() as i32);
+    let mut r = Running::start(
+        p.run("echo once >> count")
+            .env("MODE", "pending")
+            .env("BOCK_TEST_SILENCE_MS", "30000"),
+    );
+    until(|| p.far.root.join("sent").exists());
+    // Deliver the submission to a separate far process that survives the disconnect.
+    let request = fs::read(p.far.root.join("request")).unwrap();
+    first
+        .child()
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&request)
+        .unwrap();
+    write(&p.far.state.join("room.toml"), "cpu =");
+    p.release();
+    let out = r.0.take().unwrap().wait_with_output().unwrap();
+    p.far.room(10, 12);
+    drop(stopped);
+    first.end(0);
+    until(|| p.far.root.join("count").exists() && p.far.empty());
+    assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+    says(&check(out, 76), "room.toml");
+    let p = Pair::new();
+    says(
+        &call(p.run("exit 2").env("MODE", "first"), 2),
+        "command exited",
+    );
+    assert_eq!(p.connections().len(), 2);
+}
+#[test]
+fn local_follow_after_cleanup() {
+    let p = Pair::new();
+    let h = &p.local;
+    let mut r = Running::start(
+        h.cmd()
+            .args(["run", "--", "sh", "-c", GATE])
+            .env("BOCK_TEST_LEASE_MS", "30000"),
+    );
+    r.child()
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut [0; 5])
+        .unwrap();
+    let stopped = Stopped::new(r.child().id() as i32);
+    let dir = h
+        .state
+        .join("jobs")
+        .join(h.find("sh")["id"].as_str().unwrap());
+    write(&h.root.join("go"), "");
+    until(|| dir.join("result.json").exists() && h.empty());
+    fs::File::open(&dir)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(90000))
+        .unwrap();
+    h.call(&["status"], 0);
+    assert!(!dir.exists());
+    drop(stopped);
+    r.end(76);
 }
 #[test]
 fn disconnect_is_not_cancel() {

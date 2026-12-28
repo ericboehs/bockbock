@@ -135,6 +135,7 @@ impl Link {
 }
 
 pub fn far(mask: u32) -> Result<()> {
+    let started = crate::store::now();
     let mut link = Link::stdio(true)?;
     link.send(Frame::Bock(1))?;
     let tick = Timing::new().tick();
@@ -174,7 +175,7 @@ pub fn far(mask: u32) -> Result<()> {
         if req.run.is_some() {
             env::set_current_dir(env::var_os("HOME").ok_or("missing HOME")?)?;
         }
-        caller::serve(&store, &mut req, mask, &mut link, None)
+        caller::serve(&store, &mut req, mask, &mut link, None, Some(started))
     })()
     .unwrap_or_else(|e| Outcome::new(error, &e.to_string()));
     link.send(Frame::End(end))?;
@@ -184,7 +185,7 @@ pub fn far(mask: u32) -> Result<()> {
     Ok(())
 }
 
-fn expired(first: u64, now: u64) -> bool {
+pub fn expired(first: u64, now: u64) -> bool {
     now.saturating_sub(first) > 12 * 3600
 }
 #[test]
@@ -214,6 +215,7 @@ impl Session<'_> {
         None
     }
     fn talk(&mut self, mut link: Link) -> Result<Outcome> {
+        let retry = self.req.run.is_some() && self.sent.is_some();
         let mut stdout = Link::stdio(false)?;
         let mut last = clock();
         let mut next = last;
@@ -293,6 +295,12 @@ impl Session<'_> {
                 match serde_json::from_slice(&line).map_err(|_| "invalid frame")? {
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
                         raw = n
+                    }
+                    Frame::End(end) if retry && end.code == 2 && end.reason != "command exited" => {
+                        return Ok(Outcome::new(
+                            76,
+                            &format!("earlier request may still run; {}", end.reason),
+                        ));
                     }
                     Frame::End(end) => return Ok(end),
                     Frame::Heartbeat(true) => (),
