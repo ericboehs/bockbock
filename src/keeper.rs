@@ -12,7 +12,7 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::Ordering,
     thread::sleep,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub struct Task<'a> {
@@ -26,13 +26,13 @@ pub struct Task<'a> {
 }
 
 struct Lease {
-    last: Vec<u8>,
+    last: Option<SystemTime>,
     seen: Duration,
 }
 impl Task<'_> {
     fn cancelled(&self, lease: &mut Lease) -> Result<bool> {
         let dir = self.store.dir(&self.job.id);
-        let current = store::read(&dir.join("lease"))?.ok_or("lease missing")?;
+        let current = Some(dir.join("lease").symlink_metadata()?.modified()?);
         if lease.last != current {
             lease.seen = clock();
             lease.last = current;
@@ -49,7 +49,7 @@ impl Task<'_> {
         let alive = store::file(&dir.join("alive"))?;
         alive.try_lock()?;
         let mut lease = Lease {
-            last: vec![],
+            last: None,
             seen: clock(),
         };
         {

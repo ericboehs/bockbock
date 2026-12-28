@@ -9,13 +9,13 @@ use lexopt::prelude::*;
 use std::{
     env,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
     sync::atomic::Ordering,
     thread::sleep,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub struct Options {
@@ -154,8 +154,7 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
     store::file(&dir.join("request.json"))?.write_all(&serde_json::to_vec(&request)?)?;
     store::file(&dir.join("alive"))?;
     store::file(&dir.join("output"))?;
-    let mut lease = store::file(&dir.join("lease"))?;
-    lease.write_all(b"0")?;
+    let lease = store::file(&dir.join("lease"))?;
     drop(l);
     let task = Task {
         store: &store,
@@ -181,7 +180,7 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
     Ok(follow(&task, pid, lease).unwrap_or_else(|e| Outcome::new(76, &e.to_string())))
 }
 
-fn follow(task: &Task, pid: i32, mut lease: File) -> Result<Outcome> {
+fn follow(task: &Task, pid: i32, lease: File) -> Result<Outcome> {
     let store = task.store;
     let dir = store.dir(&task.job.id);
     let mut output = store::file(&dir.join("output"))?;
@@ -189,7 +188,6 @@ fn follow(task: &Task, pid: i32, mut lease: File) -> Result<Outcome> {
     let mut buf = [0; libc::PIPE_BUF];
     let mut pending = &[][..];
     let mut next = clock();
-    let mut count = 0u64;
     let mut dead = None;
     let mut broken = false;
     let mut result = None;
@@ -219,9 +217,8 @@ fn follow(task: &Task, pid: i32, mut lease: File) -> Result<Outcome> {
             broken = true;
         }
         if clock() >= next {
-            count += 1;
-            lease.set_len(0)?;
-            write!(lease, "{count}")?;
+            // A new time needs no space, so a build that fills the disk keeps its caller.
+            lease.set_modified(SystemTime::now())?;
             next = clock() + (task.time.lease / 8).min(Duration::from_secs(15));
         }
         if !broken {
@@ -239,6 +236,14 @@ fn follow(task: &Task, pid: i32, mut lease: File) -> Result<Outcome> {
                 if unsafe { libc::poll(&mut fd, 1, task.time.tick().as_millis() as i32) } > 0 {
                     match stdout.write(pending) {
                         Ok(n) if n > 0 => pending = &pending[n..],
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            sleep(task.time.tick())
+                        }
                         _ => p::CANCEL.store(true, Ordering::Relaxed),
                     }
                 }

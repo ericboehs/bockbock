@@ -5,6 +5,7 @@ use std::{
     fs,
     io::Read,
     os::unix::{ffi::OsStrExt, fs::symlink, process::CommandExt},
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime},
 };
@@ -95,6 +96,10 @@ fn before_registration_is_usage_error() {
     }
 }
 
+fn renewed(dir: &Path) -> SystemTime {
+    fs::metadata(dir.join("lease")).unwrap().modified().unwrap()
+}
+
 fn shadow(h: &Home) -> (Home, Run, serde_json::Value) {
     let run = h.spawn("anchor", &[], "echo $$ > ready; exec sleep 60");
     h.pid("ready");
@@ -118,6 +123,40 @@ fn earlier_boot_skips_matching_group() {
     write(&other.state.join("queue.json"), &q.to_string());
     assert!(other.empty());
     assert!(live(h.pid("ready")));
+    let id = q["jobs"][0]["id"].as_str().unwrap();
+    fs::remove_dir_all(other.state.join("jobs").join(id)).unwrap();
+    write(&other.state.join("queue.json"), &q.to_string());
+    assert!(other.empty(), "a deleted folder must not hold a place");
+}
+#[test]
+fn interrupted_first_use_recovers() {
+    let h = Home::new();
+    let blocker = h.state.join("queue.tmp");
+    fs::create_dir(&blocker).unwrap();
+    h.call(&["status"], 2);
+    fs::remove_dir(blocker).unwrap();
+    h.call(&["status"], 0);
+}
+#[test]
+fn full_nonblocking_output_is_no_cancel() {
+    let h = Home::new();
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let mut c = h
+        .cmd()
+        .args(["run", "--", "sh", "-c"])
+        .arg("dd if=/dev/zero bs=1048576 count=1 2>/dev/null; echo $$ > ready")
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    h.pid("ready");
+    let start = Instant::now();
+    until(|| start.elapsed() > Duration::from_millis(500));
+    let mut all = vec![];
+    (&ours).read_to_end(&mut all).unwrap();
+    assert_eq!(c.wait().unwrap().code(), Some(0));
+    assert_eq!(all.len(), 1048576);
 }
 #[test]
 fn wrong_start_is_not_signalled() {
@@ -194,15 +233,8 @@ fn ignored_hup_and_keeper_term() {
     let job = h.find("sh");
     signal(c.id() as i32, libc::SIGHUP);
     let dir = h.state.join("jobs").join(job["id"].as_str().unwrap());
-    until(|| {
-        dir.join("cancel").exists()
-            || fs::read_to_string(dir.join("lease"))
-                .unwrap()
-                .trim()
-                .parse::<u32>()
-                .unwrap_or(0)
-                > 3
-    });
+    let later = SystemTime::now() + Duration::from_millis(600);
+    until(|| dir.join("cancel").exists() || renewed(&dir) > later);
     assert!(!dir.join("cancel").exists());
     signal(job["keeper"].as_i64().unwrap() as i32, libc::SIGTERM);
     until(|| c.try_wait().unwrap().is_some());
@@ -400,15 +432,8 @@ fn failed_looks_retry() {
     fs::rename(&path, &saved).unwrap();
     let dir = h.state.join("jobs").join(job["id"].as_str().unwrap());
     write(&dir.join("cancel"), "");
-    until(|| {
-        fs::read_to_string(dir.join("lease"))
-            .unwrap()
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(0)
-            > 3
-            || b.child.try_wait().unwrap().is_some()
-    });
+    let later = SystemTime::now() + Duration::from_millis(600);
+    until(|| renewed(&dir) > later || b.child.try_wait().unwrap().is_some());
     fs::rename(saved, path).unwrap();
     b.end(143);
     assert!(!h.root.join("bad").exists());

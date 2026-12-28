@@ -68,7 +68,7 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `room.toml` | what this computer gives. Written by a person, only read by `bock` |
 | `jobs/ID/request.json` | the command, folder, needs. Never changed |
 | `jobs/ID/alive` | locked by keeper and guard as long as one of them lives |
-| `jobs/ID/lease` | rewritten by the caller to say "I'm still here" |
+| `jobs/ID/lease` | an empty file. The caller sets its time to say "I'm still here", which works on a full disk too |
 | `jobs/ID/cancel` | exists when somebody wants the job stopped |
 | `jobs/ID/output` | written directly by the command |
 | `jobs/ID/result.json` | exit code or reason. When it exists, the job is over and `output` is complete |
@@ -149,7 +149,7 @@ A process that leaves the group on purpose, such as a build daemon, is not stopp
 
 ### Lease
 
-Every job has a lease of 2 minutes, and the caller renews it every 15 seconds by rewriting `jobs/ID/lease`. The keeper notes when it last saw the file change, on a clock that stands still while the computer sleeps. When the lease has run out, the keeper stops the job and frees its place.
+Every job has a lease of 2 minutes, and the caller renews it every 15 seconds by setting the time of `jobs/ID/lease`. The keeper notes when it last saw that time change, on a clock that stands still while the computer sleeps. When the lease has run out, the keeper stops the job and frees its place.
 
 Ctrl-C, SIGTERM or SIGHUP to the caller cancels the job at once. The lease is for callers that can't say goodbye.
 

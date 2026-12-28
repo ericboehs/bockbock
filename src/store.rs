@@ -186,11 +186,12 @@ impl Store {
             lock.lock()?;
             let jobs = store.0.join("jobs");
             let queue = store.0.join("queue.json");
+            // jobs/ comes last: with it but without queue.json, something was lost.
             if !jobs.try_exists()? {
-                fs::create_dir(&jobs)?;
                 if open(&queue, false)?.is_none() {
                     save(&queue, &Queue::empty())?
                 }
+                fs::create_dir(&jobs)?;
             }
         }
         store.clean(&store.lock()?.q)?;
@@ -317,8 +318,9 @@ impl Locked<'_> {
     }
     pub fn finish(&mut self, i: usize, result: Outcome) -> Result<()> {
         let e = &self.q.jobs[i];
-        let path = self.store.dir(&e.job.id).join("result.json");
-        if open(&path, false)?.is_none() {
+        let dir = self.store.dir(&e.job.id);
+        let path = dir.join("result.json");
+        if dir.try_exists()? && open(&path, false)?.is_none() {
             save(&path, &result)?;
             let end = now();
             let start = if e.running { e.job.since } else { end };
