@@ -49,6 +49,7 @@ fn waiting_deaths() {
 
 fn crash(target: &str, ignore: bool) {
     let h = Home::new();
+    let start = Instant::now();
     let trap = if ignore { "trap '' TERM;" } else { "" };
     let mut run = h.spawn(
         "victim",
@@ -60,7 +61,6 @@ fn crash(target: &str, ignore: bool) {
     let cmd = Sleeper(entry["command"]["pid"].as_i64().unwrap() as i32);
     let keeper = entry["keeper"].as_i64().unwrap() as i32;
     let guard = entry["guard"]["pid"].as_i64().unwrap() as i32;
-    let start = Instant::now();
     match target {
         "caller" => {
             run.child.kill().unwrap();

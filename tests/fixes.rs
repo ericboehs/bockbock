@@ -414,6 +414,26 @@ fn failed_looks_retry() {
     assert!(!h.root.join("bad").exists());
 }
 #[test]
+fn nested_exec_error_keeps_stderr() {
+    let h = Home::new();
+    let o = h.call(
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            r#""$BIN" run -- ./missing 2> diagnostic"#,
+        ],
+        127,
+    );
+    assert!(o.stdout.is_empty());
+    assert!(
+        fs::read_to_string(h.root.join("diagnostic"))
+            .unwrap()
+            .starts_with("bock: can't start ./missing:")
+    );
+}
+#[test]
 fn exec_errors_are_not_command_output() {
     let h = Home::new();
     write(&h.root.join("blocked"), "bad");
