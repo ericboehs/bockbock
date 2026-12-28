@@ -244,11 +244,33 @@ pub fn gone(group: i32) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn possible_member(group: i32, pgid: i32, errno: Option<i32>) -> bool {
+    pgid == group || (pgid == -1 && errno != Some(libc::ESRCH))
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn unreadable_stat_membership() {
+    assert!(possible_member(42, 42, None));
+    assert!(!possible_member(42, 41, Some(libc::EPERM)));
+    assert!(!possible_member(42, -1, Some(libc::ESRCH)));
+    assert!(possible_member(42, -1, Some(libc::EPERM)));
+    assert!(possible_member(42, -1, None));
+}
+
 pub fn members(group: i32) -> io::Result<bool> {
     let live = |pid| {
         pid != group
             && match info(pid) {
                 Ok(p) => p.is_some_and(|p| p.0 == group),
+                #[cfg(target_os = "linux")]
+                Err(_) => {
+                    // SAFETY: getpgid only queries the numeric PID from procfs.
+                    let pgid = unsafe { libc::getpgid(pid) };
+                    possible_member(group, pgid, io::Error::last_os_error().raw_os_error())
+                }
+                #[cfg(target_os = "macos")]
                 Err(e) => !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
             }
     };
