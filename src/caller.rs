@@ -189,27 +189,44 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
         return Err("invalid number".into());
     }
     let s = Store::open()?;
-    let mut found = None;
     let l = s.look()?;
-    for (dir, suffix) in [("jobs", ""), ("calls", ".json")] {
+    let mut found: Vec<_> =
+        l.q.jobs
+            .iter()
+            .filter(|e| e.job.id.starts_with(prefix))
+            .map(|e| e.job.id.clone())
+            .collect();
+    for (dir, suffix) in [("calls", ".json"), ("jobs", "")] {
+        if dir == "jobs" && !found.is_empty() {
+            break;
+        }
         for entry in fs::read_dir(s.0.join(dir))? {
-            let name = entry?.file_name();
-            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(suffix)) else {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_suffix(suffix)) else {
                 continue;
             };
             if !store::valid(id) || !id.starts_with(prefix) {
                 continue;
             }
-            if found.replace(id.to_owned()).is_some_and(|old| old != id) {
-                if cancel && l.q.jobs.iter().any(|j| j.job.id.starts_with(prefix)) {
-                    drop(l);
-                    return crate::status::cancel(&s, prefix);
-                }
-                return Err("ambiguous job number".into());
+            let candidate = if dir == "calls" {
+                serde_json::from_slice::<Call>(&store::read(&entry.path())?.ok_or("missing call")?)?
+                    .on
+                    .is_some()
+            } else {
+                store::read(&entry.path().join("result.json"))?.is_some()
+            };
+            if candidate {
+                found.push(id.to_owned())
             }
         }
     }
-    let id = found.unwrap_or_else(|| prefix.into());
+    let id = match found.len() {
+        0 if cancel => return Err("unknown job".into()),
+        0 => return Ok(unknown()),
+        1 => found.pop().unwrap(),
+        _ => return Err(format!("ambiguous job number: {}", found.join(", ")).into()),
+    };
     let data = store::read(&s.0.join(format!("calls/{id}.json")))?;
     let call: Call = match data {
         Some(bytes) => serde_json::from_slice(&bytes)?,
@@ -218,9 +235,6 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
     drop(l);
     if cancel && call.on.is_none() {
         return crate::status::cancel(&s, &id);
-    }
-    if !store::valid(&id) {
-        return Ok(unknown());
     }
     let req = Request {
         id,

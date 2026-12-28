@@ -7,31 +7,14 @@ use std::io::Write;
 
 pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
     let l = s.look()?;
-    let mut active = l.q.jobs.iter().filter(|e| e.job.id.starts_with(id));
-    if let Some(e) = active.next() {
-        if active.next().is_some() {
-            return Err("ambiguous job number".into());
-        }
-        store::file(&s.dir(&e.job.id).join("cancel"))?;
+    if l.q.jobs.iter().any(|e| e.job.id == id) {
+        store::file(&s.dir(id).join("cancel"))?;
         return Ok(Outcome::new(0, "cancel requested"));
     }
-    let mut found = None;
-    for item in std::fs::read_dir(s.0.join("jobs"))? {
-        let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
-        if store::valid(&name)
-            && name.starts_with(id)
-            && store::read(&item.path().join("result.json"))?.is_some()
-            && found.replace(name).is_some()
-        {
-            return Err("ambiguous job number".into());
-        }
+    if s.dir(id).try_exists()? && store::read(&s.dir(id).join("result.json"))?.is_some() {
+        return Ok(Outcome::new(0, &format!("{id} already over")));
     }
-    drop(l);
-    Ok(Outcome::new(
-        0,
-        &format!("{} already over", found.ok_or("unknown job")?),
-    ))
+    Err("unknown job".into())
 }
 
 pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {

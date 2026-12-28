@@ -570,6 +570,30 @@ fn environment_in_memory() {
     clean(&p.far.state, value);
 }
 #[test]
+fn ambiguous_route() {
+    let p = Pair::new();
+    let mut r = p
+        .local
+        .spawn("local", &[], "echo $$ > ready; exec sleep 30");
+    p.local.pid("ready");
+    let job = p.local.find("local");
+    let id = job["id"].as_str().unwrap();
+    let prefix = &id[..7];
+    let far = format!("{prefix}{}", if id.ends_with('0') { "1" } else { "0" });
+    write(
+        &p.local.state.join(format!("calls/{far}.json")),
+        r#"{"on":"studio","offset":0}"#,
+    );
+    for (action, code) in [("cancel", 2), ("wait", 76)] {
+        let o = p.local.call(&[action, prefix], code);
+        says(&o, id);
+        says(&o, &far);
+    }
+    assert!(!p.local.state.join("jobs").join(id).join("cancel").exists());
+    p.local.call(&["cancel", id], 0);
+    r.end(143);
+}
+#[test]
 fn status_cancel_and_nested() {
     let p = Pair::new();
     let r = Running::start(&mut p.run(GATE));
