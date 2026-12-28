@@ -38,14 +38,10 @@ pub fn cancel(s: &Store, id: &str) -> Result<()> {
 
 pub fn show(s: &Store, json: bool) -> Result<()> {
     let room = s.room()?;
-    let (mut q, held) = {
+    let (q, held) = {
         let l = s.look()?;
         (l.q, l.held)
     };
-    for e in &mut q.jobs {
-        e.job.project = e.job.project.replace(char::is_control, " ");
-        e.job.what = e.job.what.replace(char::is_control, " ");
-    }
     let line = q.waiting();
     let mut running = vec![];
     let mut waiting = vec![];
@@ -74,7 +70,10 @@ pub fn show(s: &Store, json: bool) -> Result<()> {
         .max()
         .unwrap_or(0);
     for j in q.running().chain(line.iter().copied()) {
-        let mut value = json!(j);
+        let mut row = j.clone();
+        row.project = row.project.replace(char::is_control, " ");
+        row.what = row.what.replace(char::is_control, " ");
+        let mut value = json!(row);
         let seconds = store::now().saturating_sub(j.since);
         let age = if seconds < 60 {
             format!("{seconds}s")
@@ -87,6 +86,7 @@ pub fn show(s: &Store, json: bool) -> Result<()> {
             } else {
                 format!("waits for {}: {}", line[0].project, line[0].what)
             };
+            let why = why.replace(char::is_control, " ");
             value["place"] = json!(i + 1);
             value["why"] = json!(why);
             waiting.push(value);
@@ -112,7 +112,7 @@ pub fn show(s: &Store, json: bool) -> Result<()> {
             writeln!(
                 out,
                 "{label:5}  {}  {:project$}  {:what$}  {:3} cpu  {:3} GB   {detail}",
-                j.id, j.project, j.what, j.needs.cpu, j.needs.mem_gb
+                j.id, row.project, row.what, j.needs.cpu, j.needs.mem_gb
             )?
         }
     }

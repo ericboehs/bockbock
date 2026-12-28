@@ -105,3 +105,28 @@ fn full_pipe_recovers_dead_supervisors() {
 fn full_merged_pipe_does_not_block_interrupt() {
     stalled(true)
 }
+
+#[test]
+fn status_preserves_project_turns() {
+    let h = Home::new();
+    let _holder = h.spawn(
+        "holder",
+        &["--alone", "--project", "a\tb"],
+        "echo $$ > ready; exec sleep 60",
+    );
+    h.pid("ready");
+    let _old = h.spawn("old", &["--project", "a\tb"], "true");
+    h.find("old");
+    let _new = h.spawn("new", &["--project", "a b"], "true");
+    h.find("new");
+    let waiting = &h.status()["waiting"];
+    assert_eq!(waiting[0]["what"], "new");
+    assert_eq!(waiting[0]["why"], "a b: holder runs alone");
+    assert_eq!(waiting[1]["why"], "waits for a b: new");
+    let text = String::from_utf8(h.call(&["status"], 0).stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("NEXT") && l.contains("new"))
+    );
+    assert!(!text.contains('\t'));
+}
