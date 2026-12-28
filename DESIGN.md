@@ -39,25 +39,27 @@ bock run --on any ...                                  (step 5)
 ```
 
 - Without `--on`, a job runs on this computer. `--here` says so explicitly.
-- A job that doesn't say what it needs counts as half of the room.
-- `--project` defaults to the name of the git folder, `--what` to the name of the program.
-- The job's output goes to stdout, with stdout and stderr of the command in one stream, in the order they were written. Everything `bock` itself says goes to stderr and starts with `bock: `. The command's stdin is empty.
+- A job that doesn't say what it needs counts as half of the room, rounded down.
+- `--project` defaults to the name of the git repository's main folder, so all worktrees of a repository are one project. `--what` defaults to the name of the program.
+- The job's output goes to stdout, with stdout and stderr of the command in one stream, in the order they were written. What `bock` says about a job, and errors, go to stderr and start with `bock: `. The command's stdin is empty.
+- `bock status`, `--help` and `--version` print to stdout.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
 | the command's own | the command ended. A command killed by signal N gives 128+N |
-| 2 | `bock` was called wrongly, or the job asks for more than the computer gives. Nothing ran |
+| 2 | nothing ran: `bock` was called wrongly, its files can't be used, or the job asks for more than the computer gives |
 | 75 | not finished yet: run `bock wait ID` *(step 2)* |
 | 76 | the computer lost the job, or `bock` can't tell what became of it |
+| 126, 127 | the program may not be executed, or doesn't exist |
 | 143 | `bock` stopped the job: cancelled, over its time limit, or its caller was gone |
 
 A command may use any of these numbers itself. The last line on stderr always says which it was.
 
 ## Files
 
-Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/state/bock`. The folder must be on a local disk, belong to the user and be closed to everyone else; otherwise `bock` refuses to work.
+Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/state/bock`. The folder must be on a local disk, belong to the user and be closed to everyone else; otherwise `bock` refuses to work. The files `bock` opens in it must belong to the user and not be links.
 
 | File | What |
 |---|---|
@@ -73,9 +75,11 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `history.jsonl` | one line per finished job: project, words, needs, waited, ran, how it ended. Never the command |
 | `folders/` | warm build folders *(step 3)* |
 
-`queue.json` and `result.json` are replaced whole (write a new file, sync, rename), so a reader never sees half of one. `queue.json` has a format number; a program that finds a newer one, or a file it can't read, stops with an error and never starts over with an empty queue.
+`queue.json` and `result.json` are replaced whole (write a new file, sync, rename), so a reader never sees half of one. `queue.json` has a format number; a program that finds a newer one, or a file that is missing or that it can't read, stops with an error and never starts over with an empty queue.
 
-A finished job's folder is deleted after a day.
+An error about one job never harms the others: that job keeps its place until the matter is clear, and the look goes on. A mistake in `room.toml` is reported to whoever calls `bock`, and waiting jobs go on with the last room they could read.
+
+A finished job's folder is deleted after a day. If `bock` dies between two steps of finishing a job, its line in the history may be missing.
 
 **Job numbers** are 8 random hex digits, made by the caller. Asking twice with the same number and the same request finds the same job. The same number with a different request is refused. Commands accept the beginning of a number if only one job fits.
 
@@ -108,7 +112,7 @@ If `room.toml` becomes smaller while jobs run, they finish. If a waiting job no 
 2. then the project whose last start is longest ago; one that never started comes first;
 3. then who came first.
 
-Only the first job may start. If it doesn't fit, everybody waits. So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. The price is that a small job sometimes waits although it would fit; the history shows how often.
+Only the first job may start. If it doesn't fit, everybody waits. So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
 
 "Last start" and "came first" are counters in `queue.json`, not times, so changing the clock doesn't change the order.
 
@@ -135,7 +139,11 @@ The guard holds the reading end of a pipe from the keeper. If the keeper dies, t
 
 Stopping always means: SIGTERM to the process group, up to 10 seconds of patience, then SIGKILL.
 
-If somebody kills keeper *and* guard, the next look finds `alive` free while the command may still run. It compares the process number **and start time** of guard and command with those in `queue.json`. If one of them matches and is in the recorded group, the group gets SIGKILL, and the place is freed by a later look, once the group is empty. If neither matches, nothing is killed. `bock` never sends a signal to a process it can't identify.
+If somebody kills keeper *and* guard, the next look finds `alive` free while the command may still run. It compares the process number **and start time** of guard and command with those in `queue.json`. If one of them matches and is in the recorded group, the group gets SIGKILL, and the place is freed by a later look, once the kernel says that the group no longer exists. If neither matches, nothing is killed: `bock` never sends a signal to a process it can't identify. If the group still exists then, the job keeps its place, and `bock status` shows it as held, with the group's number, for a person to look at.
+
+Between this check and the signal lie two system calls. For the signal to reach a stranger, the group would have to end and its number be used again in that moment.
+
+The queue also notes for which start of the computer a job was put in line. After a restart nothing of the job can be left, so its place is freed without any check or signal.
 
 A process that leaves the group on purpose, such as a build daemon, is not stopped and not counted.
 
@@ -165,7 +173,7 @@ Over ssh *(step 2)* the caller sends a heartbeat through the connection, and the
 
 ### A job inside a job
 
-A job finds its own number in `BOCK_JOB`. `bock run` inside a running job of the same computer runs its command directly, in that job's place, so nothing waits for itself.
+A job finds its own number in `BOCK_JOB`, and everything it starts inherits it. `bock run` inside a running job of the same computer runs its command directly, in that job's place, so nothing waits for itself.
 
 ## Over ssh *(step 2)*
 
