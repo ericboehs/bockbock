@@ -785,9 +785,12 @@ fn environment_in_memory() {
         2,
     );
     call(p.run("true").env("BOCK_JOB", "abcd1234"), 0);
+    // A returned result can precede the detached keeper's final queue rename.
+    until(|| p.far.queue()["jobs"].as_array().is_some_and(Vec::is_empty));
     clean(&p.far.state, "abcd1234");
     let value = "sample-314";
     call(p.cmd(&args).env("MESSAGE", value), 0);
+    until(|| p.far.queue()["jobs"].as_array().is_some_and(Vec::is_empty));
     clean(&p.local.state, value);
     clean(&p.far.state, value);
 }
