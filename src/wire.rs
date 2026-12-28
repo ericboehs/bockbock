@@ -46,10 +46,8 @@ impl Link {
         } else {
             None
         };
-        Ok(Self::new(
-            input,
-            io::stdout().as_fd().try_clone_to_owned()?.into(),
-        ))
+        let output = io::stdout().as_fd().try_clone_to_owned()?;
+        Ok(Self::new(input, output.into()))
     }
     fn new(input: Option<File>, output: File) -> Self {
         Self {

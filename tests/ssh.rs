@@ -33,10 +33,11 @@ case ${MODE:-} in
   banner) echo welcome; echo greeting;;
   version) echo '{"bock":2}'; exit 0;;
   fail) echo 'no route' >&2; exit 255;;
-  first|junk|down)
+  first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
         echo '{"bock":1}'
         read -r request
+        if test "$MODE" = blind; then printf '%s\n' "$request" | "$BIN" far >/dev/null; fi
         test "$MODE" != junk || echo 'not a frame'
         exit 0
     fi
@@ -194,14 +195,13 @@ fn cut_waiting_running_and_finished() {
 }
 #[test]
 fn cut_before_answer() {
-    let p = Pair::new();
-    let o = call(
-        p.run("echo once >> count; printf ok").env("MODE", "first"),
-        0,
-    );
-    assert_eq!(o.stdout, b"ok");
-    assert_eq!(p.connections().len(), 2);
-    assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+    for mode in ["first", "blind"] {
+        let p = Pair::new();
+        let o = call(p.run("echo once >> count; printf ok").env("MODE", mode), 0);
+        assert_eq!(o.stdout, b"ok");
+        assert_eq!(p.connections().len(), 2);
+        assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+    }
 }
 #[test]
 fn disconnect_is_not_cancel() {
@@ -453,6 +453,18 @@ fn budget_and_resume() {
         assert_eq!(all, b"firstlast");
         assert!(call(&mut p.cmd(&["wait", id]), 0).stdout.is_empty());
     }
+}
+#[test]
+fn confirmed_job_expires() {
+    let p = Pair::new();
+    let o = call(&mut p.run("echo $BOCK_JOB"), 0);
+    let id = std::str::from_utf8(&o.stdout).unwrap().trim();
+    let path = p.far.state.join("jobs").join(id);
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(90000))
+        .unwrap();
+    says(&call(&mut p.cmd(&["wait", id]), 76), "no longer knows");
 }
 #[test]
 fn budget_disconnected_and_expiry() {

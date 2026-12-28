@@ -67,25 +67,21 @@ fn dispatch() -> Result<Option<Outcome>> {
         ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
         ("far", []) => wire::far(mask)?,
         ("status", _) => {
-            let mut json = false;
-            let mut on = None;
-            let mut it = rest.into_iter();
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--json" if !json => json = true,
-                    "--on" if on.is_none() => on = Some(it.next().ok_or("missing host")?),
-                    _ => return Err("invalid status option".into()),
-                }
-            }
+            let flags: Vec<_> = rest.iter().map(String::as_str).collect();
+            let (json, on) = match flags.as_slice() {
+                [] => (false, None),
+                ["--json"] => (true, None),
+                ["--on", host] => (false, Some(*host)),
+                ["--json", "--on", host] | ["--on", host, "--json"] => (true, Some(*host)),
+                _ => return Err("invalid status option".into()),
+            };
             if let Some(host) = on {
                 let mut req = caller::Request {
                     status: Some(json),
                     ..Default::default()
                 };
-                let end = wire::remote(&host, &mut req, None)?;
-                if end.code != 0 {
-                    return Ok(Some(end));
-                }
+                let end = wire::remote(host, &mut req, None)?;
+                return Ok((end.code != 0).then_some(end));
             } else {
                 status::show(&Store::open()?, json, &mut io::stdout().lock())?
             }
@@ -93,7 +89,14 @@ fn dispatch() -> Result<Option<Outcome>> {
         ("cancel" | "wait", [id])
             if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
-            return Ok(Some(caller::resume(id, action == "cancel")?));
+            let end = caller::resume(id, action == "cancel")?;
+            if action != "cancel" || end.code != 0 {
+                return Ok(Some(end));
+            }
+            if end.reason.ends_with("already over") {
+                let reason = end.reason.replace(char::is_control, " ");
+                writeln!(io::stderr(), "bock: {reason}")?
+            }
         }
         ("run", _) => {
             let opts = caller::parse(rest)?;
@@ -113,12 +116,8 @@ fn main() {
     if !process::CANCEL.load(std::sync::atomic::Ordering::Relaxed)
         || process::writable(2, Duration::from_millis(100))
     {
-        let _ = writeln!(
-            io::stderr(),
-            "bock: {} ({})",
-            end.reason.replace(char::is_control, " "),
-            end.code
-        );
+        let reason = end.reason.replace(char::is_control, " ");
+        let _ = writeln!(io::stderr(), "bock: {reason} ({})", end.code);
     }
     std::process::exit(end.code.into());
 }

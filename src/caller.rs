@@ -10,12 +10,9 @@ use lexopt::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::{Seek, SeekFrom},
-};
-use std::{
     env,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
@@ -172,21 +169,15 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let id = format!("{:08x}", u32::from_ne_bytes(bytes));
     let call = Call {
-        seen: false,
         on: o.on.take(),
-        offset: 0,
+        ..Default::default()
     };
-    invoke(
-        &Store::open()?,
-        call,
-        Request {
-            id,
-            run: Some(o),
-            ..Default::default()
-        },
-        mask,
-        start,
-    )
+    let req = Request {
+        id,
+        run: Some(o),
+        ..Default::default()
+    };
+    invoke(&Store::open()?, call, req, mask, start)
 }
 
 pub fn resume(prefix: &str, cancel: bool) -> Result<Outcome> {
@@ -224,17 +215,12 @@ pub fn resume(prefix: &str, cancel: bool) -> Result<Outcome> {
     if !store::valid(&id) {
         return Ok(unknown());
     }
-    invoke(
-        &s,
-        call,
-        Request {
-            id,
-            cancel,
-            ..Default::default()
-        },
-        0,
-        clock(),
-    )
+    let req = Request {
+        id,
+        cancel,
+        ..Default::default()
+    };
+    invoke(&s, call, req, 0, clock())
 }
 
 fn invoke(
@@ -391,10 +377,13 @@ pub fn serve(
             }
         }
     } else {
-        if !exists || !done && !queued && store::file(&dir.join("alive"))?.try_lock().is_ok() {
+        if !exists {
             return Ok(unknown());
         }
         if !done {
+            if !queued && store::file(&dir.join("alive"))?.try_lock().is_ok() {
+                return Ok(Outcome::new(76, "keeper lost before registration"));
+            }
             store::file(&dir.join("lease"))?.set_len(0)?;
         }
     }
@@ -477,13 +466,14 @@ fn follow(
             look = clock() + time.tick();
         }
         if link.far() {
-            match link.receive()? {
-                Some(Frame::Heartbeat(true)) => lease.set_modified(SystemTime::now())?,
-                Some(Frame::Cancel(true)) => {
+            match link.receive() {
+                Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
+                Ok(Some(Frame::Cancel(true))) => {
                     store::file(&dir.join("cancel"))?;
                 }
-                None => (),
-                _ => return Err("invalid frame".into()),
+                Ok(None) => (),
+                // A dead peer may still hold the output pipe open. Don't flush into it.
+                _ => std::process::exit(0),
             }
         } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
             store::file(&dir.join("cancel"))?;
