@@ -163,15 +163,18 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
     let mut stdout = io::stdout().lock();
     let mut next = clock();
     let mut count = 0u64;
-    let mut dead = false;
+    let mut dead = None;
     let mut broken = false;
     loop {
-        if !dead {
-            dead = p::wait(pid, false)?.is_some()
+        if dead.is_none() && p::wait(pid, false)?.is_some() {
+            dead = Some(clock());
         }
-        if dead {
+        if let Some(when) = dead {
             let l = store.look()?;
-            if !l.q.jobs.iter().any(|e| e.job.id == task.job.id)
+            // Unknown surviving group members still reserve the place, but the
+            // caller cannot wait indefinitely for a result no one can establish.
+            if (!l.q.jobs.iter().any(|e| e.job.id == task.job.id)
+                || clock() - when > task.time.patience + Duration::from_secs(5))
                 && !dir.join("result.json").try_exists()?
             {
                 return Ok(Outcome::new(76, "keeper lost"));
@@ -183,7 +186,7 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
             let mut left = if result.is_some() {
                 u64::MAX
             } else {
-                output.metadata()?.len()
+                1024 * 1024
             };
             while left > 0 {
                 let n = output.read(&mut buf)?;
@@ -203,6 +206,9 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
             }
         }
         if let Some(data) = result {
+            if dead.is_none() {
+                p::wait(pid, true)?;
+            }
             return Ok(serde_json::from_slice(&data)?);
         }
         if p::CANCEL.load(Ordering::Relaxed) {

@@ -107,17 +107,14 @@ impl Task<'_> {
             std::process::exit(if ok { 0 } else { 76 });
         }
         drop(other);
-        let mut result = Outcome::new(76, "guard lost");
-        let mut stopped = false;
+        let mut result = None;
         control.set_read_timeout(Some(self.time.look.min(Duration::from_millis(100))))?;
         loop {
             let mut byte = [0];
             match control.read(&mut byte) {
                 Ok(0) => break,
                 Ok(_) => {
-                    if !stopped {
-                        result = Outcome::command(byte[0]);
-                    }
+                    result.get_or_insert_with(|| Outcome::command(byte[0]));
                 }
                 Err(e)
                     if matches!(
@@ -129,11 +126,13 @@ impl Task<'_> {
                 }
                 Err(_) => break,
             }
-            if !stopped && result.reason != "command exited" {
+            if result.is_none() {
                 let over = clock() - start >= self.limit;
                 if over || self.cancelled(lease).unwrap_or(true) {
-                    result = Outcome::new(143, if over { "time limit" } else { "cancelled" });
-                    stopped = true;
+                    result = Some(Outcome::new(
+                        143,
+                        if over { "time limit" } else { "cancelled" },
+                    ));
                     let _ = control.shutdown(Shutdown::Write);
                 }
             }
@@ -146,7 +145,7 @@ impl Task<'_> {
             sleep(self.time.tick())
         }
         p::wait(group, true)?;
-        Ok(result)
+        Ok(result.unwrap_or_else(|| Outcome::new(76, "guard lost")))
     }
 
     fn stop(&self, group: i32) -> Result<()> {
