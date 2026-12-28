@@ -32,6 +32,16 @@ pub fn signals(reset: bool) {
     }
 }
 
+pub fn writable(fd: i32, timeout: Duration) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: poll points to one writable pollfd. ERR/HUP also wake a blocked caller.
+    unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) > 0 }
+}
+
 pub fn fork() -> io::Result<i32> {
     // SAFETY: bock is single-threaded; children exit without unwinding the parent's stack.
     match unsafe { libc::fork() } {
