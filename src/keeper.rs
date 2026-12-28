@@ -53,7 +53,7 @@ impl Task<'_> {
         )
     }
 
-    pub fn keep(&self, registered: &mut bool) -> Result<()> {
+    pub fn keep(&self) -> Result<()> {
         p::detach()?;
         let dir = self.store.dir(&self.job.id);
         // Both supervisor processes inherit this open description. Never explicitly unlock it.
@@ -86,7 +86,6 @@ impl Task<'_> {
             l.save()?;
             drop(l);
         }
-        *registered = true;
         let mut room = self.room;
         let mut last = clock();
         let mut cancelled = None;

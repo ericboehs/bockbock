@@ -37,7 +37,15 @@ case ${MODE:-} in
     if mkdir "$FAR/once" 2>/dev/null; then
         echo '{"bock":1}'
         read -r request
-        if test "$MODE" = blind; then printf '%s\n' "$request" | "$BIN" far >/dev/null; fi
+        if test "$MODE" = blind; then
+            printf '%s\n' "$request" | "$BIN" far >/dev/null
+            i=0
+            while ! test -s "$FAR/count" && test "$i" -lt 60; do
+                sleep .02
+                i=$((i+1))
+            done
+            test ! -s "$FAR/count" || touch "$FAR/ran-before-retry"
+        fi
         test "$MODE" != junk || echo 'not a frame'
         exit 0
     fi
@@ -199,6 +207,9 @@ fn cut_before_answer() {
         let p = Pair::new();
         let o = call(p.run("echo once >> count; printf ok").env("MODE", mode), 0);
         assert_eq!(o.stdout, b"ok");
+        if mode == "blind" {
+            assert!(p.far.root.join("ran-before-retry").exists());
+        }
         assert_eq!(p.connections().len(), 2);
         assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
     }
@@ -263,7 +274,7 @@ fn concurrent_replay() {
         answer(again, 0);
         let mut bad = far_request(&p);
         submit(&mut bad, &id, "echo bad >> count");
-        answer(bad, 2);
+        answer(bad, 76);
         assert_eq!(
             fs::read_to_string(p.far.root.join("count"))
                 .unwrap()
@@ -505,7 +516,7 @@ fn confirmed_job_expires() {
         .unwrap()
         .set_modified(SystemTime::now() - Duration::from_secs(90000))
         .unwrap();
-    says(&call(&mut p.cmd(&["wait", id]), 76), "no longer knows");
+    says(&call(&mut p.cmd(&["wait", id]), 76), "not known there");
 }
 #[test]
 fn budget_disconnected_and_expiry() {
@@ -518,7 +529,7 @@ fn budget_disconnected_and_expiry() {
     let id = number(&o);
     says(
         &call(&mut p.cmd(&["wait", id]), 76),
-        "never arrived, safe to run again",
+        "not known there; look at bock status before running it again",
     );
     let path = p.local.state.join(format!("calls/{id}.json"));
     fs::File::open(&path)
@@ -527,7 +538,7 @@ fn budget_disconnected_and_expiry() {
         .unwrap();
     p.local.call(&["status"], 0);
     assert!(!path.exists());
-    says(&p.local.call(&["wait", "1234abcd"], 76), "never arrived");
+    says(&p.local.call(&["wait", "1234abcd"], 76), "not known there");
 }
 fn clean(path: &Path, needle: &str) {
     for f in fs::read_dir(path).unwrap() {
@@ -568,6 +579,59 @@ fn environment_in_memory() {
     call(p.cmd(&args).env("MESSAGE", value), 0);
     clean(&p.local.state, value);
     clean(&p.far.state, value);
+}
+#[test]
+fn note_failure_preserves_code() {
+    let p = Pair::new();
+    let o = call(
+        &mut p.cmd(&[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            r#"mkdir "$BOCK_HOME/calls/$BOCK_JOB.tmp"; exit 3"#,
+        ]),
+        3,
+    );
+    says(&o, "wait may show output again");
+    says(&o, "command exited");
+}
+#[test]
+fn uncertain_errors() {
+    let p = Pair::new();
+    call(
+        &mut p.cmd(&["run", "--on", "studio", "--cpu", "11", "--", "true"]),
+        2,
+    );
+    assert_eq!(fs::read_dir(p.far.state.join("jobs")).unwrap().count(), 0);
+    let r = Running::start(&mut p.run(GATE));
+    p.far.pid("ready");
+    let dir = p.dir();
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let stopped = Stopped::new(p.ssh());
+    p.release();
+    until(|| dir.join("result.json").exists());
+    write(&p.far.state.join("queue.json"), "bad");
+    stopped.kill();
+    says(&r.end(76), "queue.json");
+    says(&call(&mut p.cmd(&["wait", id]), 76), "queue.json");
+    write(&p.local.state.join("queue.json"), "bad");
+    says(&call(&mut p.cmd(&["wait", id]), 76), "queue.json");
+}
+#[test]
+fn reattached_dead_keeper() {
+    let p = Pair::new();
+    let o = call(
+        &mut p.cmd(&[
+            "run", "--on", "studio", "--for", "2s", "--", "sh", "-c", GATE,
+        ]),
+        75,
+    );
+    let dir = p.dir();
+    fs::create_dir(dir.join("result.tmp")).unwrap();
+    p.release();
+    let w = call(&mut p.cmd(&["wait", "--for", "10s", number(&o)]), 76);
+    says(&w, "keeper lost");
 }
 #[test]
 fn ambiguous_route() {

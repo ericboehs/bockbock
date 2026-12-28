@@ -25,7 +25,6 @@ use std::{
 pub enum Frame {
     Bock(u32),
     Heartbeat(bool),
-    Joined(bool),
     Cancel(bool),
     Output(usize),
     Status(Vec<String>),
@@ -148,6 +147,11 @@ pub fn far(mask: u32) -> Result<()> {
             break serde_json::from_slice(&line).map_err(|_| "invalid request")?;
         }
     };
+    let error = if req.status.is_some() || req.cancel {
+        2
+    } else {
+        76
+    };
     let end = (|| -> Result<Outcome> {
         let store = Store::open()?;
         if let Some(json) = req.status {
@@ -172,7 +176,7 @@ pub fn far(mask: u32) -> Result<()> {
         }
         caller::serve(&store, &mut req, mask, &mut link, None)
     })()
-    .unwrap_or_else(|e| Outcome::new(2, &e.to_string()));
+    .unwrap_or_else(|e| Outcome::new(error, &e.to_string()));
     link.send(Frame::End(end))?;
     while !link.empty() {
         link.flush(tick)?;
@@ -267,11 +271,7 @@ impl Session<'_> {
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
                         raw = n
                     }
-                    Frame::Joined(true) => self.req.seen = true,
-                    Frame::End(end) => {
-                        self.req.seen |= end.code != 2 && !end.reason.starts_with("never arrived");
-                        return Ok(end);
-                    }
+                    Frame::End(end) => return Ok(end),
                     Frame::Heartbeat(true) => (),
                     Frame::Status(lines) if self.req.status.is_some() => {
                         for s in lines {

@@ -150,14 +150,11 @@ pub struct Request {
     #[serde(default)]
     pub cancel: bool,
     #[serde(default)]
-    pub seen: bool,
-    #[serde(default)]
-    long: bool,
+    pub long: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct Call {
-    seen: bool,
     on: Option<String>,
     offset: u64,
 }
@@ -254,7 +251,6 @@ fn invoke(
 ) -> Result<Outcome> {
     p::signals(false);
     req.offset = call.offset;
-    req.seen = call.seen;
     req.long = budget.is_some();
     let deadline = budget.and_then(|d| start.checked_add(d));
     let path = s.0.join(format!("calls/{}.json", req.id));
@@ -272,12 +268,14 @@ fn invoke(
     };
     if !req.cancel {
         call.offset = req.offset;
-        call.seen = req.seen;
         if let Err(e) = s.lock().and_then(|_lock| store::save(&path, &call)) {
-            return Ok(Outcome::new(
-                76,
-                &format!("cannot save call {}: {e}", req.id),
-            ));
+            let _ = std::io::Write::write_fmt(
+                &mut io::stderr(),
+                format_args!(
+                    "bock: cannot save call {}: {e}; wait may show output again\n",
+                    req.id
+                ),
+            );
         }
         if end.code == 75 && end.reason == "not finished"
             || end.code == 76
@@ -295,7 +293,10 @@ fn invoke(
 }
 
 fn unknown() -> Outcome {
-    Outcome::new(76, "never arrived, safe to run again")
+    Outcome::new(
+        76,
+        "not known there; look at bock status before running it again",
+    )
 }
 
 pub fn serve(
@@ -305,132 +306,125 @@ pub fn serve(
     link: &mut Link,
     deadline: Option<Duration>,
 ) -> Result<Outcome> {
-    let id = &r.id;
-    if !store::valid(id) {
-        return Err("invalid job number".into());
-    }
-    let dir = store.dir(id);
-    let l = store.look()?;
-    let mut task = None;
-    let queued = l.q.jobs.iter().any(|e| e.job.id == *id);
-    let exists = dir.try_exists()?;
-    let done = exists && store::read(&dir.join("result.json"))?.is_some();
-    if r.seen && !queued && !done {
-        return Ok(Outcome::new(76, "computer no longer knows this job"));
-    }
-    if let Some(o) = r.run.take() {
-        if o.args.first().is_none_or(String::is_empty)
-            || o.env.iter().any(|(k, v)| {
-                k.is_empty()
-                    || k.starts_with("BOCK_")
-                    || k.contains(['=', '\0'])
-                    || v.contains('\0')
-            })
-        {
-            return Err("invalid request".into());
+    let run = r.run.is_some();
+    let result = (|| -> Result<Outcome> {
+        let id = &r.id;
+        if !store::valid(id) {
+            return Err("invalid job number".into());
         }
-        let cwd = env::current_dir()?;
-        cwd.to_str().ok_or("working directory is not UTF-8")?;
-        if l.q.running().any(|j| Some(&j.id) == o.parent.as_ref()) {
-            if link.far() {
-                return Err("would wait for itself; use bock run without --on".into());
+        let dir = store.dir(id);
+        let l = store.look()?;
+        let mut task = None;
+        let queued = l.q.jobs.iter().any(|e| e.job.id == *id);
+        let exists = dir.try_exists()?;
+        let done = exists && store::read(&dir.join("result.json"))?.is_some();
+        if let Some(o) = r.run.take() {
+            if o.args.first().is_none_or(String::is_empty)
+                || o.env.iter().any(|(k, v)| {
+                    k.is_empty()
+                        || k.starts_with("BOCK_")
+                        || k.contains(['=', '\0'])
+                        || v.contains('\0')
+                })
+            {
+                return Err("invalid request".into());
             }
-            drop(l);
-            store::mask(mask);
-            let saved = io::stderr().as_fd().try_clone_to_owned()?;
-            let stderr = io::stdout().as_fd().try_clone_to_owned()?;
-            let err = Command::new(&o.args[0])
-                .args(&o.args[1..])
-                .stdin(Stdio::null())
-                .stderr(stderr)
-                .exec();
-            // SAFETY: restore the saved diagnostic descriptor after failed exec.
-            unsafe {
-                libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&saved), 2);
+            let cwd = env::current_dir()?;
+            cwd.to_str().ok_or("working directory is not UTF-8")?;
+            if l.q.running().any(|j| Some(&j.id) == o.parent.as_ref()) {
+                if link.far() {
+                    return Err("would wait for itself; use bock run without --on".into());
+                }
+                drop(l);
+                store::mask(mask);
+                let saved = io::stderr().as_fd().try_clone_to_owned()?;
+                let stderr = io::stdout().as_fd().try_clone_to_owned()?;
+                let err = Command::new(&o.args[0])
+                    .args(&o.args[1..])
+                    .stdin(Stdio::null())
+                    .stderr(stderr)
+                    .exec();
+                // SAFETY: restore the saved diagnostic descriptor after failed exec.
+                unsafe {
+                    libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&saved), 2);
+                }
+                return Ok(Outcome::failed(&o.args[0], err));
             }
-            return Ok(Outcome::failed(&o.args[0], err));
-        }
 
-        let request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
+            let request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
-        let path = dir.join("request.json");
-        if exists && let Some(old) = store::read(&path)? {
-            if serde_json::from_slice::<serde_json::Value>(&old)? != request {
-                return Err("different request for same number".into());
-            }
-        } else {
-            if queued || done {
+            let path = dir.join("request.json");
+            let old = if exists { store::read(&path)? } else { None };
+            if let Some(bytes) = &old {
+                if serde_json::from_slice::<serde_json::Value>(bytes)? != request {
+                    return Err("different request for same number".into());
+                }
+            } else if queued || done {
                 return Err("missing request".into());
             }
-            if !exists {
-                fs::create_dir(&dir)?
+            if !queued && !done {
+                let room = store.room()?;
+                let needs = Room {
+                    cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
+                    mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
+                };
+                if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
+                    return Err("job exceeds room".into());
+                }
+                let job = Job {
+                    id: id.clone(),
+                    project: o.project.ok_or("missing project")?,
+                    what: o.what.ok_or("missing what")?,
+                    needs,
+                    priority: o.priority,
+                    alone: o.alone,
+                    since: store::now(),
+                };
+                if !exists {
+                    fs::create_dir(&dir)?;
+                }
+                if old.is_none() {
+                    store::save(&path, &request)?;
+                }
+                store::file(&dir.join("output"))?;
+                let alive = store::file(&dir.join("alive"))?;
+                if alive.try_lock().is_ok() {
+                    task = Some(Task {
+                        store,
+                        job,
+                        args: o.args,
+                        env: o.env,
+                        limit: o.limit,
+                        time: Timing::new(),
+                        mask,
+                        room,
+                    });
+                }
             }
-            store::save(&path, &request)?;
-        }
-        if !queued && !done {
-            let room = store.room()?;
-            let needs = Room {
-                cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
-                mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
-            };
-            if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
-                return Err("job exceeds room".into());
-            }
-            let job = Job {
-                id: id.clone(),
-                project: o.project.ok_or("missing project")?,
-                what: o.what.ok_or("missing what")?,
-                needs,
-                priority: o.priority,
-                alone: o.alone,
-                since: store::now(),
-            };
-            store::file(&dir.join("output"))?;
-            let alive = store::file(&dir.join("alive"))?;
-            if alive.try_lock().is_ok() {
-                task = Some(Task {
-                    store,
-                    job,
-                    args: o.args,
-                    env: o.env,
-                    limit: o.limit,
-                    time: Timing::new(),
-                    mask,
-                    room,
-                });
-            }
-        }
-    } else {
-        if !exists {
+        } else if !exists {
             return Ok(unknown());
         }
-        if !done {
-            if !queued && store::file(&dir.join("alive"))?.try_lock().is_ok() {
-                return Ok(Outcome::new(76, "keeper lost before registration"));
+        let lease = store::file(&dir.join("lease"))?;
+        if r.long && lease.metadata()?.len() == 0 {
+            lease.set_len(1)?;
+        }
+        drop(l);
+        let pid = if let Some(task) = task {
+            let child = p::fork()?;
+            if child == 0 {
+                std::process::exit(if task.keep().is_ok() { 0 } else { 76 });
             }
-        }
-    }
-    let lease = store::file(&dir.join("lease"))?;
-    if r.long && lease.metadata()?.len() == 0 {
-        lease.set_len(1)?;
-    }
-    drop(l);
-    let pid = if let Some(task) = task {
-        let child = p::fork()?;
-        if child == 0 {
-            let mut registered = false;
-            let code = match task.keep(&mut registered) {
-                Ok(()) => 0,
-                Err(_) if registered => 76,
-                Err(_) => 2,
-            };
-            std::process::exit(code);
-        }
-        Some(child)
-    } else {
-        None
-    };
-    Ok(follow(store, r, pid, link, deadline).unwrap_or_else(|e| Outcome::new(76, &e.to_string())))
+            Some(child)
+        } else {
+            None
+        };
+        follow(store, r, pid, link, deadline)
+    })();
+    Ok(result.unwrap_or_else(|e| {
+        let refused =
+            run && store::valid(&r.id) && matches!(store.dir(&r.id).try_exists(), Ok(false));
+        Outcome::new(if refused { 2 } else { 76 }, &e.to_string())
+    }))
 }
 
 fn follow(
@@ -453,44 +447,34 @@ fn follow(
     let mut buf = [0; 16384];
     loop {
         if let Some(child) = pid
-            && let Some(code) = p::wait(child, false)?
+            && p::wait(child, false)?.is_some()
         {
             pid = None;
-            if code == 2 {
-                return Ok(Outcome::new(2, "cannot join queue"));
-            }
-            dead = (code != 0).then(clock);
             look = clock();
         }
-        if result.is_none() && clock() >= look {
-            let l = if pid.is_none() {
+        if result.is_none() {
+            let l = if pid.is_none() && clock() >= look {
+                look = clock() + time.look;
                 Some(store.look()?)
-            } else if !r.seen {
-                store.lock().ok()
             } else {
                 None
             };
-            if !r.seen
-                && l.as_ref()
-                    .is_some_and(|l| l.q.jobs.iter().any(|e| e.job.id == r.id))
-            {
-                r.seen = true;
-                if link.far() {
-                    link.send(Frame::Joined(true))?;
+            if let Some(data) = store::read(&dir.join("result.json"))? {
+                result = Some(serde_json::from_slice(&data)?);
+            } else if let Some(l) = l {
+                match store::file(&dir.join("alive"))?.try_lock() {
+                    Ok(()) => {
+                        if !l.q.jobs.iter().any(|e| e.job.id == r.id)
+                            || clock() - *dead.get_or_insert_with(clock)
+                                > time.patience + Duration::from_secs(5)
+                        {
+                            result = Some(Outcome::new(76, "keeper lost"));
+                        }
+                    }
+                    Err(fs::TryLockError::WouldBlock) => dead = None,
+                    Err(e) => return Err(e.into()),
                 }
             }
-            if let Some(data) = store::read(&dir.join("result.json"))? {
-                r.seen = true;
-                result = Some(serde_json::from_slice(&data)?);
-            } else if pid.is_none()
-                && let Some(l) = l
-                && ((!l.q.jobs.iter().any(|e| e.job.id == r.id)
-                    && store::file(&dir.join("alive"))?.try_lock().is_ok())
-                    || dead.is_some_and(|t| clock() - t > time.patience + Duration::from_secs(5)))
-            {
-                result = Some(Outcome::new(76, "keeper lost"));
-            }
-            look = clock() + time.tick();
         }
         if link.far() {
             match link.receive() {
