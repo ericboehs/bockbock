@@ -39,8 +39,18 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             writeln!(out, "Nothing runs, nothing waits.")?
         }
     }
-    let project = q.jobs.iter().map(|e| e.job.project.chars().count()).max().unwrap_or(0);
-    let what = q.jobs.iter().map(|e| e.job.what.chars().count()).max().unwrap_or(0);
+    let project = q
+        .jobs
+        .iter()
+        .map(|e| e.job.project.chars().count())
+        .max()
+        .unwrap_or(0);
+    let what = q
+        .jobs
+        .iter()
+        .map(|e| e.job.what.chars().count())
+        .max()
+        .unwrap_or(0);
     for j in q.running().chain(line.iter().copied()) {
         let mut row = j.clone();
         row.project = row.project.replace(char::is_control, " ");
@@ -62,12 +72,22 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             value["place"] = json!(i + 1);
             value["why"] = json!(why);
             waiting.push(value);
-            (if i == 0 && !q.busy(j) { "NEXT" } else { "WAITS" }, format!("waits {age}: {why}"))
+            (
+                if i == 0 && !q.busy(j) {
+                    "NEXT"
+                } else {
+                    "WAITS"
+                },
+                format!("waits {age}: {why}"),
+            )
         } else {
             let row = if let Some(group) = held.get(&j.id) {
                 value["held"] = json!(true);
                 value["group"] = json!(group);
-                ("HELD", format!("group {group} still exists; cannot identify a member"))
+                (
+                    "HELD",
+                    format!("group {group} still exists; cannot identify a member"),
+                )
             } else {
                 ("RUNS", age)
             };

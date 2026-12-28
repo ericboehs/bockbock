@@ -28,7 +28,11 @@ impl Timing {
     fn new() -> Self {
         let ms = |key, default: u64| {
             Duration::from_millis(
-                env::var(key).ok().and_then(|s| s.parse().ok()).unwrap_or(default).max(1),
+                env::var(key)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(default)
+                    .max(1),
             )
         };
         Self {
@@ -94,7 +98,10 @@ fn dispatch() -> Result<Option<Outcome>> {
                 _ => return Err("invalid status option".into()),
             };
             if let Some(host) = on {
-                let mut req = caller::Request { status: Some(json), ..Default::default() };
+                let mut req = caller::Request {
+                    status: Some(json),
+                    ..Default::default()
+                };
                 let end = wire::remote(host, &mut req, None)?;
                 return Ok((end.code != 0).then_some(end));
             } else {

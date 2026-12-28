@@ -13,7 +13,10 @@ use std::{
 };
 
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 pub fn old(path: &Path, secs: u64) -> bool {
     path.symlink_metadata()
@@ -43,7 +46,12 @@ fn check(path: &Path, meta: fs::Metadata, dir: bool) -> Result<()> {
     Err(format!("{}: {why}", path.display()).into())
 }
 pub fn directory(path: &Path) -> Result<()> {
-    check(path, path.symlink_metadata().map_err(|e| format!("{}: {e}", path.display()))?, true)
+    check(
+        path,
+        path.symlink_metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+        true,
+    )
 }
 fn local(path: &Path) -> Result<()> {
     let dir = File::open(path)?;
@@ -70,7 +78,11 @@ fn local(path: &Path) -> Result<()> {
             | 0x00c36400
     );
     if remote {
-        return Err(format!("{}: state directory must be on a local disk", path.display()).into());
+        return Err(format!(
+            "{}: state directory must be on a local disk",
+            path.display()
+        )
+        .into());
     }
     Ok(())
 }
@@ -130,11 +142,19 @@ pub struct Outcome {
 }
 impl Outcome {
     pub fn new(code: u8, reason: &str) -> Self {
-        Self { code, reason: reason.into(), delivery: None }
+        Self {
+            code,
+            reason: reason.into(),
+            delivery: None,
+        }
     }
     pub fn failed(name: &str, e: std::io::Error) -> Self {
         Self::new(
-            if e.kind() == ErrorKind::NotFound { 127 } else { 126 },
+            if e.kind() == ErrorKind::NotFound {
+                127
+            } else {
+                126
+            },
             &format!("can't start {name}: {e}"),
         )
     }
@@ -315,7 +335,12 @@ impl Store {
                 return Err("invalid queue entry".into());
             }
         }
-        Ok(Locked { held: Default::default(), _lock: lock, store: self, q })
+        Ok(Locked {
+            held: Default::default(),
+            _lock: lock,
+            store: self,
+            q,
+        })
     }
     pub fn look(&self) -> Result<Locked<'_>> {
         let mut l = self.lock()?;

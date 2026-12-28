@@ -44,7 +44,10 @@ pub struct Options {
 }
 
 pub fn parse(mut rest: Vec<String>) -> Result<Options> {
-    let sep = rest.iter().position(|s| s == "--").ok_or("expected -- PROGRAM")?;
+    let sep = rest
+        .iter()
+        .position(|s| s == "--")
+        .ok_or("expected -- PROGRAM")?;
     let args = rest.split_off(sep + 1);
     if args.is_empty() || args[0].is_empty() {
         return Err("missing program".into());
@@ -103,19 +106,30 @@ pub fn duration(value: &str) -> Result<Duration> {
         .find_map(|(u, m)| value.strip_suffix(u).map(|s| (s, m)))
         .ok_or("expected seconds, minutes or hours")?;
     Ok(Duration::from_secs(
-        n.parse::<u64>()?.checked_mul(m).filter(|n| *n > 0).ok_or("invalid duration")?,
+        n.parse::<u64>()?
+            .checked_mul(m)
+            .filter(|n| *n > 0)
+            .ok_or("invalid duration")?,
     ))
 }
 
 fn name(path: &Path) -> String {
-    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn project(cwd: &Path) -> String {
-    let root = cwd.ancestors().find(|p| p.join(".git").exists()).unwrap_or(cwd);
+    let root = cwd
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+        .unwrap_or(cwd);
     if let Ok(s) = fs::read_to_string(root.join(".git"))
-        && let Some((main, _)) =
-            s.trim().strip_prefix("gitdir: ").and_then(|s| s.rsplit_once("/.git/worktrees/"))
+        && let Some((main, _)) = s
+            .trim()
+            .strip_prefix("gitdir: ")
+            .and_then(|s| s.rsplit_once("/.git/worktrees/"))
     {
         let mut path = std::path::PathBuf::new();
         for part in root.join(main).components() {
@@ -176,9 +190,18 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
         scratch = Some(temp);
         dest = Some(target);
     }
-    let call = Call { dest, on: o.on.take(), offset: 0 };
+    let call = Call {
+        dest,
+        on: o.on.take(),
+        offset: 0,
+    };
     let budget = o.budget;
-    let req = Request { id, scratch, run: Some(o), ..Default::default() };
+    let req = Request {
+        id,
+        scratch,
+        run: Some(o),
+        ..Default::default()
+    };
     invoke(&s, call, req, mask, start, budget)
 }
 
@@ -233,7 +256,11 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
     if cancel && call.on.is_none() {
         return crate::status::cancel(&s, &id);
     }
-    let req = Request { id, cancel, ..Default::default() };
+    let req = Request {
+        id,
+        cancel,
+        ..Default::default()
+    };
     invoke(&s, call, req, 0, start, budget)
 }
 
@@ -285,7 +312,9 @@ fn invoke(
             || end.reason.starts_with("lost connection")
             || end.reason.starts_with("disconnected")
         {
-            let flag = budget.map(|d| format!("--for {}s ", d.as_secs())).unwrap_or_default();
+            let flag = budget
+                .map(|d| format!("--for {}s ", d.as_secs()))
+                .unwrap_or_default();
             end.reason.push_str(&format!("; bock wait {flag}{id}"));
         }
     }
@@ -293,7 +322,10 @@ fn invoke(
 }
 
 fn unknown() -> Outcome {
-    Outcome::new(76, "not known there; look at bock status before running it again")
+    Outcome::new(
+        76,
+        "not known there; look at bock status before running it again",
+    )
 }
 
 pub fn serve(

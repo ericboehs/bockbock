@@ -72,7 +72,12 @@ pub struct Queue {
 
 impl Queue {
     pub fn empty() -> Self {
-        Self { version: 1, counter: 0, turns: BTreeMap::new(), jobs: vec![] }
+        Self {
+            version: 1,
+            counter: 0,
+            turns: BTreeMap::new(),
+            jobs: vec![],
+        }
     }
 
     pub fn start(&mut self, index: usize, now: u64) {
@@ -90,7 +95,12 @@ impl Queue {
     pub fn waiting(&self) -> Vec<&Job> {
         let mut line: Vec<_> = self.jobs.iter().filter(|e| !e.running).collect();
         line.sort_by_key(|e| {
-            (self.busy(&e.job), e.job.priority, self.turns.get(&e.job.project), e.arrival)
+            (
+                self.busy(&e.job),
+                e.job.priority,
+                self.turns.get(&e.job.project),
+                e.arrival,
+            )
         });
         line.into_iter().map(|e| &e.job).collect()
     }
@@ -160,7 +170,10 @@ mod tests {
         add(&mut q, "shop", Priority::Normal, 1);
         q.start(0, 0);
         let mut room = Room { cpu: 4, mem_gb: 1 };
-        assert_eq!(q.blocked(q.waiting()[0], room).unwrap(), "needs 1 GB, 0 are free");
+        assert_eq!(
+            q.blocked(q.waiting()[0], room).unwrap(),
+            "needs 1 GB, 0 are free"
+        );
         room.mem_gb = 2;
         assert!(q.blocked(q.waiting()[0], room).is_none());
         q.jobs[1].job.alone = true;
@@ -184,7 +197,10 @@ mod tests {
         q.start(0, 0);
         assert_eq!(q.waiting()[0].id, "3");
         q.start(2, 0);
-        assert!(q.blocked(q.waiting()[0], Room { cpu: 6, mem_gb: 6 }).is_some());
+        assert!(
+            q.blocked(q.waiting()[0], Room { cpu: 6, mem_gb: 6 })
+                .is_some()
+        );
         q.jobs.remove(0);
         q.jobs[0].job.priority = Priority::Normal;
         assert_eq!(q.waiting()[0].id, "2");

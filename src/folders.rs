@@ -59,7 +59,8 @@ fn valid(n: &str) -> bool {
             && !p.is_empty()
             && p.len() <= 40
             && !p.starts_with('.')
-            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             && store::valid(id)
     })
 }
@@ -78,11 +79,24 @@ impl Plan {
         let called = SystemTime::now();
         let root = root()?;
         let cwd = std::env::current_dir()?;
-        let sub = cwd.strip_prefix(&root)?.to_str().ok_or("not UTF-8")?.to_owned();
-        let prefix = if sub.is_empty() { String::new() } else { format!("{sub}/") };
+        let sub = cwd
+            .strip_prefix(&root)?
+            .to_str()
+            .ok_or("not UTF-8")?
+            .to_owned();
+        let prefix = if sub.is_empty() {
+            String::new()
+        } else {
+            format!("{sub}/")
+        };
         let bring: Vec<_> = bring
             .iter()
-            .map(|p| format!("{prefix}{}", p.trim_start_matches("./").trim_end_matches('/')))
+            .map(|p| {
+                format!(
+                    "{prefix}{}",
+                    p.trim_start_matches("./").trim_end_matches('/')
+                )
+            })
             .collect();
         let id = {
             let _lock = s.lock()?;
@@ -115,7 +129,13 @@ impl Plan {
             mask,
         };
         plan.check()?;
-        let dest = Destination { root, bring, mask, called, token: files::random()? };
+        let dest = Destination {
+            root,
+            bring,
+            mask,
+            called,
+            token: files::random()?,
+        };
         for path in &dest.bring {
             if let Some((parent, _)) = path.rsplit_once('/') {
                 files::walk(&File::open(&dest.root)?, parent, None, false)?;
@@ -212,7 +232,13 @@ fn previous(p: &Path) -> Result<List> {
 }
 fn hashes(list: List) -> HashSet<String> {
     list.into_iter()
-        .filter_map(|(_, k)| if let Kind::Data(h, ..) = k { Some(h) } else { None })
+        .filter_map(|(_, k)| {
+            if let Kind::Data(h, ..) = k {
+                Some(h)
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
@@ -252,7 +278,10 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
         }
         if let Some(data) = store::read(&p.join("plan.json"))? {
             let plan: Plan = serde_json::from_slice(&data)?;
-            active.entry(plan.name).or_default().extend(hashes(plan.list))
+            active
+                .entry(plan.name)
+                .or_default()
+                .extend(hashes(plan.list))
         }
     }
     let mut idle = vec![];
@@ -289,7 +318,11 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(st.f_bavail.saturating_mul(st.f_frsize) / 1_000_000_000);
-        if SystemTime::now().duration_since(last).unwrap_or_default().as_secs() / 86400
+        if SystemTime::now()
+            .duration_since(last)
+            .unwrap_or_default()
+            .as_secs()
+            / 86400
             < cfg.keep_days.unwrap_or(7)
             && free >= cfg.keep_free_gb.unwrap_or(20)
         {
