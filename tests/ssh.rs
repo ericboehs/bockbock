@@ -484,6 +484,24 @@ fn repeated_wait_budget() {
     assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
 }
 #[test]
+fn wait_promotes_lease() {
+    let p = Pair::new();
+    let r = Running::start(p.run(GATE).env("BOCK_TEST_LEASE_MS", "1400"));
+    p.far.pid("ready");
+    let dir = p.dir();
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let lease = dir.join("lease");
+    assert_eq!(fs::metadata(&lease).unwrap().len(), 0);
+    call(&mut p.cmd(&["wait", "--for", "1s", id]), 75);
+    assert_ne!(fs::metadata(&lease).unwrap().len(), 0);
+    drop(r);
+    elapsed(1900);
+    p.release();
+    let o = call(&mut p.cmd(&["wait", id]), 0);
+    assert_eq!(o.stdout, b"last");
+    assert_ne!(fs::metadata(&lease).unwrap().len(), 0);
+}
+#[test]
 fn interrupt_beats_budget() {
     let p = Pair::new();
     let r = Running::start(
@@ -533,12 +551,16 @@ fn budget_disconnected_and_expiry() {
         "not known there; look at bock status before running it again",
     );
     let path = p.local.state.join(format!("calls/{id}.json"));
-    fs::File::open(&path)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(180000))
-        .unwrap();
+    let tmp = path.with_extension("tmp");
+    write(&tmp, "");
+    for file in [&path, &tmp] {
+        fs::File::open(file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(180000))
+            .unwrap();
+    }
     p.local.call(&["status"], 0);
-    assert!(!path.exists());
+    assert!(!path.exists() && !tmp.exists());
     says(&p.local.call(&["wait", "1234abcd"], 76), "not known there");
 }
 fn clean(path: &Path, needle: &str) {
@@ -668,6 +690,21 @@ fn uncertain_errors() {
     says(&call(&mut p.cmd(&["wait", id]), 76), "queue.json");
     write(&p.local.state.join("queue.json"), "bad");
     says(&call(&mut p.cmd(&["wait", id]), 76), "queue.json");
+}
+#[test]
+fn unreadable_result() {
+    let p = Pair::new();
+    let r = Running::start(&mut p.run(GATE));
+    p.far.pid("ready");
+    let dir = p.dir();
+    let stopped = Stopped::new(p.ssh());
+    p.release();
+    until(|| dir.join("result.json").exists());
+    write(&dir.join("result.json"), "bad");
+    stopped.kill();
+    r.end(76);
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    call(&mut p.cmd(&["wait", id]), 76);
 }
 #[test]
 fn reattached_dead_keeper() {

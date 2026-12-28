@@ -226,6 +226,21 @@ impl Session<'_> {
             if let Some(end) = self.stop() {
                 return Ok(end);
             }
+            if clock() - last >= self.time.silence {
+                return Err("silent connection".into());
+            }
+            if !ready && !link.empty() {
+                let now = crate::store::now();
+                if self.req.run.is_some() && self.sent.is_some_and(|t| expired(t, now)) {
+                    return Ok(Outcome::new(76, "the computer may no longer know this job"));
+                }
+                link.flush(tick)?;
+                if link.empty() {
+                    self.sent.get_or_insert(now);
+                    ready = true;
+                }
+                continue;
+            }
             if p::CANCEL.load(Ordering::Relaxed) && !cancel {
                 if !ready {
                     return Err("interrupted".into());
@@ -238,21 +253,18 @@ impl Session<'_> {
                 link.send(Frame::Heartbeat(true))?;
                 next = clock() + self.time.beat()
             }
-            link.flush(Duration::ZERO)?;
-            if !stdout.empty() {
-                match stdout.flush(tick) {
-                    Ok(n) => self.req.offset += n as u64,
-                    Err(e) => {
-                        self.req.write_error = Some(e.to_string());
-                        p::CANCEL.store(true, Ordering::Relaxed)
-                    }
+            // A finished peer can close stdin before we drain its final frame.
+            if let Err(e) = link.flush(Duration::ZERO) {
+                if !cancel {
+                    return Err(e);
                 }
+                link.clear();
+            }
+            if !stdout.empty() {
+                stdout.deliver(self.req, tick)?;
                 last = clock();
                 self.heard = last;
                 continue;
-            }
-            if clock() - last >= self.time.silence {
-                return Err("silent connection".into());
             }
             if raw > 0 && !link.incoming.is_empty() {
                 let n = raw.min(link.incoming.len());
@@ -268,28 +280,7 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(1)) => {
-                            let now = crate::store::now();
-                            if self.req.run.is_some() && self.sent.is_some_and(|t| expired(t, now))
-                            {
-                                return Ok(Outcome::new(
-                                    76,
-                                    "the computer may no longer know this job",
-                                ));
-                            }
-                            link.send(&self.req)?;
-                            while !link.empty() {
-                                if let Some(end) = self.stop() {
-                                    return Ok(end);
-                                }
-                                if clock() - last >= self.time.silence {
-                                    return Err("silent connection".into());
-                                }
-                                link.flush(tick)?;
-                            }
-                            self.sent.get_or_insert(now);
-                            ready = true;
-                        }
+                        Ok(Frame::Bock(1)) => link.send(&self.req)?,
                         Ok(_) => return Err("unsupported protocol".into()),
                         Err(_) => {
                             banner = banner
@@ -331,6 +322,7 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
     if host.is_empty() || host.starts_with('-') {
         return Err("invalid host".into());
     }
+    let req_once = req.status.is_some() || req.cancel;
     let sent = req.run.is_none().then(crate::store::now);
     let mut session = Session {
         req,
@@ -360,11 +352,7 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
             }
             Err(e) => Err(e.into()),
         };
-        if result.is_ok()
-            || session.sent.is_none()
-            || session.req.status.is_some()
-            || session.req.cancel
-        {
+        if result.is_ok() || session.sent.is_none() || req_once {
             return result;
         }
         let delay = session.time.retry * [1, 2, 4, 10][attempt];

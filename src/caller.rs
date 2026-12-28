@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
@@ -21,7 +21,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Options {
     on: Option<String>,
     #[serde(skip)]
@@ -49,18 +49,10 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     }
     rest.pop();
     let mut o = Options {
-        on: None,
-        budget: None,
         parent: env::var("BOCK_JOB").ok().filter(|id| store::valid(id)),
-        env: BTreeMap::new(),
-        project: None,
-        what: None,
-        cpu: None,
-        mem: None,
-        priority: Priority::Normal,
-        alone: false,
         limit: Duration::from_secs(3600),
         args,
+        ..Default::default()
     };
     let mut here = false;
     let mut parser = lexopt::Parser::from_args(rest);
@@ -171,7 +163,7 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     let id = format!("{:08x}", u32::from_ne_bytes(bytes));
     let call = Call {
         on: o.on.take(),
-        ..Default::default()
+        offset: 0,
     };
     let budget = o.budget;
     let req = Request {
@@ -189,12 +181,16 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
     }
     let s = Store::open()?;
     let l = s.look()?;
-    let mut found: Vec<_> =
-        l.q.jobs
-            .iter()
-            .filter(|e| e.job.id.starts_with(prefix))
-            .map(|e| e.job.id.clone())
-            .collect();
+    let matches = |id: &str| store::valid(id) && id.starts_with(prefix);
+    let ids = l.q.jobs.iter().map(|e| &e.job.id);
+    let mut found: Vec<_> = ids.filter(|id| matches(id)).cloned().collect();
+    let load = |id: &str| -> Result<Call> {
+        let path = s.0.join(format!("calls/{id}.json"));
+        let Some(data) = store::read(&path)? else {
+            return Ok(Call::default());
+        };
+        Ok(serde_json::from_slice(&data)?)
+    };
     for (dir, suffix) in [("calls", ".json"), ("jobs", "")] {
         if dir == "jobs" && !found.is_empty() {
             break;
@@ -205,13 +201,11 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
             let Some(id) = name.to_str().and_then(|s| s.strip_suffix(suffix)) else {
                 continue;
             };
-            if !store::valid(id) || !id.starts_with(prefix) {
+            if !matches(id) {
                 continue;
             }
             let candidate = if dir == "calls" {
-                serde_json::from_slice::<Call>(&store::read(&entry.path())?.ok_or("missing call")?)?
-                    .on
-                    .is_some()
+                load(id)?.on.is_some()
             } else {
                 store::read(&entry.path().join("result.json"))?.is_some()
             };
@@ -226,11 +220,7 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
         1 => found.pop().unwrap(),
         _ => return Err(format!("ambiguous job number: {}", found.join(", ")).into()),
     };
-    let data = store::read(&s.0.join(format!("calls/{id}.json")))?;
-    let call: Call = match data {
-        Some(bytes) => serde_json::from_slice(&bytes)?,
-        None => Call::default(),
-    };
+    let call = load(&id)?;
     drop(l);
     if cancel && call.on.is_none() {
         return crate::status::cancel(&s, &id);
@@ -270,36 +260,26 @@ fn invoke(
     };
     if !req.cancel {
         call.offset = req.offset;
+        let id = &req.id;
         if let Some(e) = req.write_error
             && end.reason == "command exited"
         {
-            end = Outcome::new(
-                76,
-                &format!(
-                    "{}: output failed: {e}; command exited ({})",
-                    req.id, end.code
-                ),
-            );
+            let code = end.code;
+            end.reason = format!("{id}: output failed: {e}; command exited ({code})");
+            end.code = 76;
         }
         if let Err(e) = s.lock().and_then(|_lock| store::save(&path, &call)) {
-            let _ = std::io::Write::write_fmt(
-                &mut io::stderr(),
-                format_args!(
-                    "bock: cannot save call {}: {e}; wait may show output again\n",
-                    req.id
-                ),
-            );
+            let warning = format!("cannot save call {id}: {e}; wait may show output again");
+            let _ = writeln!(io::stderr(), "bock: {warning}");
         }
-        if end.code == 75 && end.reason == "not finished"
-            || end.code == 76
-                && (end.reason.starts_with("lost connection")
-                    || end.reason.starts_with("disconnected"))
+        if end.reason == "not finished"
+            || end.reason.starts_with("lost connection")
+            || end.reason.starts_with("disconnected")
         {
             let flag = budget
                 .map(|d| format!("--for {}s ", d.as_secs()))
                 .unwrap_or_default();
-            end.reason
-                .push_str(&format!("; bock wait {flag}{}", req.id));
+            end.reason.push_str(&format!("; bock wait {flag}{id}"));
         }
     }
     Ok(end)
@@ -477,12 +457,9 @@ fn follow(
             } else if let Some(l) = l {
                 match store::file(&dir.join("alive"))?.try_lock() {
                     Ok(()) => {
-                        if !l.q.jobs.iter().any(|e| e.job.id == r.id)
-                            || clock()
-                                > *dead.get_or_insert_with(clock)
-                                    + time.patience
-                                    + Duration::from_secs(5)
-                        {
+                        let since = *dead.get_or_insert_with(clock);
+                        let queued = l.q.jobs.iter().any(|e| e.job.id == r.id);
+                        if !queued || clock() - since > time.patience + Duration::from_secs(5) {
                             result = Some(Outcome::new(76, "keeper lost"));
                         }
                     }
@@ -538,13 +515,19 @@ fn follow(
                 continue;
             }
         }
-        match link.flush(time.tick()) {
+        link.deliver(r, time.tick())?;
+    }
+}
+impl Link {
+    pub fn deliver(&mut self, r: &mut Request, tick: Duration) -> Result<()> {
+        match self.flush(tick) {
             Ok(n) => r.offset += n as u64,
-            Err(e) if link.far() => return Err(e),
+            Err(e) if self.far() => return Err(e),
             Err(e) => {
                 r.write_error = Some(e.to_string());
                 p::CANCEL.store(true, Ordering::Relaxed)
             }
         }
+        Ok(())
     }
 }
