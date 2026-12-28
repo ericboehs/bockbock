@@ -79,25 +79,18 @@ impl Plan {
     ) -> Result<(Self, Destination)> {
         let called = SystemTime::now();
         let root = root()?;
-        let checkout = files::checkout(&root)?.1;
+        let (dir, checkout) = files::checkout(&root)?;
         let cwd = std::env::current_dir()?;
-        let sub = cwd
-            .strip_prefix(&root)?
-            .to_str()
-            .ok_or("not UTF-8")?
-            .to_owned();
-        let prefix = if sub.is_empty() {
-            String::new()
-        } else {
-            format!("{sub}/")
-        };
+        let sub = cwd.strip_prefix(&root)?.to_str().ok_or("not UTF-8")?;
         let bring: Vec<_> = bring
             .iter()
             .map(|p| {
-                format!(
-                    "{prefix}{}",
-                    p.trim_start_matches("./").trim_end_matches('/')
-                )
+                let p = p.trim_start_matches("./").trim_end_matches('/');
+                if sub.is_empty() {
+                    p.into()
+                } else {
+                    format!("{sub}/{p}")
+                }
             })
             .collect();
         let id = {
@@ -125,7 +118,7 @@ impl Plan {
         );
         let plan = Self {
             name,
-            sub,
+            sub: sub.into(),
             bring: bring.clone(),
             list: files::project(&root, Some(cache))?,
             mask,
@@ -141,7 +134,7 @@ impl Plan {
         };
         for path in &dest.bring {
             if let Some((parent, _)) = path.rsplit_once('/') {
-                files::walk(&File::open(&dest.root)?, parent, None, false)?;
+                files::walk(&dir, parent, None, false)?;
             }
             files::publish(s, &dest, path, None)?;
         }
@@ -230,22 +223,18 @@ impl Plan {
     }
 }
 fn previous(p: &Path) -> Result<List> {
-    store::read(p)?
-        .map(|v| serde_json::from_slice(&v))
-        .transpose()
-        .map(|l| l.unwrap_or_default())
-        .map_err(Into::into)
+    Ok(serde_json::from_slice(
+        &store::read(p)?.unwrap_or_else(|| b"[]".to_vec()),
+    )?)
 }
 fn hashes(list: List) -> HashSet<String> {
-    list.into_iter()
-        .filter_map(|(_, k)| {
-            if let Kind::Data(h, ..) = k {
-                Some(h)
-            } else {
-                None
-            }
-        })
-        .collect()
+    let mut hashes = HashSet::new();
+    for (_, kind) in list {
+        if let Kind::Data(h, ..) = kind {
+            hashes.insert(h);
+        }
+    }
+    hashes
 }
 
 pub fn clean(s: &Store) -> Result<()> {

@@ -1,21 +1,22 @@
 use crate::{
     Result, Timing,
     caller::{self, Request},
+    files, folders,
     process::{self as p, clock},
     status,
-    store::{Outcome, Store},
+    store::{self, Outcome, Store},
 };
-use crate::{files, folders, store};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
 use std::{
+    collections::BTreeMap,
     env,
-    fs::File,
+    fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::process::CommandExt,
     },
+    path::Path,
     process::{Command, Stdio},
     sync::atomic::Ordering,
     thread::sleep,
@@ -146,9 +147,6 @@ impl Link {
             .map(|line| serde_json::from_slice(&line).map_err(|_| "invalid frame".into()))
             .transpose()
     }
-}
-
-impl Link {
     pub fn upload(&mut self, plan: &folders::Plan, cache: &Path) -> Result<()> {
         let mut missing = files::check(&plan.list, None)?;
         missing.retain(|h, n| {
@@ -276,22 +274,15 @@ pub fn far(mask: u32) -> Result<()> {
             break serde_json::from_slice(&line).map_err(|_| "invalid request")?;
         }
     };
-    let error = if req.status.is_some() || req.cancel {
-        2
-    } else {
-        76
-    };
+    let query = req.status.is_some() || req.cancel;
+    let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
         let store = Store::open()?;
         if let Some(json) = req.status {
             let mut data = vec![];
             status::show(&store, json, &mut data)?;
-            link.send(Frame::Status(
-                String::from_utf8(data)?
-                    .lines()
-                    .map(str::to_owned)
-                    .collect(),
-            ))?;
+            let status = String::from_utf8(data)?;
+            link.send(Frame::Status(status.lines().map(str::to_owned).collect()))?;
             return Ok(Outcome::new(0, "status"));
         }
         if req.cancel {
@@ -304,32 +295,30 @@ pub fn far(mask: u32) -> Result<()> {
             env::set_current_dir(env::var_os("HOME").ok_or("missing HOME")?)?;
         }
         let mut end = caller::serve(&store, &mut req, mask, &mut link, None, Some(started))?;
-        if req.followed {
-            let dir = store.dir(&req.id);
-            if dir.is_dir()
-                && dir.join("result.json").exists()
-                && let Some(data) = store::read(&dir.join("results.json"))?
+        let dir = store.dir(&req.id);
+        if req.followed
+            && dir.join("result.json").exists()
+            && let Some(data) = store::read(&dir.join("results.json"))?
+        {
+            let list: files::List = serde_json::from_slice(&data)?;
+            let plan: folders::Plan = serde_json::from_slice(
+                &store::read(&dir.join("plan.json"))?.ok_or("missing plan")?,
+            )?;
+            let blobs = files::check(&list, Some(&plan.bring))?;
+            let cache = dir.join("results");
+            if store::directory(&cache).is_err()
+                || blobs.iter().any(|(h, n)| {
+                    !store::required(&cache.join(h))
+                        .and_then(|f| Ok(f.metadata()?.len()))
+                        .is_ok_and(|size| size == *n)
+                })
             {
-                let list: files::List = serde_json::from_slice(&data)?;
-                let plan: folders::Plan = serde_json::from_slice(
-                    &store::read(&dir.join("plan.json"))?.ok_or("missing plan")?,
-                )?;
-                let blobs = files::check(&list, Some(&plan.bring))?;
-                let cache = dir.join("results");
-                if store::directory(&cache).is_err()
-                    || blobs.iter().any(|(h, n)| {
-                        !store::required(&cache.join(h))
-                            .and_then(|f| Ok(f.metadata()?.len()))
-                            .is_ok_and(|size| size == *n)
-                    })
-                {
-                    end.delivery = Some("results are gone".into());
-                    return Ok(end);
-                }
-                link.send(Frame::Results(list))?;
-                if link.contents(&cache, &blobs, true, None).is_err() {
-                    std::process::exit(76)
-                }
+                end.delivery = Some("results are gone".into());
+                return Ok(end);
+            }
+            link.send(Frame::Results(list))?;
+            if link.contents(&cache, &blobs, true, None).is_err() {
+                std::process::exit(76)
             }
         }
         Ok(end)
@@ -377,6 +366,17 @@ impl Session<'_> {
             return Some(Outcome::new(76, "lost connection; job may still be there"));
         }
         None
+    }
+    fn transfer_error(
+        &self,
+        link: &Link,
+        e: Box<dyn std::error::Error>,
+        msg: &str,
+    ) -> Result<Outcome> {
+        if link.interrupted {
+            return Err(e);
+        }
+        Ok(Outcome::new(76, &format!("{}: {msg}: {e}", self.req.id)))
     }
     fn talk(&mut self, mut link: Link, host: &str) -> Result<Outcome> {
         let retry = self.req.run.is_some() && self.sent.is_some();
@@ -470,24 +470,11 @@ impl Session<'_> {
                         if missing.iter().any(|(h, n)| allowed.get(h) != Some(n)) {
                             return Ok(Outcome::new(2, "invalid content request"));
                         }
-                        if let Err(e) = link.contents(
-                            &self.req.scratch.as_ref().unwrap().path,
-                            &missing,
-                            true,
-                            self.deadline,
-                        ) {
-                            if link.interrupted {
-                                return Err(e);
-                            }
-                            return Ok(Outcome::new(
-                                76,
-                                &format!("{}: copy failed: {e}", self.req.id),
-                            ));
+                        let cache = &self.req.scratch.as_ref().unwrap().path;
+                        if let Err(e) = link.contents(cache, &missing, true, self.deadline) {
+                            return self.transfer_error(&link, e, "copy failed");
                         }
                         self.heard = clock();
-                        if let Some(end) = self.stop() {
-                            return Ok(end);
-                        }
                         link.append(b"+");
                         while !link.empty() {
                             if let Some(end) = self.stop() {
@@ -512,13 +499,7 @@ impl Session<'_> {
                         };
                         let cache = &self.req.scratch.as_ref().unwrap().path;
                         if let Err(e) = link.contents(cache, &blobs, false, self.deadline) {
-                            if link.interrupted {
-                                return Err(e);
-                            }
-                            return Ok(Outcome::new(
-                                76,
-                                &format!("{}: cannot receive results: {e}", self.req.id),
-                            ));
+                            return self.transfer_error(&link, e, "cannot receive results");
                         }
                         results = Some(list);
                         last = clock();
@@ -544,13 +525,9 @@ impl Session<'_> {
                             end.delivery = Some(format!("cannot bring results: {e}"));
                         }
                         if let Some(reason) = end.delivery {
-                            return Ok(Outcome::new(
-                                76,
-                                &format!(
-                                    "{}: {} ({}); {reason}",
-                                    self.req.id, end.reason, end.code
-                                ),
-                            ));
+                            let msg =
+                                format!("{}: {} ({}); {reason}", self.req.id, end.reason, end.code);
+                            return Ok(Outcome::new(76, &msg));
                         }
                         return Ok(end);
                     }

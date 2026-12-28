@@ -7,7 +7,7 @@ use rustix::{fs::*, io::Errno};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
@@ -216,11 +216,11 @@ fn snapshot(
         Ok(FileType::RegularFile) => {
             let mut f = open(d, n, OFlags::RDONLY)?;
             let before = f.metadata()?;
-            let temp = cache.map(|p| p.join("content"));
-            let (h, size) = if let Some(t) = temp {
+            let (h, size) = if let Some(cache) = cache {
+                let t = cache.join("content");
                 let mut out = File::create_new(&t)?;
                 let data = hash(&mut f, &mut out)?;
-                fs::rename(t, cache.unwrap().join(&data.0))?;
+                fs::rename(t, cache.join(&data.0))?;
                 data
             } else {
                 hash(&mut f, io::sink())?
@@ -244,13 +244,8 @@ fn snapshot(
     if k == Kind::Dir {
         let sub = open(d, n, OFlags::DIRECTORY)?;
         for child in children(&sub)? {
-            snapshot(
-                &sub,
-                &format!("{path}/{}", child.to_str()?),
-                list,
-                cache,
-                true,
-            )?
+            let child = format!("{path}/{}", child.to_str()?);
+            snapshot(&sub, &child, list, cache, true)?
         }
     }
     Ok(())
@@ -324,11 +319,10 @@ fn git(
         }
         let (parent, n) = split(path);
         let d = match walk(&dir, parent, None, false) {
+            Ok(Some(d)) => d,
+            Ok(None) => continue,
             Err(e) if e.downcast_ref() == Some(&Errno::NOTDIR) => continue,
-            other => match other? {
-                Some(d) => d,
-                None => continue,
-            },
+            Err(e) => return Err(e),
         };
         if matches!(kind(&d, n), Ok(FileType::Directory)) {
             if modules.contains(path) && kind(&open(&d, n, OFlags::DIRECTORY)?, ".git").is_ok() {
@@ -377,37 +371,29 @@ pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
         let mut list = vec![];
         let mut seen = HashMap::new();
         let mut changed = false;
-        git(
-            root,
-            "",
-            &mut |d, p| {
-                let read = (|| {
-                    seen.insert(p.to_owned(), stamp(d, p)?);
-                    snapshot(d, p, &mut list, cache, false)
-                })();
-                match read {
-                    Err(e)
-                        if e.downcast_ref::<io::Error>()
-                            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-                            || e.downcast_ref() == Some(&Errno::NOENT) =>
-                    {
-                        changed = true;
-                        Ok(())
-                    }
-                    other => other,
+        let mut visit = |d: &File, p: &str| {
+            let read = (|| {
+                seen.insert(p.to_owned(), stamp(d, p)?);
+                snapshot(d, p, &mut list, cache, false)
+            })();
+            match read {
+                Err(e)
+                    if e.downcast_ref() == Some(&Errno::NOENT)
+                        || e.downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                {
+                    changed = true;
+                    Ok(())
                 }
-            },
-            attempt > 1,
-        )?;
-        git(
-            root,
-            "",
-            &mut |d, p| {
-                changed |= seen.remove(p) != stamp(d, p).ok();
-                Ok(())
-            },
-            true,
-        )?;
+                other => other,
+            }
+        };
+        git(root, "", &mut visit, attempt > 1)?;
+        let mut recheck = |d: &File, p: &str| {
+            changed |= seen.remove(p) != stamp(d, p).ok();
+            Ok(())
+        };
+        git(root, "", &mut recheck, true)?;
         if changed || !seen.is_empty() {
             if attempt < 3 {
                 continue;
@@ -433,11 +419,7 @@ pub fn clear(root: &File, path: &str) -> Result<()> {
     writable(&d)?;
     remove(&d, split(path).1)
 }
-pub fn delete<'a>(
-    root: &File,
-    path: &'a str,
-    dirty: &mut std::collections::HashSet<&'a str>,
-) -> Result<()> {
+pub fn delete<'a>(root: &File, path: &'a str, dirty: &mut HashSet<&'a str>) -> Result<()> {
     let (mut parent, n) = split(path);
     let Some(d) = walk(root, parent, None, true)? else {
         return Ok(());
@@ -556,10 +538,7 @@ pub fn publish(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Ok(id) if map.get(&target).is_some_and(|v| v.0 == id) => Some(id),
         Ok(_) => {
-            return Err(format!(
-                "{path} exists and wasn't brought by bock; move it away or name another path"
-            )
-            .into());
+            return Err(format!("{path} exists and wasn't brought by bock; move it away").into());
         }
         Err(e) => return Err(e.into()),
     };
@@ -587,10 +566,8 @@ pub fn publish(
         if old.is_some() {
             match exchange() {
                 Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => renameat(d, n, tmp, "old")?,
-                other => {
-                    other?;
-                    exchanged = true;
-                }
+                Ok(()) => exchanged = true,
+                Err(e) => return Err(e.into()),
             }
             *keep = true;
         }
@@ -603,59 +580,51 @@ pub fn publish(
         {
             return Err("result changed during publication".into());
         }
-        map.insert(target.clone(), (new, dest.called));
+        map.insert(target, (new, dest.called));
         store::save(&db, &map)
     })();
-    if let Err(e) = commit {
-        if installed || *keep {
-            let rollback = (|| -> Result<()> {
-                if exchanged {
-                    exchange()?
-                } else {
-                    if installed {
-                        renameat(d, n, tmp, "new")?
-                    }
-                    if old.is_some() {
-                        place("old")?
-                    }
+    if let Err(e) = &commit
+        && (installed || *keep)
+    {
+        let rollback = (|| -> Result<()> {
+            if exchanged {
+                exchange()?
+            } else {
+                if installed {
+                    renameat(d, n, tmp, "new")?
                 }
-                if identity(&dir.join("new"))? != new {
-                    return Err("unexpected replacement".into());
+                if old.is_some() {
+                    place("old")?
                 }
-                Ok(())
-            })();
-            if let Err(r) = rollback {
-                *keep = true;
-                return Err(
-                    format!("{e}; rollback failed: {r}; preserved {}", dir.display()).into(),
-                );
             }
+            if identity(&dir.join("new"))? != new {
+                return Err("unexpected replacement".into());
+            }
+            Ok(())
+        })();
+        if let Err(r) = rollback {
+            *keep = true;
+            let path = dir.display();
+            return Err(format!("{e}; rollback failed: {r}; preserved {path}").into());
         }
-        *keep = false;
-        return Err(e);
     }
     *keep = false;
-    Ok(())
+    commit
 }
 pub fn checkout(path: &Path) -> Result<(File, (u64, u64))> {
-    let d: File = rustix::fs::open(
-        path,
-        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?
-    .into();
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let d: File = rustix::fs::open(path, flags, Mode::empty())?.into();
     let m = d.metadata()?;
     Ok((d, (m.dev(), m.ino())))
 }
 pub fn install(dest: &Destination, list: &List, cache: &Path) -> Result<()> {
     let s = Store::open()?;
-    let roots = &dest.bring;
     let mask = dest.mask;
     let (root, id) = checkout(&dest.root)?;
     if id != dest.checkout {
         return Err("project folder changed".into());
     }
-    for path in roots {
+    for path in &dest.bring {
         if !list.iter().any(|(p, _)| p == path) {
             eprintln!("bock: missing result {path:?}");
             continue;

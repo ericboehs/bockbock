@@ -45,13 +45,10 @@ impl Task<'_> {
         } else {
             self.time.extended
         };
-        Ok(
-            if p::CANCEL.load(Ordering::Relaxed) || dir.join("cancel").try_exists()? {
-                Some("cancelled")
-            } else {
-                (clock() - lease.seen >= ttl).then_some("caller gone")
-            },
-        )
+        if p::CANCEL.load(Ordering::Relaxed) || dir.join("cancel").try_exists()? {
+            return Ok(Some("cancelled"));
+        }
+        Ok((clock() - lease.seen >= ttl).then_some("caller gone"))
     }
 
     pub fn keep(&self) -> Result<()> {
@@ -192,11 +189,7 @@ impl Task<'_> {
                         }
                     });
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
+                Err(e) if retry(e.kind()) => {}
                 Err(_) => break,
             }
             if result.is_none()
@@ -214,10 +207,8 @@ impl Task<'_> {
             sleep(self.time.tick())
         }
         p::wait(group, true)?;
-        Ok((
-            result.unwrap_or_else(|| Outcome::new(76, "guard lost")),
-            released,
-        ))
+        let end = result.unwrap_or_else(|| Outcome::new(76, "guard lost"));
+        Ok((end, released))
     }
 
     fn stop(&self, group: i32) -> Result<()> {
@@ -270,11 +261,7 @@ impl Task<'_> {
                 break;
             }
             match control.read(&mut [0]) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
+                Err(e) if retry(e.kind()) => {}
                 _ => break,
             }
         }
@@ -296,6 +283,12 @@ impl Task<'_> {
     }
 }
 
+fn retry(k: ErrorKind) -> bool {
+    matches!(
+        k,
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    )
+}
 fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<bool> {
     control.set_nonblocking(true)?;
     if !matches!(control.read(&mut [0]),Err(e) if e.kind()==ErrorKind::WouldBlock) {
