@@ -201,7 +201,7 @@ On a Linux system set to end all of a user's processes at logout (`KillUserProce
 
 With `--on`, `bock` copies the project before the job stands in line: the files git tracks plus new files git doesn't ignore, from the top of the repository, as they are on disk, committed or not. The command runs in the same subfolder the caller is in. Outside a git repository, `--on` needs `--no-copy`; the command then runs in the far home folder.
 
-First `bock` sends a list: path, size, checksum, whether it may be executed, or where a link points. The far end answers which contents it lacks, and only those are sent. If a file changes while it is being read, `bock` starts over with a new list. The copy is therefore one state of the folder, from the moment you asked, whatever you change while the job waits.
+First `bock` sends a list: path, size, checksum, whether it may be executed, or where a link points. The far end answers which contents it lacks, and only those are sent. The copy is one state of the folder, from the moment you asked, whatever you change while the job waits. If files change while `bock` reads them, it starts over, at most three times; after that it takes what it has and says so.
 
 **Warm folders.** Every working folder of every caller has its own warm folder on the target:
 
@@ -211,19 +211,21 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 | `blobs/` | contents that were sent, named by checksum |
 | `files.json` | which files in `work/` came from the caller |
 
-- `work/` changes only when a job starts, never while it waits. Every file is compared by content, so a file that didn't change keeps its time, and build tools see it as unchanged. A file that is no longer in the list is deleted if it had come from the caller. Files the build made are left alone.
+- `work/` changes only when a job starts, never while it waits. Every file is compared by content, so a file that didn't change keeps its time, and build tools see it as unchanged. A file that is no longer in the list is deleted if it had come from the caller, and so are folders that become empty by that. Files the build made are left alone.
 - One job at a time per warm folder. A job whose folder is in use isn't in line yet: it doesn't hold up jobs of others, and it takes its place by its old arrival when the folder is free. `bock status` shows it with that reason.
 - `.git` isn't copied. A command that asks git questions gets no answer there.
 - Contents no job needs any more are deleted when a job ends. Warm folders unused for a week are deleted, and when the disk has less than 20 GB free, the ones unused longest. Never one that a job uses or waits for. `room.toml` can change both numbers (`keep_days`, `keep_free_gb`).
 
 **What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(step 4)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
 
-**Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole.
+**Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole. Before the job starts, these paths are removed from the warm folder, so an old result can't come back as a new one.
 
 - Only paths inside the project, never through a link that leads out of it, in both directions.
-- Never a path that is, or contains, a file that was sent. So nothing you wrote can be overwritten. Results belong into `.gitignore`.
+- Never a path that is, or contains, a file that was sent. Results belong into `.gitignore`.
+- Something that exists at such a path is replaced only if `bock` itself brought it. Otherwise nothing is sent and nothing runs. Results of an older call never replace those of a newer one.
+- If results can't be collected or put in place, `bock` ends with 76 and names the job's own exit code.
 - A path that doesn't exist after the job is reported and changes nothing, not even the exit code.
-- `bock wait` brings them too.
+- `bock wait` brings them too, up to two hours after the job ended.
 
 **The far environment.** `ssh` starts `bock` through your login shell there, so commands find the same programs as when you log in. Nothing else is set up.
 
