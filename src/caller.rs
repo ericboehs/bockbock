@@ -86,13 +86,30 @@ fn name(path: &Path) -> String {
         .into_owned()
 }
 
+fn project(cwd: &Path) -> String {
+    let root = cwd
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+        .unwrap_or(cwd);
+    if let Ok(s) = fs::read_to_string(root.join(".git"))
+        && let Some((main, _)) = s
+            .trim()
+            .strip_prefix("gitdir: ")
+            .and_then(|s| s.rsplit_once("/.git/worktrees/"))
+    {
+        return name(Path::new(main));
+    }
+    name(root)
+}
+
 pub fn run(o: Options, mask: u32) -> Result<Outcome> {
     let store = Store::open()?;
     let cwd = env::current_dir()?;
+    cwd.to_str().ok_or("working directory is not UTF-8")?;
     let room = store.room()?;
     let needs = Room {
-        cpu: o.cpu.unwrap_or(room.cpu.div_ceil(2)),
-        mem_gb: o.mem.unwrap_or(room.mem_gb.div_ceil(2)),
+        cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
+        mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
     };
     let mut random = File::open("/dev/urandom")?;
     let mut bytes = [0; 4];
@@ -101,13 +118,7 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
     let dir = store.dir(&id);
     let job = Job {
         id,
-        project: o.project.unwrap_or_else(|| {
-            name(
-                cwd.ancestors()
-                    .find(|p| p.join(".git").exists())
-                    .unwrap_or(&cwd),
-            )
-        }),
+        project: o.project.unwrap_or_else(|| project(&cwd)),
         what: o.what.unwrap_or_else(|| name(Path::new(&o.args[0]))),
         needs,
         priority: o.priority,
@@ -116,22 +127,22 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
     };
     let l = store.look()?;
     if let Ok(parent) = env::var("BOCK_JOB")
-        && l.q.jobs.iter().any(|e| {
-            e.running
-                && e.job.id == parent
-                && e.guard
-                    .is_some_and(|g| p::identify(std::process::id() as i32, g.pid).is_ok())
-        })
+        && l.q.running().any(|j| j.id == parent)
     {
         drop(l);
         store::mask(mask);
+        let saved = io::stderr().as_fd().try_clone_to_owned()?;
         let stderr = io::stdout().as_fd().try_clone_to_owned()?;
         let err = Command::new(&o.args[0])
             .args(&o.args[1..])
             .stdin(Stdio::null())
             .stderr(stderr)
             .exec();
-        return Ok(Outcome::new(127, &err.to_string()));
+        // SAFETY: restore the saved diagnostic descriptor after failed exec.
+        unsafe {
+            libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&saved), 2);
+        }
+        return Ok(Outcome::failed(&o.args[0], err));
     }
     if !needs.fits(room) {
         return Ok(Outcome::new(2, "job exceeds room"));
@@ -153,56 +164,85 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
         limit: o.limit,
         time: Timing::new(),
         mask,
+        room,
     };
     let pid = p::fork()?;
     if pid == 0 {
-        let ok = task.keep().is_ok();
-        std::process::exit(if ok { 0 } else { 76 })
+        let mut registered = false;
+        let ok = task.keep(&mut registered).is_ok();
+        std::process::exit(if ok {
+            0
+        } else if registered {
+            76
+        } else {
+            2
+        })
     }
-    let mut output = File::open(dir.join("output"))?;
-    let mut stdout = io::stdout().lock();
+    Ok(follow(&task, pid, lease).unwrap_or_else(|e| Outcome::new(76, &e.to_string())))
+}
+
+fn follow(task: &Task, pid: i32, mut lease: File) -> Result<Outcome> {
+    let store = task.store;
+    let dir = store.dir(&task.job.id);
+    let mut output = store::file(&dir.join("output"))?;
+    let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let mut buf = [0; libc::PIPE_BUF];
+    let mut pending = &[][..];
     let mut next = clock();
     let mut count = 0u64;
     let mut dead = None;
     let mut broken = false;
+    let mut result = None;
     loop {
-        if dead.is_none() && p::wait(pid, false)?.is_some() {
+        if dead.is_none()
+            && let Some(code) = p::wait(pid, false)?
+        {
+            if code == 2 {
+                return Ok(Outcome::new(2, "cannot join queue"));
+            }
             dead = Some(clock());
         }
-        if let Some(when) = dead {
-            let l = store.look()?;
-            // Unknown surviving group members still reserve the place, but the
-            // caller cannot wait indefinitely for a result no one can establish.
-            if (!l.q.jobs.iter().any(|e| e.job.id == task.job.id)
-                || clock() - when > task.time.patience + Duration::from_secs(5))
-                && !dir.join("result.json").try_exists()?
-            {
-                return Ok(Outcome::new(76, "keeper lost"));
-            }
-        }
-        let result = store::read(&dir.join("result.json"))?;
-        if !broken {
-            let mut buf = [0; 65536];
-            let mut left = if result.is_some() {
-                u64::MAX
-            } else {
-                1024 * 1024
-            };
-            while left > 0 {
-                let n = output.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                left = left.saturating_sub(n as u64);
-                if stdout
-                    .write_all(&buf[..n])
-                    .and_then(|_| stdout.flush())
-                    .is_err()
+        if (broken || pending.is_empty()) && result.is_none() {
+            if let Some(when) = dead {
+                let l = store.look()?;
+                if (!l.q.jobs.iter().any(|e| e.job.id == task.job.id)
+                    || clock() - when > task.time.patience + Duration::from_secs(5))
+                    && store::read(&dir.join("result.json"))?.is_none()
                 {
-                    broken = true;
-                    p::CANCEL.store(true, Ordering::Relaxed);
-                    break;
+                    return Ok(Outcome::new(76, "keeper lost"));
                 }
+            }
+            result = store::read(&dir.join("result.json"))?;
+        }
+        if p::CANCEL.load(Ordering::Relaxed) && !broken {
+            store::file(&dir.join("cancel"))?;
+            broken = true;
+        }
+        if clock() >= next {
+            count += 1;
+            lease.set_len(0)?;
+            write!(lease, "{count}")?;
+            next = clock() + (task.time.lease / 8).min(Duration::from_secs(15));
+        }
+        if !broken {
+            if pending.is_empty() {
+                let n = output.read(&mut buf)?;
+                pending = &buf[..n];
+            }
+            if !pending.is_empty() {
+                let mut fd = libc::pollfd {
+                    fd: 1,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: fd describes one writable pollfd.
+                if unsafe { libc::poll(&mut fd, 1, task.time.tick().as_millis() as i32) } > 0 {
+                    match stdout.write(pending) {
+                        Ok(n) if n > 0 => pending = &pending[n..],
+                        _ => p::CANCEL.store(true, Ordering::Relaxed),
+                    }
+                }
+                continue;
             }
         }
         if let Some(data) = result {
@@ -210,15 +250,6 @@ pub fn run(o: Options, mask: u32) -> Result<Outcome> {
                 p::wait(pid, true)?;
             }
             return Ok(serde_json::from_slice(&data)?);
-        }
-        if p::CANCEL.load(Ordering::Relaxed) {
-            store::file(&dir.join("cancel"))?;
-        }
-        if clock() >= next {
-            count += 1;
-            lease.set_len(0)?;
-            write!(lease, "{count}")?;
-            next = clock() + (task.time.lease / 8).min(Duration::from_secs(15));
         }
         sleep(task.time.tick())
     }
