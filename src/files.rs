@@ -1,4 +1,8 @@
-use crate::{Result, store};
+use crate::{
+    Result,
+    folders::Destination,
+    store::{self, Store},
+};
 use rustix::{fs::*, io::Errno};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -472,7 +476,69 @@ pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Resu
     }
     Ok(())
 }
-pub fn install(dest: &crate::folders::Destination, list: &List, cache: &Path) -> Result<()> {
+pub fn publish(
+    s: &Store,
+    dest: &Destination,
+    path: &str,
+    stage: Option<(&File, &File)>,
+) -> Result<()> {
+    use std::time::SystemTime;
+    let _lock = s.lock()?;
+    let db = s.0.join("brought.json");
+    type Identity = (u64, u64, Option<SystemTime>);
+    let mut map: BTreeMap<std::path::PathBuf, (Identity, SystemTime)> =
+        serde_json::from_slice(&store::read(&db)?.unwrap_or_else(|| b"{}".to_vec()))?;
+    let before = map.len();
+    map.retain(|p, _| !matches!(p.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound));
+    let target = dest.root.join(path);
+    let identity = || {
+        target
+            .symlink_metadata()
+            .map(|m| (m.dev(), m.ino(), m.created().ok()))
+    };
+    let exists = match identity() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        r => {
+            let id = r?;
+            match map.get(&target) {
+                Some((saved, time)) if *saved == id => {
+                    if *time > dest.called {
+                        return Err(format!("{path}: newer results already brought").into());
+                    }
+                    true
+                }
+                _ => return Err(format!(
+                    "{path} exists and wasn't brought by bock; move it away or name another path"
+                )
+                .into()),
+            }
+        }
+    };
+    if let Some((d, tmp)) = stage {
+        let n = split(path).1;
+        if !exists {
+            renameat(tmp, "new", d, n)?
+        } else {
+            match renameat_with(tmp, "new", d, n, RenameFlags::EXCHANGE) {
+                Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => {
+                    renameat(d, n, tmp, "old")?;
+                    if let Err(e) = renameat(tmp, "new", d, n) {
+                        renameat(tmp, "old", d, n)?;
+                        return Err(e.into());
+                    }
+                }
+                other => other?,
+            }
+        }
+        map.insert(target.clone(), (identity()?, dest.called));
+    }
+    if stage.is_some() || before != map.len() {
+        store::save(&db, &map)?
+    }
+    Ok(())
+}
+pub fn install(dest: &Destination, list: &List, cache: &Path) -> Result<()> {
+    let s = Store::open()?;
     let roots = &dest.bring;
     let mask = dest.mask;
     let root = File::open(&dest.root)?;
@@ -481,7 +547,7 @@ pub fn install(dest: &crate::folders::Destination, list: &List, cache: &Path) ->
             eprintln!("bock: missing result {path:?}");
             continue;
         }
-        let (parent, n) = split(path);
+        let (parent, _) = split(path);
         let d = walk(&root, parent, Some(mask), false)?.unwrap();
         let tmp = format!(".bock-{}", random()?);
         mkdirat(&d, tmp.as_str(), Mode::RWXU)?;
@@ -490,14 +556,11 @@ pub fn install(dest: &crate::folders::Destination, list: &List, cache: &Path) ->
             for (p, k) in list.iter().filter(|(p, _)| below(p, path)) {
                 apply(&stage, &format!("new{}", &p[path.len()..]), k, cache, mask)?
             }
-            if matches!(kind(&d, n), Err(Errno::NOENT)) {
-                renameat(&stage, "new", &d, n)?
-            } else {
-                renameat_with(&stage, "new", &d, n, RenameFlags::EXCHANGE)?
-            }
-            Ok(())
+            publish(&s, dest, path, Some((&d, &stage)))
         })();
-        remove(&d, &tmp)?;
+        if kind(&stage, "old") == Err(Errno::NOENT) || result.is_ok() {
+            remove(&d, tmp.as_str())?;
+        }
         result?;
     }
     Ok(())

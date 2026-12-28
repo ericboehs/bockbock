@@ -127,19 +127,18 @@ impl Task<'_> {
         let result = if let Some(plan) = &self.plan {
             match plan.prepare(self.store) {
                 Err(e) => Outcome::new(2, &format!("cannot prepare work folder: {e}; nothing ran")),
-                Ok(()) => {
-                    let mut result = if let Some(reason) = self.stop_reason(&mut lease)? {
-                        Outcome::new(143, reason)
-                    } else {
-                        self.supervise(&mut lease)?
-                    };
-                    if let Err(e) = plan.collect(self.store, &dir) {
+                Ok(()) => match self.stop_reason(&mut lease).unwrap_or(Some("cancelled")) {
+                    Some(reason) => Outcome::new(143, reason),
+                    None => {
+                        let mut result = self.supervise(&mut lease)?;
+                        if !result.reason.starts_with("can't start")
+                            && let Err(e) = plan.collect(self.store, &dir)
+                        {
+                            result.delivery = Some(format!("cannot collect results: {e}"));
+                        }
                         result
-                            .reason
-                            .push_str(&format!("; cannot collect results: {e}"))
                     }
-                    result
-                }
+                },
             }
         } else {
             self.supervise(&mut lease)?

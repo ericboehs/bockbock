@@ -6,13 +6,14 @@ use serde_json::json;
 use std::io::Write;
 
 pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
-    let l = s.look()?;
-    if l.q.jobs.iter().any(|e| e.job.id == id) {
+    let _l = s.look()?;
+    if s.dir(id).try_exists()? {
+        if store::read(&s.dir(id).join("result.json"))?.is_some() {
+            return Ok(Outcome::new(0, &format!("{id} already over")));
+        }
+
         store::file(&s.dir(id).join("cancel"))?;
         return Ok(Outcome::new(0, "cancel requested"));
-    }
-    if s.dir(id).try_exists()? && store::read(&s.dir(id).join("result.json"))?.is_some() {
-        return Ok(Outcome::new(0, &format!("{id} already over")));
     }
     Err("unknown job".into())
 }

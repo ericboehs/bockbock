@@ -275,20 +275,29 @@ pub fn far(mask: u32) -> Result<()> {
         if req.run.is_some() {
             env::set_current_dir(env::var_os("HOME").ok_or("missing HOME")?)?;
         }
-        let end = caller::serve(&store, &mut req, mask, &mut link, None, Some(started))?;
-        if store::valid(&req.id) {
+        let mut end = caller::serve(&store, &mut req, mask, &mut link, None, Some(started))?;
+        if req.followed {
             let dir = store.dir(&req.id);
             if dir.is_dir()
                 && dir.join("result.json").exists()
                 && let Some(data) = store::read(&dir.join("results.json"))?
             {
+                if !dir.join("results").is_dir() {
+                    end.delivery = Some("results are gone".into());
+                    return Ok(end);
+                }
                 let list: files::List = serde_json::from_slice(&data)?;
                 let plan: folders::Plan = serde_json::from_slice(
                     &store::read(&dir.join("plan.json"))?.ok_or("missing plan")?,
                 )?;
                 let blobs = files::check(&list, Some(&plan.bring))?;
                 link.send(Frame::Results(list))?;
-                link.contents(&dir.join("results"), &blobs, true, None)?;
+                if link
+                    .contents(&dir.join("results"), &blobs, true, None)
+                    .is_err()
+                {
+                    std::process::exit(76)
+                }
             }
         }
         Ok(end)
@@ -334,7 +343,7 @@ impl Session<'_> {
         }
         None
     }
-    fn talk(&mut self, mut link: Link) -> Result<Outcome> {
+    fn talk(&mut self, mut link: Link, host: &str) -> Result<Outcome> {
         let retry = self.req.run.is_some() && self.sent.is_some();
         let mut stdout = Link::stdio(false)?;
         let mut results = None;
@@ -405,7 +414,9 @@ impl Session<'_> {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
                         Ok(Frame::Bock(3)) => link.send(&self.req)?,
-                        Ok(_) => return Err("unsupported protocol".into()),
+                        Ok(_) => {
+                            return Err(format!("unsupported protocol; run bock add {host}").into());
+                        }
                         Err(_) => {
                             banner = banner
                                 .checked_sub(line.len())
@@ -442,6 +453,9 @@ impl Session<'_> {
                         last = clock();
                     }
                     Frame::Results(list) if !self.req.cancel => {
+                        if results.is_some() {
+                            return Ok(Outcome::new(76, "second results list"));
+                        }
                         let Some(dest) = &self.req.dest else {
                             return Ok(Outcome::new(76, "unexpected results"));
                         };
@@ -463,15 +477,25 @@ impl Session<'_> {
                             &format!("earlier request may still run; {}", end.reason),
                         ));
                     }
-                    Frame::End(end) => {
-                        if let Some(list) = results
+                    Frame::End(mut end) => {
+                        if !p::CANCEL.load(Ordering::Relaxed)
+                            && let Some(list) = results
                             && let Err(e) = files::install(
                                 self.req.dest.as_ref().unwrap(),
                                 &list,
                                 &self.req.scratch.as_ref().unwrap().0,
                             )
                         {
-                            return Ok(Outcome::new(76, &format!("cannot bring results: {e}")));
+                            end.delivery = Some(format!("cannot bring results: {e}"));
+                        }
+                        if let Some(reason) = end.delivery {
+                            return Ok(Outcome::new(
+                                76,
+                                &format!(
+                                    "{}: {} ({}); {reason}",
+                                    self.req.id, end.reason, end.code
+                                ),
+                            ));
                         }
                         return Ok(end);
                     }
@@ -532,7 +556,18 @@ mv -f "$t" bock"#,
     let exe = env::current_exe()?;
     let probe = Command::new(&exe)
         .args(["run", "--on", host, "--no-copy", "--for", "1s"])
-        .args(["--project", "bock", "--", "sleep", "2"])
+        .args([
+            "--cpu",
+            "1",
+            "--mem",
+            "1",
+            "--now",
+            "--project",
+            "bock",
+            "--",
+            "sleep",
+            "2",
+        ])
         .output()?;
     let log = String::from_utf8_lossy(&probe.stderr);
     let id = log
@@ -569,7 +604,7 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
             Ok(mut c) => {
                 let input = OwnedFd::from(c.stdout.take().unwrap());
                 let output = OwnedFd::from(c.stdin.take().unwrap());
-                let end = session.talk(Link::new(Some(input.into()), output.into()));
+                let end = session.talk(Link::new(Some(input.into()), output.into()), host);
                 // The unreaped child pins the process group, even on silence or a stopped ssh.
                 p::send(c.id() as i32, libc::SIGKILL);
                 c.wait()?;

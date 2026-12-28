@@ -137,12 +137,15 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
 pub struct Outcome {
     pub code: u8,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
 }
 impl Outcome {
     pub fn new(code: u8, reason: &str) -> Self {
         Self {
             code,
             reason: reason.into(),
+            delivery: None,
         }
     }
     pub fn failed(name: &str, e: std::io::Error) -> Self {

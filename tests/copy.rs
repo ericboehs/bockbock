@@ -470,13 +470,176 @@ fn snapshot_and_turns() {
     assert_eq!(o.stdout, b"before");
 }
 #[test]
+fn no_stale_bundle() {
+    let p = Pair::new();
+    p.put(".gitignore", "out\n");
+    let opts = ["--bring", "out"];
+    check(&mut p.run(&opts, "mkdir out; touch out/first"), 0);
+    fs::remove_dir_all(p.repo.join("out")).unwrap();
+    let o = check(&mut p.run(&opts, "exit 9"), 9);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("missing result"));
+    assert!(!p.repo.join("out").exists());
+}
+#[test]
+fn only_replace_ours() {
+    let p = Pair::new();
+    p.put(".gitignore", "data\nout\n");
+    p.put("data", "safe");
+    p.put(".env", "private");
+    git(&p.repo, &["init", "-q", "nested"]);
+    let refuse = |name: &str| {
+        let o = check(&mut p.run(&["--bring", name], "false"), 2);
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("wasn't brought by bock"),
+            "{o:?}"
+        );
+    };
+    for name in ["data", ".env", "nested"] {
+        refuse(name)
+    }
+    assert!(!p.far.root.join("connections").exists());
+    check(&mut p.run(&["--bring", "out"], "echo old >out"), 0);
+    fs::rename(p.repo.join("out"), p.repo.join("saved")).unwrap();
+    p.put("out", "mine");
+    refuse("out");
+    assert_eq!(read(p.repo.join("out")), "mine");
+}
+fn completed(p: &Pair) -> String {
+    fs::read_dir(p.local.state.join("calls"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .to_str()
+        .unwrap()[..8]
+        .into()
+}
+#[test]
+fn older_result() {
+    let p = Pair::new();
+    p.put(".gitignore", "out\n");
+    let opts = ["--bring", "out"];
+    check(&mut p.run(&opts, "echo old >out"), 0);
+    let id = completed(&p);
+    check(&mut p.run(&opts, "echo new >out"), 0);
+    let o = check(p.cmd().args(["wait", &id]), 76);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("newer results"));
+    assert_eq!(read(p.repo.join("out")), "new\n");
+}
+#[test]
+fn delivery_errors() {
+    let p = Pair::new();
+    let o = check(&mut p.run(&["--bring", "out"], "mkfifo out; exit 7"), 76);
+    let id = completed(&p);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(&id) && err.contains("(7)") && err.contains("unsupported file"),
+        "{err}"
+    );
+    let o = check(
+        &mut p
+            .run(
+                &["--bring", "late"],
+                "echo mine > \"$LOCAL/late\"; echo new >late; exit 8",
+            )
+            .env("LOCAL", &p.repo),
+        76,
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("(8)") && err.contains("wasn't brought"),
+        "{err}"
+    );
+    assert_eq!(read(p.repo.join("late")), "mine\n");
+}
+#[test]
+fn no_collection_without_command() {
+    let p = Pair::new();
+    p.call("echo old >out");
+    let gate = p.local.root.join("gate");
+    let lock = fs::File::create(&gate).unwrap();
+    lock.lock().unwrap();
+    let mut job = p
+        .run(&["--what", "prepare", "--bring", "out"], "echo new >out")
+        .env("BOCK_TEST_PREPARE_GATE", gate)
+        .spawn()
+        .unwrap();
+    let id = p.far.find("prepare")["id"].as_str().unwrap().to_owned();
+    until(|| !p.work().join("out").exists());
+    p.far.call(&["cancel", &id], 0);
+    drop(lock);
+    assert_eq!(job.wait().unwrap().code(), Some(143));
+    assert!(
+        !p.far
+            .state
+            .join("jobs")
+            .join(id)
+            .join("results.json")
+            .exists()
+    );
+}
+#[test]
+fn rejected_request() {
+    let p = Pair::new();
+    check(&mut p.run(&["--bring", "out"], "echo x >out"), 0);
+    let id = completed(&p);
+    let o = offer(&p, &id, json!([])).wait_with_output().unwrap();
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        text.contains("different request") && !text.contains("\"results\""),
+        "{text}"
+    );
+    let path = p.local.state.join(format!("calls/{id}.json"));
+    let mut call: Value = serde_json::from_str(&read(&path)).unwrap();
+    call["dest"]["token"] = json!("different");
+    write(&path, &call.to_string());
+    let o = check(p.cmd().args(["wait", &id]), 76);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("different request"));
+}
+#[test]
+fn cancel_pending() {
+    use std::io::BufRead;
+    let p = Pair::new();
+    let id = "ab123456";
+    let mut c = offer(&p, id, json!([]));
+    let mut lines = std::io::BufReader::new(c.stdout.take().unwrap()).lines();
+    assert!(lines.next().unwrap().unwrap().contains("bock"));
+    assert!(lines.next().unwrap().unwrap().contains("need"));
+    p.far.call(&["cancel", id], 0);
+    c.stdin.as_mut().unwrap().write_all(b"+").unwrap();
+    let frames = lines.map(Result::unwrap).collect::<String>();
+    c.wait().unwrap();
+    assert!(frames.contains("cancelled"), "{frames}");
+    assert!(!p.work().join("ran").exists());
+}
+#[test]
+fn aged_results() {
+    let p = Pair::new();
+    check(&mut p.run(&["--bring", "out"], "echo x >out"), 0);
+    let id = completed(&p);
+    let job = p.far.state.join("jobs").join(&id);
+    fs::File::open(job.join("result.json"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7201))
+        .unwrap();
+    let o = check(p.cmd().args(["wait", &id]), 76);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("results are gone"));
+    assert!(!job.join("results").exists());
+    assert!(job.join("result.json").exists());
+}
+#[test]
 fn bring_and_wait() {
     let p = Pair::new();
     p.put(".gitignore", "out/\nreport\n");
     p.put("src", "safe");
-    fs::create_dir(p.repo.join("out")).unwrap();
-    p.put("out/obsolete", "x");
-    p.put("report", "old");
+    check(
+        &mut p.run(
+            &["--bring", "./out/", "--bring", "./report"],
+            "mkdir out; touch out/obsolete report",
+        ),
+        0,
+    );
     for b in ["src", "../x", "/x", "src/child", "."] {
         let o = check(&mut p.run(&["--bring", b], "exit 1"), 2);
         assert!(String::from_utf8_lossy(&o.stderr).contains(".gitignore"))
@@ -509,7 +672,7 @@ fn disconnect_both_ways() {
         let p = Pair::new();
         fs::write(p.repo.join("big"), vec![1; 1000000]).unwrap();
         p.put(".gitignore", "result\n");
-        p.put("result", "old");
+
         check(
             p.run(
                 &["--bring", "result"],

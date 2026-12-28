@@ -22,6 +22,8 @@ pub struct Plan {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Destination {
     pub root: PathBuf,
+    pub called: SystemTime,
+    pub token: String,
     pub bring: Vec<String>,
     pub mask: u32,
 }
@@ -72,6 +74,7 @@ impl Plan {
         mask: u32,
         cache: &Path,
     ) -> Result<(Self, Destination)> {
+        let called = SystemTime::now();
         let root = root()?;
         let cwd = std::env::current_dir()?;
         let sub = cwd
@@ -84,7 +87,15 @@ impl Plan {
         } else {
             format!("{sub}/")
         };
-        let bring: Vec<_> = bring.iter().map(|p| format!("{prefix}{p}")).collect();
+        let bring: Vec<_> = bring
+            .iter()
+            .map(|p| {
+                format!(
+                    "{prefix}{}",
+                    p.trim_start_matches("./").trim_end_matches('/')
+                )
+            })
+            .collect();
         let id = {
             let _lock = s.lock()?;
             let path = s.0.join("caller-id");
@@ -116,12 +127,20 @@ impl Plan {
             mask,
         };
         plan.check()?;
-        for path in &bring {
+        let dest = Destination {
+            root,
+            bring,
+            mask,
+            called,
+            token: files::random()?,
+        };
+        for path in &dest.bring {
             if let Some((parent, _)) = path.rsplit_once('/') {
-                files::walk(&File::open(&root)?, parent, None, false)?;
+                files::walk(&File::open(&dest.root)?, parent, None, false)?;
             }
+            files::publish(s, &dest, path, None)?;
         }
-        Ok((plan, Destination { root, bring, mask }))
+        Ok((plan, dest))
     }
     pub fn check(&self) -> Result<()> {
         if !valid(&self.name)

@@ -148,6 +148,9 @@ fn project(cwd: &Path) -> String {
 pub struct Request {
     pub id: String,
     pub offset: u64,
+    pub token: Option<String>,
+    #[serde(skip)]
+    pub followed: bool,
     pub run: Option<Options>,
     pub status: Option<bool>,
     #[serde(default)]
@@ -233,7 +236,7 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
             let candidate = if dir == "calls" {
                 load(id)?.on.is_some()
             } else {
-                store::read(&entry.path().join("result.json"))?.is_some()
+                cancel || store::read(&entry.path().join("result.json"))?.is_some()
             };
             if candidate {
                 found.push(id.to_owned())
@@ -270,7 +273,8 @@ fn invoke(
     p::signals(false);
     req.offset = call.offset;
     req.dest = call.dest.clone();
-    if req.dest.is_some() && req.scratch.is_none() {
+    req.token = req.dest.as_ref().map(|d| d.token.clone());
+    if !req.cancel && req.dest.is_some() && req.scratch.is_none() {
         req.scratch = Some(Scratch::new(s)?);
     }
     req.long = budget.is_some();
@@ -384,6 +388,9 @@ pub fn serve(
 
             let mut request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
+            if let Some(token) = &r.token {
+                request["token"] = token.clone().into();
+            }
             if let Some(key) = copy {
                 request["copy"] = key.into()
             }
@@ -459,6 +466,13 @@ pub fn serve(
             }
         } else if !exists {
             return Ok(unknown());
+        } else if link.far() {
+            let data = store::read(&dir.join("request.json"))?.ok_or("missing request")?;
+            if serde_json::from_slice::<serde_json::Value>(&data)?["token"].as_str()
+                != r.token.as_deref()
+            {
+                return Err("different request for same number".into());
+            }
         }
         let lease = store::file(&dir.join("lease"))?;
         if r.long && lease.metadata()?.len() == 0 {
@@ -576,6 +590,7 @@ fn follow(
                 {
                     p::wait(child, true)?;
                 }
+                r.followed = true;
                 return Ok(end);
             } else {
                 sleep(time.tick());
