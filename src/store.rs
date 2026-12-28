@@ -157,24 +157,33 @@ impl Store {
             };
             state.join("bock")
         };
+        // Strip trailing slashes so lstat cannot follow a final symlink.
+        let home: PathBuf = home.components().collect();
         fs::create_dir_all(&home)?;
         check(home.symlink_metadata()?, true)?;
         local(&home)?;
-        let lock = file(&home.join("lock"))?;
-        lock.lock()?;
         fs::create_dir_all(home.join("jobs"))?;
-        tree(&home)?;
         let store = Self(home);
-        store.clean()?;
+        {
+            let locked = store.lock()?;
+            tree(&store.0)?;
+            store.clean(&locked.q)?;
+        }
         Ok(store)
     }
     pub fn dir(&self, id: &str) -> PathBuf {
         self.0.join("jobs").join(id)
     }
-    fn clean(&self) -> Result<()> {
+    fn clean(&self, q: &Queue) -> Result<()> {
         for e in fs::read_dir(self.0.join("jobs"))? {
             let e = e?;
             if !valid(&e.file_name().to_string_lossy()) || !e.file_type()?.is_dir() {
+                continue;
+            }
+            if q.jobs
+                .iter()
+                .any(|j| j.job.id == e.file_name().to_string_lossy())
+            {
                 continue;
             }
             let p = e.path();
@@ -184,9 +193,11 @@ impl Store {
                         .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 86400))
             }) && p.join("request.json").is_file()
                 && p.join("alive").is_file()
-                && file(&p.join("alive"))?.try_lock().is_ok()
             {
-                fs::remove_dir_all(p)?
+                let alive = file(&p.join("alive"))?;
+                if alive.try_lock().is_ok() {
+                    fs::remove_dir_all(p)?
+                }
             }
         }
         Ok(())
@@ -204,6 +215,8 @@ impl Store {
     pub fn lock(&self) -> Result<Locked<'_>> {
         let lock = file(&self.0.join("lock"))?;
         lock.lock()?;
+        check(self.0.symlink_metadata()?, true)?;
+        check(self.0.join("jobs").symlink_metadata()?, true)?;
         let q: Queue = match read(&self.0.join("queue.json"))? {
             None => Queue::empty(),
             Some(bytes) => serde_json::from_slice(&bytes)?,
@@ -228,7 +241,12 @@ impl Store {
         for i in (0..l.q.jobs.len()).rev() {
             let e = &l.q.jobs[i];
             let dir = self.dir(&e.job.id);
-            let alive = file(&dir.join("alive"))?;
+            let alive = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir.join("alive"))?;
+            check(alive.metadata()?, false)?;
             match alive.try_lock() {
                 Err(TryLockError::WouldBlock) => continue,
                 Err(e) => return Err(e.into()),
@@ -241,7 +259,8 @@ impl Store {
                     process::send(g.pid, libc::SIGKILL);
                     continue;
                 }
-                if process::members(g.pid, true)? {
+                // A new leader with the same number proves the old group is gone.
+                if process::identify(g.pid, g.pid).is_err() && process::members(g.pid, true)? {
                     continue;
                 }
             }

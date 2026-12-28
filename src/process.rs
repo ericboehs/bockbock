@@ -15,6 +15,7 @@ extern "C" fn cancel(_: i32) {
 pub fn signals(reset: bool) {
     // SAFETY: the handler only stores to a lock-free atomic.
     unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
         for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             libc::signal(
                 s,
@@ -142,8 +143,10 @@ pub fn capacity() -> Room {
 
 #[cfg(target_os = "linux")]
 fn info(pid: i32) -> Option<(i32, u64)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The command name can contain arbitrary bytes, including parentheses.
+    let tail = stat.rsplit(|&b| b == b')').next()?;
+    let mut fields = std::str::from_utf8(tail).ok()?.split_whitespace();
     if fields.next()? == "Z" {
         return None;
     }

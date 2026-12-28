@@ -148,3 +148,50 @@ fn reject_invalid_state_and_options() {
     h.call(&["status"], 76);
     assert!(link.is_symlink());
 }
+
+#[test]
+fn history_and_expiry() {
+    use std::time::{Duration, SystemTime};
+    let h = Home::new();
+    let out = h.call(
+        &[
+            "run",
+            "--project",
+            "shop",
+            "--what",
+            "unit tests",
+            "--",
+            "sh",
+            "-c",
+            "echo $BOCK_JOB; : private-argument",
+        ],
+        0,
+    );
+    let id = std::str::from_utf8(&out.stdout).unwrap().trim();
+    let dir = h.state.join("jobs").join(id);
+    h.call(&["cancel", id], 0);
+    let history = fs::read_to_string(h.state.join("history.jsonl")).unwrap();
+    assert_eq!(history.lines().count(), 1);
+    assert!(history.contains("unit tests") && !history.contains("private-argument"));
+    let alive = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("alive"))
+        .unwrap();
+    alive.lock().unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("result.json"))
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(90000))
+        .unwrap();
+    h.call(&["status"], 0);
+    assert!(dir.exists());
+    drop(alive);
+    let other = dir.with_file_name("not-a-job");
+    fs::rename(&dir, &other).unwrap();
+    h.call(&["status"], 0);
+    fs::rename(&other, &dir).unwrap();
+    h.call(&["status"], 0);
+    assert!(!dir.exists());
+}

@@ -7,12 +7,22 @@ use std::io::{self, Write};
 
 pub fn cancel(s: &Store, id: &str) -> Result<()> {
     let l = s.look()?;
-    let mut found = l.q.jobs.iter().filter(|e| e.job.id.starts_with(id));
-    let e = found.next().ok_or("unknown job")?;
-    if found.next().is_some() {
-        return Err("ambiguous job number".into());
+    let mut found = None;
+    for item in std::fs::read_dir(s.0.join("jobs"))? {
+        let item = item?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        if store::valid(&name)
+            && name.starts_with(id)
+            && item.file_type()?.is_dir()
+            && found.replace(name).is_some()
+        {
+            return Err("ambiguous job number".into());
+        }
     }
-    store::file(&s.dir(&e.job.id).join("cancel"))?;
+    let name = found.ok_or("unknown job")?;
+    if l.q.jobs.iter().any(|e| e.job.id == name) {
+        store::file(&s.dir(&name).join("cancel"))?;
+    }
     Ok(())
 }
 
@@ -38,14 +48,15 @@ pub fn show(s: &Store, json: bool) -> Result<()> {
     let running: Vec<_> = q.running().collect();
     let used = q.used();
     let has = process::capacity();
-    let mut out = io::stdout().lock();
     if json {
+        let mut out = io::stdout().lock();
         writeln!(
             out,
             "{}",
             json!({"version":1,"has":has,"gives":room,"used":used,"running":running,"waiting":waiting})
         )?;
     } else {
+        let mut out = io::stderr().lock();
         writeln!(
             out,
             "bock: using {}/{} processors, {}/{} GB",
