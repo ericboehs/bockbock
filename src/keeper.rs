@@ -1,0 +1,269 @@
+use crate::{
+    Result, Timing,
+    process::{self as p, clock},
+    queue::*,
+    store::{self, Outcome, Store},
+};
+use std::{
+    fs::File,
+    io::{ErrorKind, Read, Write},
+    net::Shutdown,
+    os::unix::{net::UnixStream, process::CommandExt},
+    process::{Command, Stdio},
+    sync::atomic::Ordering,
+    thread::sleep,
+    time::{Duration, SystemTime},
+};
+
+pub struct Task<'a> {
+    pub store: &'a Store,
+    pub job: Job,
+    pub args: Vec<String>,
+    pub limit: Duration,
+    pub time: Timing,
+    pub mask: u32,
+    pub room: Room,
+}
+
+struct Lease {
+    last: Option<SystemTime>,
+    seen: Duration,
+}
+impl Task<'_> {
+    fn cancelled(&self, lease: &mut Lease) -> Result<bool> {
+        let dir = self.store.dir(&self.job.id);
+        let current = Some(dir.join("lease").symlink_metadata()?.modified()?);
+        if lease.last != current {
+            lease.seen = clock();
+            lease.last = current;
+        }
+        Ok(p::CANCEL.load(Ordering::Relaxed)
+            || dir.join("cancel").try_exists()?
+            || clock() - lease.seen >= self.time.lease)
+    }
+
+    pub fn keep(&self, registered: &mut bool) -> Result<()> {
+        p::detach()?;
+        let dir = self.store.dir(&self.job.id);
+        // Both supervisor processes inherit this open description. Never explicitly unlock it.
+        let alive = store::file(&dir.join("alive"))?;
+        alive.try_lock()?;
+        let mut lease = Lease {
+            last: None,
+            seen: clock(),
+        };
+        {
+            let mut l = self.store.look()?;
+            let q = &mut l.q;
+            q.counter += 1;
+            q.jobs.push(Entry {
+                job: self.job.clone(),
+                arrival: q.counter,
+                queued: self.job.since,
+                running: false,
+                boot: self.store.1.clone(),
+                keeper: std::process::id() as i32,
+                guard: None,
+                command: None,
+            });
+            l.save()?;
+        }
+        *registered = true;
+        let mut room = self.room;
+        let mut last = clock();
+        let mut cancelled = false;
+        loop {
+            let look = self.store.look();
+            cancelled |= self.cancelled(&mut lease).unwrap_or(true);
+            match look {
+                Ok(mut l) => {
+                    last = clock();
+                    let i = self.index(&l.q)?;
+                    if cancelled {
+                        return l.finish(i, Outcome::new(143, "cancelled"));
+                    }
+                    room = self.store.room().unwrap_or(room);
+                    if !self.job.needs.fits(room) {
+                        return l.finish(i, Outcome::new(2, "job exceeds room"));
+                    }
+                    if l.q.waiting()[0].id == self.job.id && l.q.blocked(&self.job, room).is_none()
+                    {
+                        l.q.start(i, store::now());
+                        l.save()?;
+                        break;
+                    }
+                }
+                Err(e) if clock() - last >= Duration::from_secs(60) => return Err(e),
+                Err(_) => {}
+            }
+            sleep(self.time.look);
+        }
+        let result = self.supervise(&mut lease)?;
+        let mut l = self.store.lock()?;
+        l.finish(self.index(&l.q)?, result)
+    }
+
+    fn index(&self, q: &Queue) -> Result<usize> {
+        Ok(q.jobs
+            .iter()
+            .position(|e| e.job.id == self.job.id)
+            .ok_or("missing job")?)
+    }
+
+    fn supervise(&self, lease: &mut Lease) -> Result<Outcome> {
+        let start = clock();
+        let (mut control, other) = UnixStream::pair()?;
+        let group = p::fork()?;
+        if group == 0 {
+            drop(control);
+            let ok = self.guard(other).is_ok();
+            std::process::exit(if ok { 0 } else { 76 });
+        }
+        drop(other);
+        let mut result = None;
+        control.set_read_timeout(Some(self.time.look.min(Duration::from_millis(100))))?;
+        loop {
+            let mut byte = [0];
+            match control.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let mut errno = [0; 4];
+                    if control.read_exact(&mut errno).is_err() {
+                        break;
+                    }
+                    let n = i32::from_ne_bytes(errno);
+                    result.get_or_insert_with(|| {
+                        if n == 0 {
+                            Outcome::command(byte[0])
+                        } else {
+                            Outcome::failed(&self.args[0], std::io::Error::from_raw_os_error(n))
+                        }
+                    });
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+            if result.is_none() {
+                let over = clock() - start >= self.limit;
+                if over || self.cancelled(lease).unwrap_or(true) {
+                    result = Some(Outcome::new(
+                        143,
+                        if over { "time limit" } else { "cancelled" },
+                    ));
+                    let _ = control.shutdown(Shutdown::Write);
+                }
+            }
+        }
+        // The unreaped guard pins the group number even if it died in mid-cleanup.
+        p::send(group, libc::SIGKILL);
+        while p::members(group).unwrap_or(true) {
+            sleep(self.time.tick())
+        }
+        p::wait(group, true)?;
+        Ok(result.unwrap_or_else(|| Outcome::new(76, "guard lost")))
+    }
+
+    fn stop(&self, group: i32) -> Result<()> {
+        p::send(group, libc::SIGTERM);
+        let start = clock();
+        while p::members(group).unwrap_or(true) {
+            if clock() - start >= self.time.patience {
+                p::send(group, libc::SIGKILL);
+                break;
+            }
+            sleep(self.time.tick());
+        }
+        Ok(())
+    }
+
+    fn guard(&self, mut control: UnixStream) -> Result<()> {
+        p::lead()?;
+        control.set_read_timeout(Some(self.time.tick()))?;
+        let group = std::process::id() as i32;
+        let out = store::file(&self.store.dir(&self.job.id).join("output"))?;
+        let (mut go, mut gate) = UnixStream::pair()?;
+        let child = p::fork()?;
+        if child == 0 {
+            drop(go);
+            drop(control);
+            p::signals(true);
+            if gate.read_exact(&mut [0]).is_ok() {
+                let err = self.exec(out);
+                let _ = gate.write_all(&err.raw_os_error().unwrap_or(libc::EIO).to_ne_bytes());
+            }
+            std::process::exit(76)
+        }
+        drop(gate);
+        // Gate exec on durable identities, even if both supervisors die at once.
+        {
+            let mut l = self.store.lock()?;
+            let i = self.index(&l.q)?;
+            l.q.jobs[i].guard = Some(p::identify(group, group)?);
+            l.q.jobs[i].command = Some(p::identify(child, group)?);
+            l.save()?;
+        }
+        if !release(&mut control, &mut go)? {
+            return Ok(());
+        }
+        loop {
+            if let Some(code) = p::wait(child, false)? {
+                let mut message = [code, 0, 0, 0, 0];
+                let _ = go.read_exact(&mut message[1..]);
+                let _ = control.write_all(&message);
+                break;
+            }
+            match control.read(&mut [0]) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+                _ => break,
+            }
+        }
+        self.stop(group)
+    }
+
+    fn exec(&self, out: File) -> std::io::Error {
+        store::mask(self.mask);
+        Command::new(&self.args[0])
+            .args(&self.args[1..])
+            .env("BOCK_JOB", &self.job.id)
+            .env("BOCK_CPU", self.job.needs.cpu.to_string())
+            .env("BOCK_MEM_GB", self.job.needs.mem_gb.to_string())
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .exec()
+    }
+}
+
+fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<bool> {
+    control.set_nonblocking(true)?;
+    if !matches!(control.read(&mut [0]),Err(e) if e.kind()==ErrorKind::WouldBlock) {
+        return Ok(false);
+    }
+    control.set_nonblocking(false)?;
+    gate.write_all(&[1])?;
+    Ok(true)
+}
+
+#[test]
+fn closed_control_blocks_exec() {
+    for cancel in [true, false] {
+        let (keeper, mut control) = UnixStream::pair().unwrap();
+        let (mut go, mut gate) = UnixStream::pair().unwrap();
+        if cancel {
+            keeper.shutdown(Shutdown::Write).unwrap()
+        } else {
+            drop(keeper)
+        }
+        assert!(!release(&mut control, &mut go).unwrap());
+        drop(go);
+        assert_eq!(gate.read(&mut [0]).unwrap(), 0);
+    }
+}

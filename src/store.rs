@@ -1,0 +1,333 @@
+use crate::{Result, process, queue::*};
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    },
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn valid(id: &str) -> bool {
+    id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn mask(mode: u32) -> u32 {
+    // SAFETY: umask is changed only in single-threaded processes.
+    unsafe { libc::umask(mode as _) as u32 }
+}
+
+fn check(path: &Path, meta: fs::Metadata, dir: bool) -> Result<()> {
+    // SAFETY: geteuid takes no arguments.
+    let why = if meta.uid() != unsafe { libc::geteuid() } {
+        "wrong owner"
+    } else if dir && (!meta.is_dir() || meta.mode() & 0o777 != 0o700) {
+        "expected a real directory with mode 0700"
+    } else if !dir && (!meta.is_file() || meta.nlink() != 1) {
+        "expected a regular file with one link"
+    } else {
+        return Ok(());
+    };
+    Err(format!("{}: {why}", path.display()).into())
+}
+fn directory(path: &Path) -> Result<()> {
+    check(
+        path,
+        path.symlink_metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+        true,
+    )
+}
+fn local(path: &Path) -> Result<()> {
+    let dir = File::open(path)?;
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: dir remains open and the buffer is read only after successful fstatfs.
+    let st = unsafe {
+        if libc::fstatfs(dir.as_raw_fd(), buf.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        buf.assume_init()
+    };
+    #[cfg(target_os = "macos")]
+    let remote = st.f_flags & libc::MNT_LOCAL as u32 == 0;
+    #[cfg(target_os = "linux")]
+    let remote = matches!(
+        st.f_type as u32,
+        0x6969
+            | 0xff534d42
+            | 0xfe534d42
+            | 0x517b
+            | 0x73757245
+            | 0x65735546
+            | 0x01021997
+            | 0x00c36400
+    );
+    if remote {
+        return Err(format!(
+            "{}: state directory must be on a local disk",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn open(path: &Path, create: bool) -> Result<Option<File>> {
+    let parent = path.parent().unwrap();
+    if let Some(jobs) = parent.parent().filter(|p| p.ends_with("jobs")) {
+        directory(jobs)?;
+    }
+    directory(parent)?;
+    let f = match OpenOptions::new()
+        .read(true)
+        .append(create)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
+        r => r.map_err(|e| format!("{}: {e}", path.display()))?,
+    };
+    check(path, f.metadata()?, false)?;
+    Ok(Some(f))
+}
+pub fn file(path: &Path) -> Result<File> {
+    Ok(open(path, true)?.unwrap())
+}
+pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(mut f) = open(path, false)? else {
+        return Ok(None);
+    };
+    let mut bytes = vec![];
+    f.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    open(path, false)?;
+    let temp = path.with_extension("tmp");
+    let mut f = file(&temp)?;
+    f.set_len(0)?;
+    f.write_all(&serde_json::to_vec(value)?)?;
+    f.sync_all()?;
+    fs::rename(temp, path)?;
+    File::open(path.parent().unwrap())?.sync_all()?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Outcome {
+    pub code: u8,
+    pub reason: String,
+}
+impl Outcome {
+    pub fn new(code: u8, reason: &str) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+        }
+    }
+    pub fn failed(name: &str, e: std::io::Error) -> Self {
+        Self::new(
+            if e.kind() == ErrorKind::NotFound {
+                127
+            } else {
+                126
+            },
+            &format!("can't start {name}: {e}"),
+        )
+    }
+    pub fn command(code: u8) -> Self {
+        Self::new(code, "command exited")
+    }
+}
+
+pub struct Store(pub PathBuf, pub String);
+pub struct Locked<'a> {
+    _lock: File,
+    store: &'a Store,
+    pub q: Queue,
+    pub held: std::collections::BTreeMap<String, i32>,
+}
+impl Store {
+    pub fn open() -> Result<Self> {
+        let home = if let Some(p) = env::var_os("BOCK_HOME") {
+            PathBuf::from(p)
+        } else {
+            let state = match env::var_os("XDG_STATE_HOME") {
+                Some(p) => PathBuf::from(p),
+                None => {
+                    PathBuf::from(env::var_os("HOME").ok_or("missing HOME")?).join(".local/state")
+                }
+            };
+            state.join("bock")
+        };
+        // Strip trailing slashes so lstat cannot follow a final symlink.
+        let home: PathBuf = home.components().collect();
+        if !home.is_absolute() {
+            return Err("state directory must be absolute".into());
+        }
+        fs::create_dir_all(&home)?;
+        directory(&home)?;
+        local(&home)?;
+        let store = Self(home, process::boot()?);
+        {
+            let lock = file(&store.0.join("lock"))?;
+            lock.lock()?;
+            let jobs = store.0.join("jobs");
+            let queue = store.0.join("queue.json");
+            // jobs/ comes last: with it but without queue.json, something was lost.
+            if !jobs.try_exists()? {
+                if open(&queue, false)?.is_none() {
+                    save(&queue, &Queue::empty())?
+                }
+                fs::create_dir(&jobs)?;
+            }
+        }
+        store.clean(&store.lock()?.q)?;
+        Ok(store)
+    }
+    pub fn dir(&self, id: &str) -> PathBuf {
+        self.0.join("jobs").join(id)
+    }
+    fn clean(&self, q: &Queue) -> Result<()> {
+        for e in fs::read_dir(self.0.join("jobs"))?.flatten() {
+            let id = e.file_name().to_string_lossy().into_owned();
+            let p = e.path();
+            if !valid(&id)
+                || q.jobs.iter().any(|j| j.job.id == id)
+                || directory(&p).is_err()
+                || !p
+                    .symlink_metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 86400))
+            {
+                continue;
+            }
+            let Ok(alive) = open(&p.join("alive"), false) else {
+                continue;
+            };
+            if alive.as_ref().is_some_and(|f| f.try_lock().is_err()) {
+                continue;
+            }
+            for name in [
+                "request.json",
+                "alive",
+                "output",
+                "cancel",
+                "lease",
+                "result.json",
+                "result.tmp",
+            ] {
+                let _ = fs::remove_file(p.join(name));
+            }
+            let _ = fs::remove_dir(p);
+        }
+        Ok(())
+    }
+    pub fn room(&self) -> Result<Room> {
+        let path = self.0.join("room.toml");
+        if let Some(bytes) = read(&path)? {
+            return toml::from_str(
+                std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", path.display()))?,
+            )
+            .map_err(|e| format!("{}: {e}", path.display()).into());
+        }
+        let r = process::capacity();
+        Ok(Room {
+            cpu: (r.cpu * 3 / 4).max(1),
+            mem_gb: (r.mem_gb * 3 / 4).max(1),
+        })
+    }
+    pub fn lock(&self) -> Result<Locked<'_>> {
+        let lock = file(&self.0.join("lock"))?;
+        lock.lock()?;
+        directory(&self.0)?;
+        directory(&self.0.join("jobs"))?;
+        let path = self.0.join("queue.json");
+        let bytes = read(&path)?.ok_or_else(|| {
+            format!(
+                "{} missing; remove the state folder when nothing runs any more",
+                path.display()
+            )
+        })?;
+        let q: Queue =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        if q.version != 1 {
+            return Err(format!("{}: unsupported queue version", path.display()).into());
+        }
+        for e in &q.jobs {
+            if !valid(&e.job.id) || e.guard.is_some_and(|g| g.pid <= 1) {
+                return Err("invalid queue entry".into());
+            }
+        }
+        Ok(Locked {
+            held: Default::default(),
+            _lock: lock,
+            store: self,
+            q,
+        })
+    }
+    pub fn look(&self) -> Result<Locked<'_>> {
+        let mut l = self.lock()?;
+        for i in (0..l.q.jobs.len()).rev() {
+            let _ = l.recover(i);
+        }
+        Ok(l)
+    }
+}
+impl Locked<'_> {
+    fn recover(&mut self, i: usize) -> Result<()> {
+        let e = &self.q.jobs[i];
+        if e.boot == self.store.1 {
+            let path = self.store.dir(&e.job.id).join("alive");
+            let alive = open(&path, false)?.ok_or("missing alive")?;
+            alive.try_lock()?;
+            if let Some(g) = e.guard {
+                if process::matches(g, g.pid)
+                    || e.command.is_some_and(|c| process::matches(c, g.pid))
+                {
+                    process::send(g.pid, libc::SIGKILL);
+                    return Ok(());
+                }
+                if !process::gone(g.pid) {
+                    self.held.insert(e.job.id.clone(), g.pid);
+                    return Ok(());
+                }
+            }
+        }
+        let reason = if e.running {
+            "job lost"
+        } else {
+            "never started"
+        };
+        self.finish(i, Outcome::new(76, reason))
+    }
+    pub fn save(&self) -> Result<()> {
+        save(&self.store.0.join("queue.json"), &self.q)
+    }
+    pub fn finish(&mut self, i: usize, result: Outcome) -> Result<()> {
+        let e = &self.q.jobs[i];
+        let dir = self.store.dir(&e.job.id);
+        let path = dir.join("result.json");
+        if dir.try_exists()? && open(&path, false)?.is_none() {
+            save(&path, &result)?;
+            let end = now();
+            let start = if e.running { e.job.since } else { end };
+            let line = serde_json::json!({"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":result});
+            writeln!(file(&self.store.0.join("history.jsonl"))?, "{line}")?;
+        }
+        let e = self.q.jobs.remove(i);
+        self.save().inspect_err(|_| self.q.jobs.insert(i, e))
+    }
+}
