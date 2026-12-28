@@ -130,3 +130,31 @@ fn status_preserves_project_turns() {
     );
     assert!(!text.contains('\t'));
 }
+
+#[test]
+fn relative_gitdir_uses_worktree_root() {
+    let h = Home::new();
+    let side = h.root.join("shop/side");
+    let sub = side.join("src");
+    fs::create_dir_all(&sub).unwrap();
+    std::os::unix::fs::symlink(&h.state, side.join("link")).unwrap();
+    for prefix in ["..", "link/../.."] {
+        write(
+            &side.join(".git"),
+            &format!("gitdir: {prefix}/.git/worktrees/side\n"),
+        );
+        let o = h
+            .cmd()
+            .current_dir(&sub)
+            .args(["run", "--", "true"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+    }
+    let history = fs::read_to_string(h.state.join("history.jsonl")).unwrap();
+    assert_eq!(history.lines().count(), 2);
+    for line in history.lines() {
+        let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(entry["job"]["project"], "shop");
+    }
+}

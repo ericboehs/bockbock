@@ -97,7 +97,15 @@ fn project(cwd: &Path) -> String {
             .strip_prefix("gitdir: ")
             .and_then(|s| s.rsplit_once("/.git/worktrees/"))
     {
-        return name(Path::new(main));
+        let mut path = std::path::PathBuf::new();
+        for part in root.join(main).components() {
+            if part == std::path::Component::ParentDir {
+                path.pop();
+            } else {
+                path.push(part);
+            }
+        }
+        return name(&path);
     }
     name(root)
 }
