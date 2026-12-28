@@ -62,7 +62,7 @@ fn dispatch() -> Result<Option<Outcome>> {
     match (action.as_str(), rest.as_slice()) {
         ("--help" | "-h", []) => writeln!(
             io::stdout(),
-            "run [--here | --on NAME] [--for DURATION] [--env NAME] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json] [--on NAME]\nwait ID\ncancel ID\n--help | --version"
+            "run [--here | --on NAME] [--for DURATION] [--env NAME] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json] [--on NAME]\nwait [--for DURATION] ID\ncancel ID\n--help | --version"
         )?,
         ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
         ("far", []) => wire::far(mask)?,
@@ -86,11 +86,20 @@ fn dispatch() -> Result<Option<Outcome>> {
                 status::show(&Store::open()?, json, &mut io::stdout().lock())?
             }
         }
-        ("cancel" | "wait", [id])
-            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
-        {
-            let end = caller::resume(id, action == "cancel")?;
-            if action != "cancel" || end.code != 0 {
+        ("wait", args) => {
+            let (id, budget) = match args {
+                [id] => (id, None),
+                [flag, d, id] if flag == "--for" => (id, Some(caller::duration(d)?)),
+                _ => return Err("expected wait [--for DURATION] ID".into()),
+            };
+            return Ok(Some(
+                caller::resume(id, false, budget)
+                    .unwrap_or_else(|e| Outcome::new(76, &e.to_string())),
+            ));
+        }
+        ("cancel", [id]) => {
+            let end = caller::resume(id, true, None)?;
+            if end.code != 0 {
                 return Ok(Some(end));
             }
             if end.reason.ends_with("already over") {

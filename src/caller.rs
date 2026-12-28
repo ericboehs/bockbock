@@ -24,7 +24,8 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub struct Options {
     on: Option<String>,
-    pub budget: Option<Duration>,
+    #[serde(skip)]
+    budget: Option<Duration>,
     parent: Option<String>,
     env: BTreeMap<String, String>,
     project: Option<String>,
@@ -50,7 +51,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     let mut o = Options {
         on: None,
         budget: None,
-        parent: env::var("BOCK_JOB").ok(),
+        parent: env::var("BOCK_JOB").ok().filter(|id| store::valid(id)),
         env: BTreeMap::new(),
         project: None,
         what: None,
@@ -69,7 +70,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("on") if !here && o.on.is_none() => o.on = Some(parser.value()?.string()?),
             Long("env") => {
                 let name = parser.value()?.string()?;
-                if name.is_empty() || name.contains('=') {
+                if name.is_empty() || name.contains('=') || name.starts_with("BOCK_") {
                     return Err("invalid environment name".into());
                 }
                 o.env.insert(
@@ -84,30 +85,29 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("alone") => o.alone = true,
             Long("now") if o.priority == Priority::Normal => o.priority = Priority::Now,
             Long("night") if o.priority == Priority::Normal => o.priority = Priority::Night,
-            Long(flag @ ("limit" | "for")) => {
-                let limit = flag == "limit";
-                let value = parser.value()?.string()?;
-                let (n, m) = ["s", "m", "h"]
-                    .into_iter()
-                    .zip([1, 60, 3600])
-                    .find_map(|(u, m)| value.strip_suffix(u).map(|s| (s, m)))
-                    .ok_or("expected seconds, minutes or hours")?;
-                let d =
-                    Duration::from_secs(n.parse::<u64>()?.checked_mul(m).ok_or("limit too large")?);
-                if limit {
-                    o.limit = d
-                } else {
-                    o.budget = Some(d)
-                }
-            }
+            Long("limit") => o.limit = duration(&parser.value()?.string()?)?,
+            Long("for") => o.budget = Some(duration(&parser.value()?.string()?)?),
             _ => return Err(arg.unexpected().into()),
         }
     }
-    if o.cpu == Some(0) || o.mem == Some(0) || o.limit.is_zero() || o.budget == Some(Duration::ZERO)
-    {
+    if o.cpu == Some(0) || o.mem == Some(0) {
         return Err("needs and limit must be positive".into());
     }
     Ok(o)
+}
+
+pub fn duration(value: &str) -> Result<Duration> {
+    let (n, m) = ["s", "m", "h"]
+        .into_iter()
+        .zip([1, 60, 3600])
+        .find_map(|(u, m)| value.strip_suffix(u).map(|s| (s, m)))
+        .ok_or("expected seconds, minutes or hours")?;
+    Ok(Duration::from_secs(
+        n.parse::<u64>()?
+            .checked_mul(m)
+            .filter(|n| *n > 0)
+            .ok_or("invalid duration")?,
+    ))
 }
 
 fn name(path: &Path) -> String {
@@ -151,6 +151,8 @@ pub struct Request {
     pub cancel: bool,
     #[serde(default)]
     pub seen: bool,
+    #[serde(default)]
+    long: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -172,15 +174,20 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
         on: o.on.take(),
         ..Default::default()
     };
+    let budget = o.budget;
     let req = Request {
         id,
         run: Some(o),
         ..Default::default()
     };
-    invoke(&Store::open()?, call, req, mask, start)
+    invoke(&Store::open()?, call, req, mask, start, budget)
 }
 
-pub fn resume(prefix: &str, cancel: bool) -> Result<Outcome> {
+pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Outcome> {
+    let start = clock();
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid number".into());
+    }
     let s = Store::open()?;
     let mut found = None;
     let l = s.look()?;
@@ -220,7 +227,7 @@ pub fn resume(prefix: &str, cancel: bool) -> Result<Outcome> {
         cancel,
         ..Default::default()
     };
-    invoke(&s, call, req, 0, clock())
+    invoke(&s, call, req, 0, start, budget)
 }
 
 fn invoke(
@@ -229,15 +236,13 @@ fn invoke(
     mut req: Request,
     mask: u32,
     start: Duration,
+    budget: Option<Duration>,
 ) -> Result<Outcome> {
     p::signals(false);
     req.offset = call.offset;
     req.seen = call.seen;
-    let deadline = req
-        .run
-        .as_ref()
-        .and_then(|o| o.budget)
-        .and_then(|d| start.checked_add(d));
+    req.long = budget.is_some();
+    let deadline = budget.and_then(|d| start.checked_add(d));
     let path = s.0.join(format!("calls/{}.json", req.id));
     if req.run.is_some() {
         let _lock = s.lock()?;
@@ -265,7 +270,11 @@ fn invoke(
                 && (end.reason.starts_with("lost connection")
                     || end.reason.starts_with("disconnected"))
         {
-            end.reason.push_str(&format!("; bock wait {}", req.id));
+            let flag = budget
+                .map(|d| format!("--for {}s ", d.as_secs()))
+                .unwrap_or_default();
+            end.reason
+                .push_str(&format!("; bock wait {flag}{}", req.id));
         }
     }
     Ok(end)
@@ -297,9 +306,12 @@ pub fn serve(
     }
     if let Some(o) = r.run.take() {
         if o.args.first().is_none_or(String::is_empty)
-            || o.env
-                .iter()
-                .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
+            || o.env.iter().any(|(k, v)| {
+                k.is_empty()
+                    || k.starts_with("BOCK_")
+                    || k.contains(['=', '\0'])
+                    || v.contains('\0')
+            })
         {
             return Err("invalid request".into());
         }
@@ -326,7 +338,7 @@ pub fn serve(
         }
 
         let request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
-            "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>(),"parent":o.parent});
+            "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
         let path = dir.join("request.json");
         if exists && let Some(old) = store::read(&path)? {
             if serde_json::from_slice::<serde_json::Value>(&old)? != request {
@@ -360,7 +372,6 @@ pub fn serve(
                 since: store::now(),
             };
             store::file(&dir.join("output"))?;
-            store::file(&dir.join("lease"))?.set_len(u64::from(o.budget.is_some()))?;
             let alive = store::file(&dir.join("alive"))?;
             if alive.try_lock().is_ok() {
                 task = Some(Task {
@@ -369,7 +380,6 @@ pub fn serve(
                     args: o.args,
                     env: o.env,
                     limit: o.limit,
-                    budget: o.budget,
                     time: Timing::new(),
                     mask,
                     room,
@@ -384,8 +394,11 @@ pub fn serve(
             if !queued && store::file(&dir.join("alive"))?.try_lock().is_ok() {
                 return Ok(Outcome::new(76, "keeper lost before registration"));
             }
-            store::file(&dir.join("lease"))?.set_len(0)?;
         }
+    }
+    let lease = store::file(&dir.join("lease"))?;
+    if r.long && lease.metadata()?.len() == 0 {
+        lease.set_len(1)?;
     }
     drop(l);
     let pid = if let Some(task) = task {

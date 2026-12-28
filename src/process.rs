@@ -56,6 +56,7 @@ pub fn fork() -> io::Result<i32> {
 pub fn detach() -> io::Result<()> {
     // SAFETY: single-threaded fork child; no inherited descriptors are used again.
     unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
         libc::signal(libc::SIGTERM, cancel as *const () as libc::sighandler_t);
     }
     let mut fds = vec![];

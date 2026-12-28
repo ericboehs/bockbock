@@ -25,7 +25,7 @@ impl Pair {
             &ssh,
             r##"#!/bin/sh
 set -eu
-test "$*" = '-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -- studio exec ~/.local/bin/bock far' || exit 255
+test "$*" = '-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- studio exec ~/.local/bin/bock far' || exit 255
 export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
@@ -412,11 +412,11 @@ fn restart() {
 fn number(o: &Output) -> &str {
     std::str::from_utf8(&o.stderr)
         .unwrap()
-        .split("bock wait ")
+        .split("bock wait --for ")
         .nth(1)
         .unwrap()
         .split_whitespace()
-        .next()
+        .nth(1)
         .unwrap()
 }
 #[test]
@@ -441,7 +441,7 @@ fn budget_and_resume() {
         assert!(!lease.parent().unwrap().join("result.json").exists());
         assert_eq!(h.find("sh")["id"], id);
         let w = Running::start(&mut p.cmd(&["wait", &id[..7]]));
-        until(|| fs::metadata(&lease).unwrap().len() == 0);
+        assert_eq!(fs::metadata(&lease).unwrap().len(), 1);
         if let Some(ref mut b) = blocker {
             signal(b.child.id() as i32, libc::SIGTERM);
             b.end(143);
@@ -453,6 +453,47 @@ fn budget_and_resume() {
         assert_eq!(all, b"firstlast");
         assert!(call(&mut p.cmd(&["wait", id]), 0).stdout.is_empty());
     }
+}
+#[test]
+fn repeated_wait_budget() {
+    let p = Pair::new();
+    let mut o=call(p.cmd(&["run","--on","studio","--for","1s","--","sh","-c","echo once >> count; printf first; while ! test -f mid; do sleep .05; done; printf middle; while ! test -f go; do sleep .05; done; printf last"]).env("BOCK_TEST_LEASE_MS","1200"),75);
+    let id = number(&o).to_owned();
+    elapsed(1600);
+    write(&p.far.root.join("mid"), "");
+    let w = call(&mut p.cmd(&["wait", "--for", "1s", &id]), 75);
+    assert_eq!(number(&w), id);
+    o.stdout.extend(w.stdout);
+    elapsed(1600);
+    p.release();
+    o.stdout
+        .extend(call(&mut p.cmd(&["wait", "--for", "3s", &id]), 0).stdout);
+    assert_eq!(o.stdout, b"firstmiddlelast");
+    assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+}
+#[test]
+fn interrupt_beats_budget() {
+    let p = Pair::new();
+    let r = Running::start(
+        p.cmd(&[
+            "run",
+            "--on",
+            "studio",
+            "--for",
+            "2s",
+            "--",
+            "sh",
+            "-c",
+            "echo $$ > ready; exec sleep 20",
+        ])
+        .env("BOCK_TEST_SILENCE_MS", "4000"),
+    );
+    p.far.pid("ready");
+    let stopped = Stopped::new(p.ssh());
+    signal(r.0.as_ref().unwrap().id() as i32, libc::SIGINT);
+    elapsed(2200);
+    drop(stopped);
+    says(&r.end(143), "cancelled");
 }
 #[test]
 fn confirmed_job_expires() {
@@ -516,6 +557,13 @@ fn environment_in_memory() {
         r#"test "$MESSAGE" = "$(printf 'sample-%s' 314)""#,
     ];
     call(p.cmd(&args).env_remove("MESSAGE"), 2);
+    call(
+        p.cmd(&["run", "--on", "studio", "--env", "BOCK_JOB", "--", "true"])
+            .env("BOCK_JOB", "abcd1234"),
+        2,
+    );
+    call(p.run("true").env("BOCK_JOB", "abcd1234"), 0);
+    clean(&p.far.state, "abcd1234");
     let value = "sample-314";
     call(p.cmd(&args).env("MESSAGE", value), 0);
     clean(&p.local.state, value);

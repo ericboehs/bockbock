@@ -189,7 +189,7 @@ struct Session<'a> {
 }
 impl Session<'_> {
     fn stop(&self) -> Option<Outcome> {
-        if self.deadline.is_some_and(|t| clock() >= t) {
+        if !p::CANCEL.load(Ordering::Relaxed) && self.deadline.is_some_and(|t| clock() >= t) {
             return Some(Outcome::new(75, "not finished"));
         }
         if clock() - self.heard >= self.time.lease && self.sent {
@@ -250,9 +250,6 @@ impl Session<'_> {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
                         Ok(Frame::Bock(1)) => {
-                            if let Some(o) = &mut self.req.run {
-                                o.budget = self.deadline.map(|t| t.saturating_sub(clock()));
-                            }
                             link.send(&self.req)?;
                             ready = true;
                             self.sent = true;
@@ -322,6 +319,12 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
                 "ForwardAgent=no",
                 "-o",
                 "ClearAllForwardings=yes",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
                 "--",
                 host,
                 "exec ~/.local/bin/bock far",

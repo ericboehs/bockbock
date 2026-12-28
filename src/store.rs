@@ -206,7 +206,7 @@ impl Store {
     fn clean(&self, q: &Queue) -> Result<()> {
         for e in fs::read_dir(self.0.join("calls"))?.flatten() {
             let path = e.path();
-            if path.extension().is_some_and(|s| s == "json")
+            if path.extension().is_some_and(|s| s == "json" || s == "tmp")
                 && path.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
                 && let Ok(Some(file)) = open(&path, false)
                 && file
