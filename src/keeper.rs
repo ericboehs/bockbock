@@ -18,6 +18,7 @@ use std::{
 pub struct Task<'a> {
     pub store: &'a Store,
     pub job: Job,
+    pub plan: Option<crate::folders::Plan>,
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
     pub limit: Duration,
@@ -44,16 +45,22 @@ impl Task<'_> {
         } else {
             self.time.extended
         };
-        Ok(
-            if p::CANCEL.load(Ordering::Relaxed) || dir.join("cancel").try_exists()? {
-                Some("cancelled")
-            } else {
-                (clock() - lease.seen >= ttl).then_some("caller gone")
-            },
-        )
+        if p::CANCEL.load(Ordering::Relaxed) || dir.join("cancel").try_exists()? {
+            return Ok(Some("cancelled"));
+        }
+        Ok((clock() - lease.seen >= ttl).then_some("caller gone"))
     }
 
     pub fn keep(&self) -> Result<()> {
+        let result = self.run();
+        if self.plan.is_some() {
+            let _ = crate::folders::clean(self.store);
+        } else {
+            let _ = crate::folders::empty_trash(self.store);
+        }
+        result
+    }
+    fn run(&self) -> Result<()> {
         p::detach()?;
         let dir = self.store.dir(&self.job.id);
         // Both supervisor processes inherit this open description. Never explicitly unlock it.
@@ -116,11 +123,32 @@ impl Task<'_> {
             }
             sleep(self.time.look);
         }
-        let result = self.supervise(&mut lease)?;
+        let result = self.execute(&mut lease)?;
         let mut l = self.store.lock()?;
         l.finish(self.index(&l.q)?, result)
     }
 
+    fn execute(&self, lease: &mut Lease) -> Result<Outcome> {
+        if let Some(plan) = &self.plan {
+            if let Err(e) = plan.prepare(self.store) {
+                return Ok(Outcome::new(
+                    2,
+                    &format!("cannot prepare work folder: {e}; nothing ran"),
+                ));
+            }
+            if let Some(reason) = self.stop_reason(lease).unwrap_or(Some("cancelled")) {
+                return Ok(Outcome::new(143, reason));
+            }
+        }
+        let (mut end, released) = self.supervise(lease)?;
+        if released
+            && let Some(plan) = &self.plan
+            && let Err(e) = plan.collect(self.store, &self.store.dir(&self.job.id))
+        {
+            end.delivery = Some(format!("cannot collect results: {e}"));
+        }
+        Ok(end)
+    }
     fn index(&self, q: &Queue) -> Result<usize> {
         Ok(q.jobs
             .iter()
@@ -128,7 +156,7 @@ impl Task<'_> {
             .ok_or("missing job")?)
     }
 
-    fn supervise(&self, lease: &mut Lease) -> Result<Outcome> {
+    fn supervise(&self, lease: &mut Lease) -> Result<(Outcome, bool)> {
         let start = clock();
         let (mut control, other) = UnixStream::pair()?;
         let group = p::fork()?;
@@ -139,17 +167,20 @@ impl Task<'_> {
         }
         drop(other);
         let mut result = None;
+        let mut released = false;
         control.set_read_timeout(Some(self.time.look.min(Duration::from_millis(100))))?;
         loop {
             let mut byte = [0];
             match control.read(&mut byte) {
                 Ok(0) => break,
+                Ok(_) if !released => released = true,
                 Ok(_) => {
                     let mut errno = [0; 4];
                     if control.read_exact(&mut errno).is_err() {
                         break;
                     }
                     let n = i32::from_ne_bytes(errno);
+                    released = n == 0;
                     result.get_or_insert_with(|| {
                         if n == 0 {
                             Outcome::command(byte[0])
@@ -158,11 +189,7 @@ impl Task<'_> {
                         }
                     });
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
+                Err(e) if retry(e.kind()) => {}
                 Err(_) => break,
             }
             if result.is_none()
@@ -180,7 +207,8 @@ impl Task<'_> {
             sleep(self.time.tick())
         }
         p::wait(group, true)?;
-        Ok(result.unwrap_or_else(|| Outcome::new(76, "guard lost")))
+        let end = result.unwrap_or_else(|| Outcome::new(76, "guard lost"));
+        Ok((end, released))
     }
 
     fn stop(&self, group: i32) -> Result<()> {
@@ -233,11 +261,7 @@ impl Task<'_> {
                 break;
             }
             match control.read(&mut [0]) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
+                Err(e) if retry(e.kind()) => {}
                 _ => break,
             }
         }
@@ -259,6 +283,12 @@ impl Task<'_> {
     }
 }
 
+fn retry(k: ErrorKind) -> bool {
+    matches!(
+        k,
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    )
+}
 fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<bool> {
     control.set_nonblocking(true)?;
     if !matches!(control.read(&mut [0]),Err(e) if e.kind()==ErrorKind::WouldBlock) {
@@ -266,9 +296,21 @@ fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<bool> {
     }
     control.set_nonblocking(false)?;
     gate.write_all(&[1])?;
+    control.write_all(&[1])?;
     Ok(true)
 }
 
+#[test]
+fn reports_release() {
+    let (mut keeper, mut control) = UnixStream::pair().unwrap();
+    let (mut go, mut gate) = UnixStream::pair().unwrap();
+    assert!(release(&mut control, &mut go).unwrap());
+    for stream in [&mut keeper, &mut gate] {
+        let mut b = [0];
+        stream.read_exact(&mut b).unwrap();
+        assert_eq!(b, [1]);
+    }
+}
 #[test]
 fn closed_control_blocks_exec() {
     for cancel in [true, false] {

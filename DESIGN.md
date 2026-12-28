@@ -113,7 +113,7 @@ If `room.toml` becomes smaller while jobs run, they finish. If a waiting job no 
 2. then the project whose last start is longest ago; one that never started comes first;
 3. then who came first.
 
-Only the first job may start. If it doesn't fit, everybody waits. So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
+Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder another job is using isn't in line until that folder is free; see [Copying](#copying-step-3).) So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
 
 "Last start" and "came first" are counters in `queue.json`, not times, so changing the clock doesn't change the order.
 
@@ -197,20 +197,43 @@ The queue, the keeper and the guard are on the other computer. What runs here is
 
 On a Linux system set to end all of a user's processes at logout (`KillUserProcesses=yes`), keepers die with the connection, and jobs are lost with 76. `bock add` checks for this.
 
-Until step 3 there is no copying: the command runs in the far home folder.
-
 ## Copying *(step 3)*
 
-`bock` sends the files git tracks plus new files git doesn't ignore, as they are on disk, committed or not. It sends a list of checksums first and then only the contents the other side doesn't have. The copy is a snapshot from the moment you asked.
+With `--on`, `bock` copies the project before the job stands in line: the files git tracks plus new files git doesn't ignore, from the top of the repository, as they are on disk, committed or not. The command runs in the same subfolder the caller is in. Outside a git repository, `--on` needs `--no-copy`; the command then runs in the far home folder.
 
-- Every working folder has its own warm folder on the target, used by one job at a time. It is changed only when the job starts, and only in files whose content differs, so build tools see an unchanged file as unchanged. Files you deleted are deleted there. Files the build made stay.
-- Never sent, even if named: `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`. Ignored files are sent only if `.bock.toml` names them. A secret in an ordinary file **would** be sent. `bock files` prints the exact list.
-- `--bring PATH` copies results back: only named paths, only inside the project folder, never through a link that leads out of it.
-- Warm folders unused for a while are deleted, never one in use.
+First `bock` sends a list: path, size, checksum, whether it may be executed, or where a link points. The far end answers which contents it lacks, and only those are sent. The copy is one state of the folder, from the moment you asked, whatever you change while the job waits. If files change while `bock` reads them, it starts over, at most three times; after that it takes what it has and says so.
+
+**Warm folders.** Every working folder of every caller has its own warm folder on the target:
+
+| In `folders/NAME/` | What |
+|---|---|
+| `work/` | where commands run. Files the build made stay from job to job |
+| `blobs/` | contents that were sent, named by checksum |
+| `files.json` | which files in `work/` came from the caller |
+
+- `work/` changes only when a job starts, never while it waits. Every file is compared by content, so a file that didn't change keeps its time, and build tools see it as unchanged. A file that is no longer in the list is deleted if it had come from the caller, and so are folders that become empty by that. Files the build made are left alone.
+- One job at a time per warm folder. A job whose folder is in use isn't in line yet: it doesn't hold up jobs of others, and it takes its place by its old arrival when the folder is free. `bock status` shows it with that reason.
+- `.git` isn't copied. A command that asks git questions gets no answer there.
+- Contents no job needs any more are deleted when a job ends. Warm folders unused for a week are deleted, and when the disk has less than 20 GB free, the ones unused longest. Never one that a job uses or waits for. `room.toml` can change both numbers (`keep_days`, `keep_free_gb`).
+
+**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(step 4)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
+
+**Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole. Before the job starts, these paths are removed from the warm folder, so an old result can't come back as a new one.
+
+- Only paths inside the project, never through a link that leads out of it, in both directions.
+- Never a path that is, or contains, a file that was sent. Results belong into `.gitignore`.
+- Something that exists at such a path is replaced only if `bock` itself brought it. Otherwise nothing is sent and nothing runs. Results of an older call never replace those of a newer one.
+- If results can't be collected or put in place, `bock` ends with 76 and names the job's own exit code.
+- A path that doesn't exist after the job is reported and changes nothing, not even the exit code.
+- `bock wait` brings them too, up to two hours after the job ended.
+
+**The far environment.** `ssh` starts `bock` through your login shell there, so commands find the same programs as when you log in. Nothing else is set up.
+
+**`front`** in `room.toml` is a command put in front of every job: `front = ["nice", "-n", "10"]` runs jobs at low priority. It is also how a computer can keep honouring an older lock or queue while moving to this one.
+
+**`bock add NAME`** puts the program into `~/.local/bin` there, writes a first `room.toml` if there is none, and runs a small job: start, cut the connection, come back, see that it went on. If the other computer has another system or processor, `--binary FILE` names the right program.
 
 No rsync: macOS ships its own, which lacks options this needs, and comparing by content instead of time avoids stale builds.
-
-`room.toml` gets `front`, a command put in front of every job. `front = ["nice", "-n", "10"]` runs jobs at low priority. It is also how a computer can keep honouring an older lock or queue while moving to this one.
 
 ## Later
 

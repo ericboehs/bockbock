@@ -25,7 +25,7 @@ impl Pair {
             &ssh,
             r##"#!/bin/sh
 set -eu
-test "$*" = '-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- studio exec ~/.local/bin/bock far' || exit 255
+test "$*" = '-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -- studio exec $SHELL -lc '\''exec ~/.local/bin/bock far'\''' || exit 255
 export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
@@ -37,7 +37,7 @@ case ${MODE:-} in
   fail) echo 'no route' >&2; exit 255;;
   pending)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":1}'
+        echo '{"bock":3}'
         read -r request
         printf '%s\n' "$request" > "$FAR/request"
         touch "$FAR/sent"
@@ -46,7 +46,7 @@ case ${MODE:-} in
     fi;;
   first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":1}'
+        echo '{"bock":3}'
         read -r request
         if test "$MODE" = blind; then
             printf '%s\n' "$request" | "$BIN" far >/dev/null
@@ -61,7 +61,7 @@ case ${MODE:-} in
         exit 0
     fi
     test "$MODE" != down || exit 255;;
-  controls) echo '{"bock":1}'; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
+  controls) echo '{"bock":3}'; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
 esac
 exec "$BIN" far
 "##,
@@ -77,7 +77,9 @@ exec "$BIN" far
             .env("BOCK_TEST_SILENCE_MS", "2000")
             .env("BOCK_TEST_LEASE_MS", "5000")
             .env("BOCK_TEST_EXTENDED_MS", "18000")
-            .args(args);
+            .args(args.first().filter(|&&s| s == "run").map(|_| "run"))
+            .args((args.first() == Some(&"run") && args.contains(&"--on")).then_some("--no-copy"))
+            .args(&args[usize::from(args.first() == Some(&"run"))..]);
         c
     }
     fn run(&self, script: &str) -> Command {
@@ -332,7 +334,7 @@ fn far_request(p: &Pair) -> Running {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":1}\n");
+    assert_eq!(hello, "{\"bock\":3}\n");
     r
 }
 fn submit(r: &mut Running, id: &str, cmd: &str) {
@@ -537,7 +539,7 @@ fn budget_and_resume() {
         let mut cmd = p.cmd(&["run", "--for", "2s"]);
         cmd.env("BOCK_TEST_LEASE_MS", "1600");
         if far {
-            cmd.args(["--on", "studio"]);
+            cmd.args(["--on", "studio", "--no-copy"]);
         }
         let o = call(cmd.args(["--", "sh", "-c", GATE]), 75);
         let id = number(&o);
@@ -740,7 +742,7 @@ fn failed_output() {
         let h = if far { &p.far } else { &p.local };
         let mut cmd = p.cmd(&["run"]);
         if far {
-            cmd.args(["--on", "studio"]);
+            cmd.args(["--on", "studio", "--no-copy"]);
         }
         let o = call(cmd.args(["--", "sh", "-c", "echo $BOCK_JOB; exit 3"]), 3);
         let id = std::str::from_utf8(&o.stdout).unwrap().trim();

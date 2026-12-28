@@ -39,6 +39,8 @@ pub struct Job {
     pub alone: bool,
     pub priority: Priority,
     pub since: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -86,9 +88,20 @@ impl Queue {
         self.turns.insert(entry.job.project.clone(), self.counter);
     }
 
+    pub fn busy(&self, j: &Job) -> bool {
+        j.warm.is_some() && self.running().any(|r| r.warm == j.warm)
+    }
+
     pub fn waiting(&self) -> Vec<&Job> {
         let mut line: Vec<_> = self.jobs.iter().filter(|e| !e.running).collect();
-        line.sort_by_key(|e| (e.job.priority, self.turns.get(&e.job.project), e.arrival));
+        line.sort_by_key(|e| {
+            (
+                self.busy(&e.job),
+                e.job.priority,
+                self.turns.get(&e.job.project),
+                e.arrival,
+            )
+        });
         line.into_iter().map(|e| &e.job).collect()
     }
 
@@ -104,6 +117,9 @@ impl Queue {
     }
 
     pub fn blocked(&self, first: &Job, room: Room) -> Option<String> {
+        if self.busy(first) {
+            return Some("warm folder in use".into());
+        }
         if first.alone && self.running().next().is_some() {
             return Some("runs alone, waits until nothing runs".into());
         }
@@ -136,6 +152,7 @@ mod tests {
                 priority,
                 alone: false,
                 since: 0,
+                warm: None,
             },
             arrival: q.counter,
             queued: 0,
@@ -167,6 +184,27 @@ mod tests {
         assert_eq!(room.remaining(Room { cpu: 8, mem_gb: 4 }), Room::default());
     }
 
+    #[test]
+    fn warm_folder_keeps_arrival() {
+        let mut q = Queue::empty();
+        for p in ["one", "one", "two", "one"] {
+            add(&mut q, p, Priority::Normal, 1);
+        }
+        for i in [0, 1, 3] {
+            q.jobs[i].job.warm = Some("one".into());
+        }
+        q.jobs[1].job.priority = Priority::Now;
+        q.start(0, 0);
+        assert_eq!(q.waiting()[0].id, "3");
+        q.start(2, 0);
+        assert!(
+            q.blocked(q.waiting()[0], Room { cpu: 6, mem_gb: 6 })
+                .is_some()
+        );
+        q.jobs.remove(0);
+        q.jobs[0].job.priority = Priority::Normal;
+        assert_eq!(q.waiting()[0].id, "2");
+    }
     #[test]
     fn turns_and_priority() {
         use Priority::*;

@@ -6,13 +6,14 @@ use serde_json::json;
 use std::io::Write;
 
 pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
-    let l = s.look()?;
-    if l.q.jobs.iter().any(|e| e.job.id == id) {
+    let _l = s.look()?;
+    if s.dir(id).try_exists()? {
+        if store::read(&s.dir(id).join("result.json"))?.is_some() {
+            return Ok(Outcome::new(0, &format!("{id} already over")));
+        }
+
         store::file(&s.dir(id).join("cancel"))?;
         return Ok(Outcome::new(0, "cancel requested"));
-    }
-    if s.dir(id).try_exists()? && store::read(&s.dir(id).join("result.json"))?.is_some() {
-        return Ok(Outcome::new(0, &format!("{id} already over")));
     }
     Err("unknown job".into())
 }
@@ -62,7 +63,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             format!("{}m {}s", seconds / 60, seconds % 60)
         };
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
-            let why = if i == 0 {
+            let why = if i == 0 || q.busy(j) {
                 q.blocked(j, room).unwrap_or_else(|| "ready".into())
             } else {
                 format!("waits for {}: {}", line[0].project, line[0].what)
@@ -72,7 +73,11 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             value["why"] = json!(why);
             waiting.push(value);
             (
-                if i == 0 { "NEXT" } else { "WAITS" },
+                if i == 0 && !q.busy(j) {
+                    "NEXT"
+                } else {
+                    "WAITS"
+                },
                 format!("waits {age}: {why}"),
             )
         } else {

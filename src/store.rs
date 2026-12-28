@@ -18,6 +18,11 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+pub fn old(path: &Path, secs: u64) -> bool {
+    path.symlink_metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > secs))
+}
 pub fn valid(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -40,7 +45,7 @@ fn check(path: &Path, meta: fs::Metadata, dir: bool) -> Result<()> {
     };
     Err(format!("{}: {why}", path.display()).into())
 }
-fn directory(path: &Path) -> Result<()> {
+pub fn directory(path: &Path) -> Result<()> {
     check(
         path,
         path.symlink_metadata()
@@ -102,6 +107,9 @@ fn open(path: &Path, create: bool) -> Result<Option<File>> {
     check(path, f.metadata()?, false)?;
     Ok(Some(f))
 }
+pub fn required(path: &Path) -> Result<File> {
+    open(path, false)?.ok_or_else(|| format!("missing {}", path.display()).into())
+}
 pub fn file(path: &Path) -> Result<File> {
     Ok(open(path, true)?.unwrap())
 }
@@ -129,12 +137,15 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
 pub struct Outcome {
     pub code: u8,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
 }
 impl Outcome {
     pub fn new(code: u8, reason: &str) -> Self {
         Self {
             code,
             reason: reason.into(),
+            delivery: None,
         }
     }
     pub fn failed(name: &str, e: std::io::Error) -> Self {
@@ -152,6 +163,16 @@ impl Outcome {
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    cpu: Option<u64>,
+    mem_gb: Option<u64>,
+    #[serde(default)]
+    pub front: Vec<String>,
+    pub keep_days: Option<u64>,
+    pub keep_free_gb: Option<u64>,
+}
 pub struct Store(pub PathBuf, pub String);
 pub struct Locked<'a> {
     _lock: File,
@@ -198,6 +219,18 @@ impl Store {
             }
         }
         store.clean(&store.lock()?.q)?;
+        for e in fs::read_dir(&store.0)?.flatten() {
+            let p = e.path();
+            if e.file_name()
+                .to_string_lossy()
+                .strip_prefix("transfer-")
+                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                && let Ok(pin) = store.lock().and_then(|_l| file(&p.join("pin")))
+                && pin.try_lock().is_ok()
+            {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
         Ok(store)
     }
     pub fn dir(&self, id: &str) -> PathBuf {
@@ -208,12 +241,8 @@ impl Store {
             let path = e.path();
             if path.extension().is_some_and(|s| s == "json" || s == "tmp")
                 && path.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
-                && let Ok(Some(file)) = open(&path, false)
-                && file
-                    .metadata()?
-                    .modified()?
-                    .elapsed()
-                    .is_ok_and(|d| d.as_secs() > 172800)
+                && let Ok(Some(_)) = open(&path, false)
+                && old(&path, 172800)
             {
                 let _ = fs::remove_file(path);
             }
@@ -221,14 +250,19 @@ impl Store {
         for e in fs::read_dir(self.0.join("jobs"))?.flatten() {
             let id = e.file_name().to_string_lossy().into_owned();
             let p = e.path();
-            if !valid(&id)
-                || q.jobs.iter().any(|j| j.job.id == id)
-                || directory(&p).is_err()
-                || !p
-                    .symlink_metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 86400))
-            {
+            if !valid(&id) || q.jobs.iter().any(|j| j.job.id == id) || directory(&p).is_err() {
+                continue;
+            }
+            let end = p.join("result.json");
+            let expired = old(&p, 86400) || old(&end, 86400);
+            let results = p.join("results");
+            if results.is_dir() && (expired || old(&end, 7200)) {
+                let trash = self.0.join("trash");
+                fs::create_dir_all(&trash)?;
+                directory(&trash)?;
+                fs::rename(results, trash.join(crate::files::random()?))?;
+            }
+            if !expired {
                 continue;
             }
             let Ok(alive) = open(&p.join("alive"), false) else {
@@ -237,7 +271,15 @@ impl Store {
             if alive.as_ref().is_some_and(|f| f.try_lock().is_err()) {
                 continue;
             }
+            if open(&p.join("copying"), false)?.is_some_and(|f| f.try_lock().is_err()) {
+                continue;
+            }
             for name in [
+                "plan.json",
+                "plan.tmp",
+                "results.json",
+                "results.tmp",
+                "copying",
                 "request.json",
                 "request.tmp",
                 "alive",
@@ -253,7 +295,7 @@ impl Store {
         }
         Ok(())
     }
-    pub fn room(&self) -> Result<Room> {
+    pub fn config(&self) -> Result<Config> {
         let path = self.0.join("room.toml");
         if let Some(bytes) = read(&path)? {
             return toml::from_str(
@@ -261,10 +303,14 @@ impl Store {
             )
             .map_err(|e| format!("{}: {e}", path.display()).into());
         }
+        Ok(Config::default())
+    }
+    pub fn room(&self) -> Result<Room> {
+        let c = self.config()?;
         let r = process::capacity();
         Ok(Room {
-            cpu: (r.cpu * 3 / 4).max(1),
-            mem_gb: (r.mem_gb * 3 / 4).max(1),
+            cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
+            mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
         })
     }
     pub fn lock(&self) -> Result<Locked<'_>> {

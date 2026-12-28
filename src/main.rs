@@ -1,4 +1,6 @@
 mod caller;
+mod files;
+mod folders;
 mod keeper;
 mod process;
 mod queue;
@@ -62,9 +64,29 @@ fn dispatch() -> Result<Option<Outcome>> {
     match (action.as_str(), rest.as_slice()) {
         ("--help" | "-h", []) => writeln!(
             io::stdout(),
-            "run [--here | --on NAME] [--for DURATION] [--env NAME] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json] [--on NAME]\nwait [--for DURATION] ID\ncancel ID\n--help | --version"
+            "run [--here | --on NAME] [--no-copy | --bring PATH ...] [--for DURATION] [--env NAME] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json] [--on NAME]\nfiles\nadd NAME [--binary FILE]\nwait [--for DURATION] ID\ncancel ID\n--help | --version"
         )?,
         ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
+        ("files", []) => {
+            for (path, _) in files::project(&folders::root()?, None)? {
+                writeln!(io::stdout(), "{path}")?
+            }
+        }
+        ("add", [host]) => wire::add(host, env::current_exe()?)?,
+        ("add", [host, flag, path]) if flag == "--binary" => wire::add(host, path.into())?,
+        ("init-room", []) => {
+            let s = Store::open()?;
+            let path = s.0.join("room.toml");
+            let room = s.room()?;
+            if !path.try_exists()? {
+                writeln!(
+                    std::fs::File::create_new(path)?,
+                    "cpu = {}\nmem_gb = {}",
+                    room.cpu,
+                    room.mem_gb
+                )?
+            }
+        }
         ("far", []) => wire::far(mask)?,
         ("status", _) => {
             let flags: Vec<_> = rest.iter().map(String::as_str).collect();

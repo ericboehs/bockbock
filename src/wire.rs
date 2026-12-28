@@ -1,19 +1,22 @@
 use crate::{
     Result, Timing,
     caller::{self, Request},
+    files, folders,
     process::{self as p, clock},
     status,
-    store::{Outcome, Store},
+    store::{self, Outcome, Store},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env,
-    fs::File,
+    fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::process::CommandExt,
     },
+    path::Path,
     process::{Command, Stdio},
     sync::atomic::Ordering,
     thread::sleep,
@@ -28,8 +31,11 @@ pub enum Frame {
     Cancel(bool),
     Output(usize),
     Status(Vec<String>),
+    Need(BTreeMap<String, u64>),
+    Results(files::List),
     End(Outcome),
 }
+const LARGE: usize = files::MAX + 4 * 1024 * 1024;
 const MAX: usize = 4 * 1024 * 1024;
 pub struct Link {
     input: Option<File>,
@@ -37,6 +43,8 @@ pub struct Link {
     incoming: Vec<u8>,
     pending: Vec<u8>,
     sent: usize,
+    scanned: usize,
+    interrupted: bool,
 }
 impl Link {
     pub fn stdio(far: bool) -> Result<Self> {
@@ -55,6 +63,8 @@ impl Link {
             incoming: vec![],
             pending: vec![],
             sent: 0,
+            scanned: 0,
+            interrupted: false,
         }
     }
     pub fn far(&self) -> bool {
@@ -72,7 +82,7 @@ impl Link {
     }
     pub fn send(&mut self, value: impl Serialize) -> Result<()> {
         let data = serde_json::to_vec(&value)?;
-        if data.len() > MAX {
+        if data.len() > LARGE {
             return Err("frame too large".into());
         }
         self.append(&data);
@@ -114,11 +124,16 @@ impl Link {
         }
     }
     fn line(&mut self, max: usize) -> Result<Option<Vec<u8>>> {
-        if let Some(n) = self.incoming.iter().position(|b| *b == b'\n')
+        if let Some(n) = self.incoming[self.scanned..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|n| n + self.scanned)
             && n <= max
         {
+            self.scanned = 0;
             return Ok(Some(self.incoming.drain(..=n).collect()));
         }
+        self.scanned = self.incoming.len();
         if self.incoming.len() > max {
             return Err("frame too large".into());
         }
@@ -132,38 +147,142 @@ impl Link {
             .map(|line| serde_json::from_slice(&line).map_err(|_| "invalid frame".into()))
             .transpose()
     }
+    pub fn upload(&mut self, plan: &folders::Plan, cache: &Path) -> Result<()> {
+        let mut missing = files::check(&plan.list, None)?;
+        missing.retain(|h, n| {
+            !store::required(&cache.join(h))
+                .and_then(|mut f| files::hash(&mut f, io::sink()))
+                .is_ok_and(|(hash, size)| hash == *h && size == *n)
+        });
+        self.send(Frame::Need(missing.clone()))?;
+        let time = Timing::new();
+        let mut last = clock();
+        while !self.empty() {
+            if self.flush(time.tick())? > 0 {
+                last = clock()
+            } else if clock() - last > time.silence {
+                return Err("silent upload".into());
+            }
+        }
+        self.contents(cache, &missing, false, None)?;
+        last = clock();
+        while self.incoming.is_empty() {
+            if !self.read(time.tick())? && clock() - last > time.silence {
+                return Err("confirmation timed out".into());
+            }
+        }
+        if self.incoming.remove(0) != b'+' {
+            return Err("copy not confirmed".into());
+        }
+        Ok(())
+    }
+    fn contents(
+        &mut self,
+        cache: &Path,
+        blobs: &BTreeMap<String, u64>,
+        send: bool,
+        deadline: Option<Duration>,
+    ) -> Result<()> {
+        let time = Timing::new();
+        let mut last = clock();
+        let mut buf = [0; 65536];
+        for (h, &size) in blobs {
+            let path = cache.join(h);
+            let temp = cache.join(format!(".part-{}", std::process::id()));
+            let cancelled = || p::CANCEL.load(Ordering::Relaxed);
+            let mut f = if send {
+                Some(store::required(&path)?)
+            } else if cancelled() {
+                None
+            } else {
+                let _ = fs::remove_file(&temp);
+                Some(File::create_new(&temp)?)
+            };
+            let mut left = size;
+            let result = (|| -> Result<()> {
+                while left > 0 || !self.empty() {
+                    if clock() - last > time.silence
+                        || if cancelled() {
+                            send
+                        } else {
+                            deadline.is_some_and(|d| clock() >= d)
+                        }
+                    {
+                        self.interrupted = true;
+                        return Err("copy interrupted".into());
+                    }
+                    if send {
+                        if self.empty() {
+                            let n = left.min(buf.len() as u64) as usize;
+                            f.as_mut().unwrap().read_exact(&mut buf[..n])?;
+                            self.append(&buf[..n]);
+                            left -= n as u64;
+                        }
+                        if self
+                            .flush(time.tick())
+                            .inspect_err(|_| self.interrupted = true)?
+                            > 0
+                        {
+                            last = clock()
+                        }
+                    } else {
+                        if self.incoming.is_empty()
+                            && !self
+                                .read(time.tick())
+                                .inspect_err(|_| self.interrupted = true)?
+                        {
+                            continue;
+                        }
+                        let n = left.min(self.incoming.len() as u64) as usize;
+                        if !cancelled() {
+                            f.as_mut().unwrap().write_all(&self.incoming[..n])?;
+                        }
+                        self.incoming.drain(..n);
+                        left -= n as u64;
+                        last = clock();
+                    }
+                }
+                if !send && !cancelled() {
+                    drop(f);
+                    if files::hash(&mut store::required(&temp)?, io::sink())? != (h.clone(), size) {
+                        return Err("wrong checksum or size".into());
+                    }
+                    fs::rename(&temp, path)?;
+                }
+                Ok(())
+            })();
+            if !send && (result.is_err() || cancelled()) {
+                let _ = fs::remove_file(temp);
+            }
+            result?;
+        }
+        Ok(())
+    }
 }
 
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(1))?;
+    link.send(Frame::Bock(3))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
     }
     let mut req: Request = loop {
         link.read(tick)?;
-        if let Some(line) = link.line(MAX)? {
+        if let Some(line) = link.line(LARGE)? {
             break serde_json::from_slice(&line).map_err(|_| "invalid request")?;
         }
     };
-    let error = if req.status.is_some() || req.cancel {
-        2
-    } else {
-        76
-    };
+    let query = req.status.is_some() || req.cancel;
+    let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
         let store = Store::open()?;
         if let Some(json) = req.status {
             let mut data = vec![];
             status::show(&store, json, &mut data)?;
-            link.send(Frame::Status(
-                String::from_utf8(data)?
-                    .lines()
-                    .map(str::to_owned)
-                    .collect(),
-            ))?;
+            let status = String::from_utf8(data)?;
+            link.send(Frame::Status(status.lines().map(str::to_owned).collect()))?;
             return Ok(Outcome::new(0, "status"));
         }
         if req.cancel {
@@ -175,7 +294,34 @@ pub fn far(mask: u32) -> Result<()> {
         if req.run.is_some() {
             env::set_current_dir(env::var_os("HOME").ok_or("missing HOME")?)?;
         }
-        caller::serve(&store, &mut req, mask, &mut link, None, Some(started))
+        let mut end = caller::serve(&store, &mut req, mask, &mut link, None, Some(started))?;
+        let dir = store.dir(&req.id);
+        if req.followed
+            && dir.join("result.json").exists()
+            && let Some(data) = store::read(&dir.join("results.json"))?
+        {
+            let list: files::List = serde_json::from_slice(&data)?;
+            let plan: folders::Plan = serde_json::from_slice(
+                &store::read(&dir.join("plan.json"))?.ok_or("missing plan")?,
+            )?;
+            let blobs = files::check(&list, Some(&plan.bring))?;
+            let cache = dir.join("results");
+            if store::directory(&cache).is_err()
+                || blobs.iter().any(|(h, n)| {
+                    !store::required(&cache.join(h))
+                        .and_then(|f| Ok(f.metadata()?.len()))
+                        .is_ok_and(|size| size == *n)
+                })
+            {
+                end.delivery = Some("results are gone".into());
+                return Ok(end);
+            }
+            link.send(Frame::Results(list))?;
+            if link.contents(&cache, &blobs, true, None).is_err() {
+                std::process::exit(76)
+            }
+        }
+        Ok(end)
     })()
     .unwrap_or_else(|e| Outcome::new(error, &e.to_string()));
     link.send(Frame::End(end))?;
@@ -200,10 +346,17 @@ struct Session<'a> {
     deadline: Option<Duration>,
     sent: Option<u64>,
     heard: Duration,
+    copying: bool,
 }
 impl Session<'_> {
     fn stop(&self) -> Option<Outcome> {
+        if self.copying && p::CANCEL.load(Ordering::Relaxed) {
+            return Some(Outcome::new(143, "cancelled while copying, nothing ran"));
+        }
         if !p::CANCEL.load(Ordering::Relaxed) && self.deadline.is_some_and(|t| clock() >= t) {
+            if self.copying {
+                return Some(Outcome::new(2, "not copied in time, nothing ran"));
+            }
             if self.sent.is_none() {
                 return Some(Outcome::new(2, "not reached in time, nothing ran"));
             }
@@ -214,14 +367,27 @@ impl Session<'_> {
         }
         None
     }
-    fn talk(&mut self, mut link: Link) -> Result<Outcome> {
+    fn transfer_error(
+        &self,
+        link: &Link,
+        e: Box<dyn std::error::Error>,
+        msg: &str,
+    ) -> Result<Outcome> {
+        if link.interrupted {
+            return Err(e);
+        }
+        Ok(Outcome::new(76, &format!("{}: {msg}: {e}", self.req.id)))
+    }
+    fn talk(&mut self, mut link: Link, host: &str) -> Result<Outcome> {
         let retry = self.req.run.is_some() && self.sent.is_some();
         let mut stdout = Link::stdio(false)?;
+        let mut results = None;
         let mut last = clock();
         let mut next = last;
         let mut banner = 65536;
         let mut ready = false;
         let mut cancel = false;
+        let mut uploading = self.req.run.as_ref().is_some_and(|o| o.plan.is_some());
         let mut raw = 0;
         let tick = self.time.tick();
         loop {
@@ -251,7 +417,7 @@ impl Session<'_> {
                 cancel = true;
                 stdout.clear();
             }
-            if ready && clock() >= next && link.empty() {
+            if ready && !uploading && clock() >= next && link.empty() {
                 link.send(Frame::Heartbeat(true))?;
                 next = clock() + self.time.beat()
             }
@@ -278,12 +444,17 @@ impl Session<'_> {
                 continue;
             }
             if raw == 0
-                && let Some(line) = link.line(if ready { MAX } else { banner + 32 })?
+                && let Some(line) = link.line(if ready { LARGE } else { banner + 32 })?
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(1)) => link.send(&self.req)?,
-                        Ok(_) => return Err("unsupported protocol".into()),
+                        Ok(Frame::Bock(3)) => link.send(&self.req)?,
+                        Ok(_) => {
+                            return Ok(Outcome::new(
+                                if self.sent.is_some() { 76 } else { 2 },
+                                &format!("unsupported protocol; run bock add {host}"),
+                            ));
+                        }
                         Err(_) => {
                             banner = banner
                                 .checked_sub(line.len())
@@ -293,6 +464,46 @@ impl Session<'_> {
                     continue;
                 }
                 match serde_json::from_slice(&line).map_err(|_| "invalid frame")? {
+                    Frame::Need(missing) if uploading => {
+                        let plan = self.req.run.as_ref().unwrap().plan.as_ref().unwrap();
+                        let allowed = files::check(&plan.list, None)?;
+                        if missing.iter().any(|(h, n)| allowed.get(h) != Some(n)) {
+                            return Ok(Outcome::new(2, "invalid content request"));
+                        }
+                        let cache = &self.req.scratch.as_ref().unwrap().path;
+                        if let Err(e) = link.contents(cache, &missing, true, self.deadline) {
+                            return self.transfer_error(&link, e, "copy failed");
+                        }
+                        self.heard = clock();
+                        link.append(b"+");
+                        while !link.empty() {
+                            if let Some(end) = self.stop() {
+                                return Ok(end);
+                            }
+                            link.flush(tick)?;
+                        }
+                        self.copying = false;
+                        uploading = false;
+                        last = clock();
+                    }
+                    Frame::Results(list) if !self.req.cancel => {
+                        if results.is_some() {
+                            return Ok(Outcome::new(76, "second results list"));
+                        }
+                        let Some(dest) = &self.req.dest else {
+                            return Ok(Outcome::new(76, "unexpected results"));
+                        };
+                        let blobs = match files::check(&list, Some(&dest.bring)) {
+                            Ok(b) => b,
+                            Err(e) => return Ok(Outcome::new(76, &e.to_string())),
+                        };
+                        let cache = &self.req.scratch.as_ref().unwrap().path;
+                        if let Err(e) = link.contents(cache, &blobs, false, self.deadline) {
+                            return self.transfer_error(&link, e, "cannot receive results");
+                        }
+                        results = Some(list);
+                        last = clock();
+                    }
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
                         raw = n
                     }
@@ -302,8 +513,28 @@ impl Session<'_> {
                             &format!("earlier request may still run; {}", end.reason),
                         ));
                     }
-                    Frame::End(end) => return Ok(end),
-                    Frame::Heartbeat(true) => (),
+                    Frame::End(mut end) => {
+                        if !p::CANCEL.load(Ordering::Relaxed)
+                            && let Some(list) = results
+                            && let Err(e) = files::install(
+                                self.req.dest.as_ref().unwrap(),
+                                &list,
+                                &self.req.scratch.as_ref().unwrap().path,
+                            )
+                        {
+                            end.delivery = Some(format!("cannot bring results: {e}"));
+                        }
+                        if let Some(reason) = end.delivery {
+                            let msg =
+                                format!("{}: {} ({}); {reason}", self.req.id, end.reason, end.code);
+                            return Ok(Outcome::new(76, &msg));
+                        }
+                        return Ok(end);
+                    }
+                    Frame::Heartbeat(true) => {
+                        uploading = false;
+                        self.copying = false
+                    }
                     Frame::Status(lines) if self.req.status.is_some() => {
                         for s in lines {
                             writeln!(io::stdout(), "{}", s.replace(char::is_control, " "))?
@@ -326,13 +557,68 @@ impl Session<'_> {
     }
 }
 
-pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Result<Outcome> {
+fn ssh(host: &str, command: &str) -> Result<Command> {
     if host.is_empty() || host.starts_with('-') {
         return Err("invalid host".into());
     }
+    let mut c = Command::new(env::var_os("BOCK_SSH").unwrap_or_else(|| "ssh".into()));
+    c.args("-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 --".split_whitespace()).args([host,command]);
+    Ok(c)
+}
+pub fn add(host: &str, path: std::path::PathBuf) -> Result<()> {
+    let binary = File::open(path)?;
+    let script = format!(
+        r#"set -eu
+umask 077
+mkdir -p ~/.local/bin
+cd ~/.local/bin
+t=$(mktemp .bock.XXXXXXXX)
+trap 'rm -f "$t"' EXIT
+cat > "$t"
+test "$(wc -c < "$t")" -eq {}
+chmod 700 "$t"
+"./$t" init-room
+test ! -d bock
+mv -f "$t" bock"#,
+        binary.metadata()?.len()
+    );
+    if !ssh(host, &script)?.stdin(binary).status()?.success() {
+        return Err("install failed; check --binary".into());
+    }
+    let exe = env::current_exe()?;
+    let probe = Command::new(&exe)
+        .args(["run", "--on", host, "--no-copy", "--for", "1s"])
+        .args([
+            "--cpu",
+            "1",
+            "--mem",
+            "1",
+            "--now",
+            "--project",
+            "bock",
+            "--",
+            "sleep",
+            "2",
+        ])
+        .output()?;
+    let log = String::from_utf8_lossy(&probe.stderr);
+    let id = log
+        .split_whitespace()
+        .rev()
+        .nth(1)
+        .filter(|id| store::valid(id) && probe.status.code() == Some(75))
+        .ok_or_else(|| format!("probe failed: {log}"))?;
+    if !Command::new(exe).args(["wait", id]).status()?.success() {
+        return Err("job did not survive disconnect; check KillUserProcesses".into());
+    }
+    Ok(())
+}
+
+pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Result<Outcome> {
     let req_once = req.status.is_some() || req.cancel;
     let sent = req.run.is_none().then(crate::store::now);
     let mut session = Session {
+        copying: req.run.as_ref().is_some_and(|o| o.plan.is_some()),
         req,
         time: Timing::new(),
         deadline,
@@ -341,9 +627,7 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
     };
     let mut attempt = 0;
     loop {
-        let child = Command::new(env::var_os("BOCK_SSH").unwrap_or_else(|| "ssh".into()))
-            .args("-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 --".split_whitespace())
-            .args([host,"exec ~/.local/bin/bock far"])
+        let child = ssh(host, "exec $SHELL -lc 'exec ~/.local/bin/bock far'")?
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -352,7 +636,7 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
             Ok(mut c) => {
                 let input = OwnedFd::from(c.stdout.take().unwrap());
                 let output = OwnedFd::from(c.stdin.take().unwrap());
-                let end = session.talk(Link::new(Some(input.into()), output.into()));
+                let end = session.talk(Link::new(Some(input.into()), output.into()), host);
                 // The unreaped child pins the process group, even on silence or a stopped ssh.
                 p::send(c.id() as i32, libc::SIGKILL);
                 c.wait()?;
@@ -360,6 +644,11 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
             }
             Err(e) => Err(e.into()),
         };
+        if result.is_err()
+            && let Some(end) = session.stop()
+        {
+            return Ok(end);
+        }
         if result.is_ok() || session.sent.is_none() || req_once {
             return result;
         }
@@ -367,14 +656,14 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
         attempt = (attempt + 1).min(3);
         let until = clock() + delay;
         while clock() < until {
+            if let Some(end) = session.stop() {
+                return Ok(end);
+            }
             if p::CANCEL.load(Ordering::Relaxed) {
                 return Ok(Outcome::new(
                     76,
                     "disconnected; job will stop when lease expires",
                 ));
-            }
-            if let Some(end) = session.stop() {
-                return Ok(end);
             }
             sleep(session.time.tick().min(until.saturating_sub(clock())))
         }

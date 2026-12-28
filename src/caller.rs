@@ -1,3 +1,4 @@
+use crate::folders::{Destination, Plan, Scratch};
 use crate::wire::{self, Frame, Link};
 use crate::{
     Result, Timing,
@@ -10,8 +11,7 @@ use lexopt::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    env,
-    fs::{self, File},
+    env, fs,
     io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
@@ -24,6 +24,11 @@ use std::{
 #[derive(Default, Serialize, Deserialize)]
 pub struct Options {
     on: Option<String>,
+    #[serde(skip)]
+    no_copy: bool,
+    #[serde(skip)]
+    bring: Vec<String>,
+    pub plan: Option<Plan>,
     #[serde(skip)]
     budget: Option<Duration>,
     parent: Option<String>,
@@ -60,6 +65,8 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
         match arg {
             Long("here") if o.on.is_none() => here = true,
             Long("on") if !here && o.on.is_none() => o.on = Some(parser.value()?.string()?),
+            Long("no-copy") => o.no_copy = true,
+            Long("bring") => o.bring.push(parser.value()?.string()?),
             Long("env") => {
                 let name = parser.value()?.string()?;
                 if name.is_empty() || name.contains('=') || name.starts_with("BOCK_") {
@@ -84,6 +91,10 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     }
     if o.cpu == Some(0) || o.mem == Some(0) {
         return Err("needs and limit must be positive".into());
+    }
+    if (o.on.is_none() && (o.no_copy || !o.bring.is_empty())) || (o.no_copy && !o.bring.is_empty())
+    {
+        return Err("copy options require --on; --bring needs copying".into());
     }
     Ok(o)
 }
@@ -137,6 +148,9 @@ fn project(cwd: &Path) -> String {
 pub struct Request {
     pub id: String,
     pub offset: u64,
+    pub token: Option<String>,
+    #[serde(skip)]
+    pub followed: bool,
     pub run: Option<Options>,
     pub status: Option<bool>,
     #[serde(default)]
@@ -145,10 +159,15 @@ pub struct Request {
     pub long: bool,
     #[serde(skip)]
     pub write_error: Option<String>,
+    #[serde(skip)]
+    pub dest: Option<Destination>,
+    #[serde(skip)]
+    pub scratch: Option<Scratch>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct Call {
+    dest: Option<Destination>,
     on: Option<String>,
     offset: u64,
 }
@@ -158,20 +177,35 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     let cwd = env::current_dir()?;
     o.project.get_or_insert_with(|| project(&cwd));
     o.what.get_or_insert_with(|| name(Path::new(&o.args[0])));
-    let mut bytes = [0; 4];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let id = format!("{:08x}", u32::from_ne_bytes(bytes));
+    let id = crate::files::random()?[..8].to_owned();
+    let s = Store::open()?;
+    let mut scratch = None;
+    let mut dest = None;
+    if o.on.is_some() && !o.no_copy {
+        p::signals(false);
+        let temp = Scratch::new(&s)?;
+        let planned = Plan::new(&s, o.project.as_ref().unwrap(), &o.bring, mask, &temp.path);
+        if p::CANCEL.load(Ordering::Relaxed) {
+            return Ok(Outcome::new(143, "cancelled while copying, nothing ran"));
+        }
+        let (plan, target) = planned?;
+        o.plan = Some(plan);
+        scratch = Some(temp);
+        dest = Some(target);
+    }
     let call = Call {
+        dest,
         on: o.on.take(),
         offset: 0,
     };
     let budget = o.budget;
     let req = Request {
         id,
+        scratch,
         run: Some(o),
         ..Default::default()
     };
-    invoke(&Store::open()?, call, req, mask, start, budget)
+    invoke(&s, call, req, mask, start, budget)
 }
 
 pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Outcome> {
@@ -207,7 +241,7 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
             let candidate = if dir == "calls" {
                 load(id)?.on.is_some()
             } else {
-                store::read(&entry.path().join("result.json"))?.is_some()
+                cancel || store::read(&entry.path().join("result.json"))?.is_some()
             };
             if candidate {
                 found.push(id.to_owned())
@@ -243,6 +277,11 @@ fn invoke(
 ) -> Result<Outcome> {
     p::signals(false);
     req.offset = call.offset;
+    req.dest = call.dest.clone();
+    req.token = req.dest.as_ref().map(|d| d.token.clone());
+    if !req.cancel && req.dest.is_some() && req.scratch.is_none() {
+        req.scratch = Some(Scratch::new(s)?);
+    }
     req.long = budget.is_some();
     let deadline = budget.and_then(|d| start.checked_add(d));
     let path = s.0.join(format!("calls/{}.json", req.id));
@@ -307,7 +346,13 @@ pub fn serve(
             return Err("invalid job number".into());
         }
         let dir = store.dir(id);
-        let l = store.look()?;
+        let copy = if let Some(plan) = r.run.as_ref().and_then(|o| o.plan.as_ref()) {
+            plan.check()?;
+            Some(crate::files::hash(&mut serde_json::to_vec(plan)?.as_slice(), io::sink())?.0)
+        } else {
+            None
+        };
+        let mut l = store.look()?;
         let mut task = None;
         let queued = l.q.jobs.iter().any(|e| e.job.id == *id);
         let exists = dir.try_exists()?;
@@ -346,8 +391,14 @@ pub fn serve(
                 return Ok(Outcome::failed(&o.args[0], err));
             }
 
-            let request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
+            let mut request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
+            if let Some(token) = &r.token {
+                request["token"] = token.clone().into();
+            }
+            if let Some(key) = copy {
+                request["copy"] = key.into()
+            }
             let path = dir.join("request.json");
             let old = if exists { store::read(&path)? } else { None };
             if let Some(bytes) = &old {
@@ -369,7 +420,7 @@ pub fn serve(
                 if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
                     return Err("job exceeds room".into());
                 }
-                let job = Job {
+                let mut job = Job {
                     id: id.clone(),
                     project: o.project.ok_or("missing project")?,
                     what: o.what.ok_or("missing what")?,
@@ -377,6 +428,7 @@ pub fn serve(
                     priority: o.priority,
                     alone: o.alone,
                     since: store::now(),
+                    warm: o.plan.as_ref().map(|p| p.name.clone()),
                 };
                 if !exists {
                     fs::create_dir(&dir)?;
@@ -385,13 +437,30 @@ pub fn serve(
                 if old.is_none() {
                     store::save(&path, &request)?;
                 }
+                if let Some(plan) = &o.plan {
+                    let plan_path = dir.join("plan.json");
+                    if !plan_path.try_exists()? {
+                        store::save(&plan_path, plan)?
+                    }
+                    let cache = plan.folder(store)?.join("blobs");
+                    let pin = store::file(&dir.join("copying"))?;
+                    pin.try_lock_shared()?;
+                    drop(l);
+                    link.upload(plan, &cache)?;
+                    l = store.look()?;
+                    job.since = store::now();
+                    if started.is_some_and(|t| wire::expired(t, store::now())) {
+                        return Err("connection too old".into());
+                    }
+                }
                 store::file(&dir.join("output"))?;
                 let alive = store::file(&dir.join("alive"))?;
                 if alive.try_lock().is_ok() {
                     task = Some(Task {
                         store,
                         job,
-                        args: o.args,
+                        plan: o.plan,
+                        args: store.config()?.front.into_iter().chain(o.args).collect(),
                         env: o.env,
                         limit: o.limit,
                         time: Timing::new(),
@@ -402,6 +471,13 @@ pub fn serve(
             }
         } else if !exists {
             return Ok(unknown());
+        } else if link.far() {
+            let data = store::read(&dir.join("request.json"))?.ok_or("missing request")?;
+            if serde_json::from_slice::<serde_json::Value>(&data)?["token"].as_str()
+                != r.token.as_deref()
+            {
+                return Err("different request for same number".into());
+            }
         }
         let lease = store::file(&dir.join("lease"))?;
         if r.long && lease.metadata()?.len() == 0 {
@@ -514,9 +590,7 @@ fn follow(
                 }
                 link.append(&buf[..n]);
             } else if let Some(end) = result {
-                if let Some(child) = pid {
-                    p::wait(child, true)?;
-                }
+                r.followed = true;
                 return Ok(end);
             } else {
                 sleep(time.tick());
