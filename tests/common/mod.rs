@@ -79,6 +79,7 @@ impl Home {
         c.current_dir(&self.root)
             .env("BOCK_HOME", &self.state)
             .env_remove("BOCK_JOB")
+            .env("BOCK_TEST_FREE_GB", "1000")
             .env("BOCK_TEST_LOOK_MS", "40")
             .env("BOCK_TEST_LEASE_MS", "1600")
             .env("BOCK_TEST_PATIENCE_MS", "350")

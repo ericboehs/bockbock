@@ -80,7 +80,6 @@ esac
             .env("FAR", &self.far.root)
             .env("BOCK_TEST_RETRY_MS", "60")
             .env("BOCK_TEST_SILENCE_MS", "2500")
-            .env("BOCK_TEST_FREE_GB", "1000")
             .env("BOCK_TEST_LEASE_MS", "15000");
         c
     }
