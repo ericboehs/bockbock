@@ -47,7 +47,8 @@ pub fn root() -> Result<PathBuf> {
 }
 fn valid(n: &str) -> bool {
     n.rsplit_once('-').is_some_and(|(p, id)| {
-        !p.is_empty()
+        !n.bytes().any(|b| b.is_ascii_uppercase())
+            && !p.is_empty()
             && p.len() <= 40
             && !p.starts_with('.')
             && p.bytes()
@@ -74,16 +75,12 @@ impl Plan {
             .to_str()
             .ok_or("not UTF-8")?
             .to_owned();
-        let bring = bring
-            .iter()
-            .map(|p| {
-                if sub.is_empty() {
-                    p.clone()
-                } else {
-                    format!("{sub}/{p}")
-                }
-            })
-            .collect::<Vec<_>>();
+        let prefix = if sub.is_empty() {
+            String::new()
+        } else {
+            format!("{sub}/")
+        };
+        let bring: Vec<_> = bring.iter().map(|p| format!("{prefix}{p}")).collect();
         let id = {
             let _lock = s.lock()?;
             let path = s.0.join("caller-id");
@@ -103,7 +100,8 @@ impl Plan {
         }
         let key = [id.as_slice(), root.as_os_str().as_encoded_bytes()].concat();
         let name = format!(
-            "{prefix}-{}",
+            "{}-{}",
+            prefix.to_ascii_lowercase(),
             &files::hash(&mut key.as_slice(), std::io::sink())?.0[..8]
         );
         let plan = Self {
@@ -114,11 +112,17 @@ impl Plan {
             mask,
         };
         plan.check()?;
+        for path in &bring {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                files::walk(&File::open(&root)?, parent, false, false)?;
+            }
+        }
         Ok((plan, Destination { root, bring, mask }))
     }
     pub fn check(&self) -> Result<()> {
         if !valid(&self.name)
             || (!self.sub.is_empty() && !files::valid(&self.sub))
+            || self.list.iter().any(|(p, _)| files::below(&self.sub, p))
             || self.mask > 0o777
         {
             return Err("invalid warm folder".into());
@@ -212,8 +216,13 @@ pub fn clean(s: &Store) -> Result<()> {
     store::directory(&base)?;
     let trash = s.0.join("trash");
     directory(&trash)?;
-    let mut removed = vec![];
-    let lock = s.lock()?;
+    while let Some(p) = retire(s, &base, &trash, &cfg)? {
+        fs::remove_dir_all(p)?
+    }
+    Ok(())
+}
+fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<Option<PathBuf>> {
+    let _lock = s.lock()?;
     let mut active = HashMap::<String, HashSet<String>>::new();
     for e in fs::read_dir(s.0.join("jobs"))? {
         let e = e?;
@@ -233,7 +242,7 @@ pub fn clean(s: &Store) -> Result<()> {
         }
     }
     let mut idle = vec![];
-    for e in fs::read_dir(&base)? {
+    for e in fs::read_dir(base)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
         let p = e.path();
@@ -258,8 +267,8 @@ pub fn clean(s: &Store) -> Result<()> {
         }
     }
     idle.sort();
-    for (last, p) in idle {
-        let st = rustix::fs::statvfs(&base)?;
+    if let Some((last, p)) = idle.into_iter().next() {
+        let st = rustix::fs::statvfs(base)?;
         let free = std::env::var("BOCK_TEST_FREE_GB")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -272,15 +281,11 @@ pub fn clean(s: &Store) -> Result<()> {
             < cfg.keep_days.unwrap_or(7)
             && free >= cfg.keep_free_gb.unwrap_or(20)
         {
-            break;
+            return Ok(None);
         }
         let dest = trash.join(files::random()?);
         fs::rename(p, &dest)?;
-        removed.push(dest);
+        return Ok(Some(dest));
     }
-    drop(lock);
-    for p in removed {
-        fs::remove_dir_all(p)?
-    }
-    Ok(())
+    Ok(None)
 }

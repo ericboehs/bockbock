@@ -20,7 +20,8 @@ pub enum Kind {
 pub type List = Vec<(String, Kind)>;
 pub const MAX: usize = 64 * 1024 * 1024;
 pub fn valid(s: &str) -> bool {
-    !s.contains('\0')
+    s.len() <= 4096
+        && !s.contains('\0')
         && s.split('/')
             .all(|p| !matches!(p, "" | "." | "..") && !p.eq_ignore_ascii_case(".git"))
 }
@@ -148,7 +149,8 @@ pub fn walk(root: &File, path: &str, create: bool, repair: bool) -> Result<Optio
         match kind(&d, part) {
             Ok(FileType::Directory) => (),
             Err(Errno::NOENT) if !create => return Ok(None),
-            Ok(_) if !create => return Ok(None),
+            Ok(_) if !create && repair => return Ok(None),
+            Ok(_) if !create => return Err(Errno::NOTDIR.into()),
             other => {
                 if !matches!(other, Err(Errno::NOENT)) {
                     other?;
@@ -270,8 +272,12 @@ fn git(root: &Path, prefix: &str, list: &mut List, cache: Option<&Path>) -> Resu
             continue;
         }
         let (parent, n) = split(path);
-        let Some(d) = walk(&dir, parent, false, false)? else {
-            continue;
+        let d = match walk(&dir, parent, false, false) {
+            Err(e) if e.downcast_ref() == Some(&Errno::NOTDIR) => continue,
+            other => match other? {
+                Some(d) => d,
+                None => continue,
+            },
         };
         if matches!(kind(&d, n), Ok(FileType::Directory)) {
             if modules.contains(path) && kind(&open(&d, n, OFlags::DIRECTORY)?, ".git").is_ok() {
@@ -319,16 +325,17 @@ pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Resu
         {
             return Ok(());
         }
-        Kind::Data(h, size, x) if matches!(current, Ok(FileType::RegularFile)) => {
-            if let Ok(mut f) = open(&d, n, OFlags::RDONLY) {
-                let m = f.metadata()?;
-                if m.nlink() == 1
-                    && m.len() == *size
-                    && (m.mode() & 0o111 != 0) == *x
-                    && hash(&mut f, io::sink())?.0 == *h
-                {
-                    return Ok(());
-                }
+        Kind::Data(h, size, x)
+            if matches!(current, Ok(FileType::RegularFile))
+                && let Ok(mut f) = open(&d, n, OFlags::RDONLY) =>
+        {
+            let m = f.metadata()?;
+            if m.nlink() == 1
+                && m.len() == *size
+                && (m.mode() & 0o111 != 0) == *x
+                && hash(&mut f, io::sink())?.0 == *h
+            {
+                return Ok(());
             }
         }
         Kind::Dir if matches!(current, Ok(FileType::Directory)) => return Ok(()),
@@ -358,14 +365,23 @@ pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Resu
     }
     Ok(())
 }
-pub fn install(root: &File, roots: &[String], list: &List, cache: &Path, mask: u32) -> Result<()> {
+pub fn install(dest: &crate::folders::Destination, list: &List, cache: &Path) -> Result<()> {
+    let roots = &dest.bring;
+    let mask = dest.mask;
+    let root = walk(
+        &File::open("/")?,
+        dest.root.to_str().ok_or("not UTF-8")?,
+        false,
+        false,
+    )?
+    .ok_or("missing project")?;
     for path in roots {
         if !list.iter().any(|(p, _)| p == path) {
             eprintln!("bock: missing result {path:?}");
             continue;
         }
         let (parent, n) = split(path);
-        let d = walk(root, parent, true, false)?.unwrap();
+        let d = walk(&root, parent, true, false)?.unwrap();
         let tmp = format!(".bock-{}", random()?);
         mkdirat(&d, tmp.as_str(), Mode::RWXU)?;
         let stage = open(&d, &tmp, OFlags::DIRECTORY)?;

@@ -151,8 +151,8 @@ impl Link {
         let mut missing = files::check(&plan.list, None)?;
         missing.retain(|h, n| {
             !store::required(&cache.join(h))
-                .and_then(|f| Ok(f.metadata()?.len() == *n))
-                .unwrap_or(false)
+                .and_then(|mut f| files::hash(&mut f, io::sink()))
+                .is_ok_and(|(hash, size)| hash == *h && size == *n)
         });
         self.send(Frame::Need(missing.clone()))?;
         while !self.empty() {
@@ -179,10 +179,11 @@ impl Link {
         let mut buf = [0; 65536];
         for (h, &size) in blobs {
             let path = cache.join(h);
-            let temp = cache.join(files::random()?);
+            let temp = cache.join(format!(".part-{}", std::process::id()));
             let mut f = if send {
                 store::required(&path)?
             } else {
+                let _ = fs::remove_file(&temp);
                 File::create_new(&temp)?
             };
             let mut left = size;
@@ -336,6 +337,7 @@ impl Session<'_> {
     fn talk(&mut self, mut link: Link) -> Result<Outcome> {
         let retry = self.req.run.is_some() && self.sent.is_some();
         let mut stdout = Link::stdio(false)?;
+        let mut results = None;
         let mut last = clock();
         let mut next = last;
         let mut banner = 65536;
@@ -429,6 +431,12 @@ impl Session<'_> {
                             return Ok(end);
                         }
                         link.append(b"+");
+                        while !link.empty() {
+                            if let Some(end) = self.stop() {
+                                return Ok(end);
+                            }
+                            link.flush(tick)?;
+                        }
                         self.copying = false;
                         uploading = false;
                         last = clock();
@@ -443,12 +451,7 @@ impl Session<'_> {
                         };
                         let cache = &self.req.scratch.as_ref().unwrap().0;
                         link.contents(cache, &blobs, false, self.deadline)?;
-                        let result = File::open(&dest.root).map_err(Into::into).and_then(|root| {
-                            files::install(&root, &dest.bring, &list, cache, dest.mask)
-                        });
-                        if let Err(e) = result {
-                            return Ok(Outcome::new(76, &format!("cannot bring results: {e}")));
-                        }
+                        results = Some(list);
                         last = clock();
                     }
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
@@ -460,7 +463,18 @@ impl Session<'_> {
                             &format!("earlier request may still run; {}", end.reason),
                         ));
                     }
-                    Frame::End(end) => return Ok(end),
+                    Frame::End(end) => {
+                        if let Some(list) = results
+                            && let Err(e) = files::install(
+                                self.req.dest.as_ref().unwrap(),
+                                &list,
+                                &self.req.scratch.as_ref().unwrap().0,
+                            )
+                        {
+                            return Ok(Outcome::new(76, &format!("cannot bring results: {e}")));
+                        }
+                        return Ok(end);
+                    }
                     Frame::Heartbeat(true) => {
                         uploading = false;
                         self.copying = false
@@ -517,19 +531,8 @@ mv -f "$t" bock"#,
     }
     let exe = env::current_exe()?;
     let probe = Command::new(&exe)
-        .args([
-            "run",
-            "--on",
-            host,
-            "--no-copy",
-            "--for",
-            "1s",
-            "--project",
-            "bock",
-            "--",
-            "sleep",
-            "2",
-        ])
+        .args(["run", "--on", host, "--no-copy", "--for", "1s"])
+        .args(["--project", "bock", "--", "sleep", "2"])
         .output()?;
     let log = String::from_utf8_lossy(&probe.stderr);
     let id = log
@@ -545,9 +548,6 @@ mv -f "$t" bock"#,
 }
 
 pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Result<Outcome> {
-    if host.is_empty() || host.starts_with('-') {
-        return Err("invalid host".into());
-    }
     let req_once = req.status.is_some() || req.cancel;
     let sent = req.run.is_none().then(crate::store::now);
     let mut session = Session {

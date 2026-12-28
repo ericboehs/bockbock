@@ -11,8 +11,7 @@ use lexopt::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    env,
-    fs::{self, File},
+    env, fs,
     io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
@@ -175,9 +174,7 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     let cwd = env::current_dir()?;
     o.project.get_or_insert_with(|| project(&cwd));
     o.what.get_or_insert_with(|| name(Path::new(&o.args[0])));
-    let mut bytes = [0; 4];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let id = format!("{:08x}", u32::from_ne_bytes(bytes));
+    let id = crate::files::random()?[..8].to_owned();
     let s = Store::open()?;
     let mut scratch = None;
     let mut dest = None;
@@ -340,9 +337,12 @@ pub fn serve(
             return Err("invalid job number".into());
         }
         let dir = store.dir(id);
-        if let Some(plan) = r.run.as_ref().and_then(|o| o.plan.as_ref()) {
-            plan.check()?
-        }
+        let copy = if let Some(plan) = r.run.as_ref().and_then(|o| o.plan.as_ref()) {
+            plan.check()?;
+            Some(crate::files::hash(&mut serde_json::to_vec(plan)?.as_slice(), io::sink())?.0)
+        } else {
+            None
+        };
         let mut l = store.look()?;
         let mut task = None;
         let queued = l.q.jobs.iter().any(|e| e.job.id == *id);
@@ -382,11 +382,10 @@ pub fn serve(
                 return Ok(Outcome::failed(&o.args[0], err));
             }
 
-            let request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
+            let mut request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
-            let mut request = request;
-            if let Some(plan) = &o.plan {
-                request["copy"] = serde_json::json!([plan.name, plan.bring, plan.sub, plan.mask]);
+            if let Some(key) = copy {
+                request["copy"] = key.into()
             }
             let path = dir.join("request.json");
             let old = if exists { store::read(&path)? } else { None };
@@ -409,7 +408,7 @@ pub fn serve(
                 if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
                     return Err("job exceeds room".into());
                 }
-                let job = Job {
+                let mut job = Job {
                     id: id.clone(),
                     project: o.project.ok_or("missing project")?,
                     what: o.what.ok_or("missing what")?,
@@ -428,19 +427,16 @@ pub fn serve(
                 }
                 if let Some(plan) = &o.plan {
                     let plan_path = dir.join("plan.json");
-                    if let Some(data) = store::read(&plan_path)? {
-                        if data != serde_json::to_vec(plan)? {
-                            return Err("different list for same number".into());
-                        }
-                    } else {
+                    if !plan_path.try_exists()? {
                         store::save(&plan_path, plan)?
                     }
                     let cache = plan.folder(store)?.join("blobs");
                     let pin = store::file(&dir.join("copying"))?;
-                    pin.lock_shared()?;
+                    pin.try_lock_shared()?;
                     drop(l);
                     link.upload(plan, &cache)?;
                     l = store.look()?;
+                    job.since = store::now();
                     if started.is_some_and(|t| wire::expired(t, store::now())) {
                         return Err("connection too old".into());
                     }
