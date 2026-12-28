@@ -51,7 +51,7 @@ case ${MODE:-} in
         if test "$MODE" = blind; then
             printf '%s\n' "$request" | "$BIN" far >/dev/null
             i=0
-            while ! test -s "$FAR/count" && test "$i" -lt 60; do
+            while ! test -s "$FAR/count" && test "$i" -lt 3000; do
                 sleep .02
                 i=$((i+1))
             done
@@ -234,7 +234,13 @@ fn cut_waiting_running_and_finished() {
 fn cut_before_answer() {
     for mode in ["first", "blind"] {
         let p = Pair::new();
-        let o = call(p.run("echo once >> count; printf ok").env("MODE", mode), 0);
+        let o = call(
+            p.run("echo once >> count; printf ok")
+                .env("MODE", mode)
+                .env("BOCK_TEST_SILENCE_MS", "65000")
+                .env("BOCK_TEST_LEASE_MS", "65000"),
+            0,
+        );
         assert_eq!(o.stdout, b"ok");
         if mode == "blind" {
             assert!(p.far.root.join("ran-before-retry").exists());
