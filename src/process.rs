@@ -15,7 +15,6 @@ extern "C" fn cancel(_: i32) {
 pub fn signals(reset: bool) {
     // SAFETY: the handler only stores to a lock-free atomic.
     unsafe {
-        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
         for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             let handler = if reset {
                 libc::SIG_DFL
@@ -56,7 +55,6 @@ pub fn fork() -> io::Result<i32> {
 pub fn detach() -> io::Result<()> {
     // SAFETY: single-threaded fork child; no inherited descriptors are used again.
     unsafe {
-        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
         libc::signal(libc::SIGTERM, cancel as *const () as libc::sighandler_t);
     }
     let mut fds = vec![];

@@ -30,6 +30,7 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+  ignored) trap '' CHLD;;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
   version) echo '{"bock":2}'; exit 0;;
@@ -151,6 +152,15 @@ fn elapsed(ms: u64) {
 const GATE: &str =
     "echo $$ > ready; printf first; while ! test -f go; do sleep .05; done; printf last";
 
+#[test]
+fn far_reaps_with_ignored_sigchld() {
+    let p = Pair::new();
+    says(
+        &call(p.run("exit 3").env("MODE", "ignored"), 3),
+        "command exited",
+    );
+    assert_eq!(p.connections().len(), 1);
+}
 #[test]
 fn stream_and_codes() {
     let p = Pair::new();

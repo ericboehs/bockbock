@@ -117,6 +117,8 @@ fn dispatch() -> Result<Option<Outcome>> {
 }
 
 fn main() {
+    // SAFETY: restore normal child reaping before any fork or spawn.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let end = match dispatch() {
         Ok(None) => return,
         Ok(Some(o)) => o,
