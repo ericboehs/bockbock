@@ -1,0 +1,510 @@
+mod common;
+use common::*;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+struct Pair {
+    local: Home,
+    far: Home,
+    repo: PathBuf,
+}
+fn git(p: &Path, args: &[&str]) {
+    let o = Command::new("git")
+        .current_dir(p)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}")
+}
+fn check(c: &mut Command, code: i32) -> Output {
+    let o = c.output().unwrap();
+    assert_eq!(o.status.code(), Some(code), "{o:?}");
+    o
+}
+fn read(p: impl AsRef<Path>) -> String {
+    fs::read_to_string(p).unwrap()
+}
+impl Pair {
+    fn new() -> Self {
+        let local = Home::new();
+        let far = Home::new();
+        let repo = local.root.join("shop");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        let ssh = local.root.join("ssh");
+        write(
+            &ssh,
+            r##"#!/bin/sh
+set -eu
+export BOCK_HOME="$FAR/state" HOME="$FAR"
+for command do :; done
+case "$command" in
+ 'exec $SHELL -lc '*) ;;
+ *) exec sh -c "$command";;
+esac
+echo $$ >> "$FAR/connections"
+case ${MODE:-} in
+ count) tee "$FAR/bytes" | "$BIN" far;;
+ cutin) if mkdir "$FAR/once" 2>/dev/null; then { IFS= read -r req; printf '%s\\n' "$req"; head -c 200000; } | "$BIN" far; else exec "$BIN" far; fi;;
+ cutout) if mkdir "$FAR/once" 2>/dev/null; then "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec "$BIN" far; fi;;
+ pause) echo '{"bock":3}'; read -r request; exec sleep 5;;
+ fake) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW";;
+ *) exec "$BIN" far;;
+esac
+"##,
+        );
+        private(&ssh, 0o700);
+        Self { local, far, repo }
+    }
+    fn cmd(&self) -> Command {
+        let mut c = self.local.cmd();
+        c.current_dir(&self.repo)
+            .env("BOCK_SSH", self.local.root.join("ssh"))
+            .env("FAR", &self.far.root)
+            .env("BOCK_TEST_RETRY_MS", "60")
+            .env("BOCK_TEST_SILENCE_MS", "2500")
+            .env("BOCK_TEST_FREE_GB", "1000")
+            .env("BOCK_TEST_LEASE_MS", "15000");
+        c
+    }
+    fn run(&self, opts: &[&str], script: &str) -> Command {
+        let mut c = self.cmd();
+        c.args(["run", "--on", "studio"])
+            .args(opts)
+            .args(["--", "sh", "-ec", script]);
+        c
+    }
+    fn work(&self) -> PathBuf {
+        fs::read_dir(self.far.state.join("folders"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("work")
+    }
+    fn put(&self, path: &str, s: &str) {
+        write(&self.repo.join(path), s)
+    }
+    fn call(&self, script: &str) -> Output {
+        check(&mut self.run(&[], script), 0)
+    }
+}
+fn offer(p: &Pair, id: &str, list: Value) -> std::process::Child {
+    let mut child = p
+        .far
+        .cmd()
+        .env("HOME", &p.far.root)
+        .arg("far")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["touch","ran"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"plan":{"name":"shop-01234567","mask":18,"sub":"","bring":[],"list":list}}});
+    writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+    child
+}
+#[test]
+fn invalid_manifests() {
+    let p = Pair::new();
+    let link = json!({"Link":"../../elsewhere"});
+    let outside = p.local.root.join("elsewhere");
+    write(&outside, "unchanged");
+    for (i, list) in [
+        json!([["../x", link]]),
+        json!([["/x", link]]),
+        json!([["out/../../x", link]]),
+        json!([["out", link], ["out/b", link]]),
+        json!([["out", link], ["out", link]]),
+        json!([["out/A", link], ["out/a", link]]),
+        json!([["out/./x", link]]),
+        json!([["out//x", link]]),
+        json!([["out/x\0", link]]),
+        json!([["out",{"Data":["0".repeat(64),1,false]}]]),
+        json!([["out",{"Data":["0".repeat(64),8,false]}]]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut child = offer(&p, &format!("{i:08x}"), list.clone());
+        let _ = child.stdin.take().unwrap().write_all(b"x+");
+        let output = child.wait_with_output().unwrap();
+        let data = String::from_utf8(output.stdout).unwrap();
+        assert!(!data.contains("command exited"), "{data}");
+        assert!(data.contains("\"end\""), "{data}");
+        let result = check(
+            p.run(&["--bring", "out"], "true")
+                .env("BOCK_TEST_LEASE_MS", "450")
+                .env("MODE", "fake")
+                .env("REPLY", json!({"results":list}).to_string())
+                .env("RAW", "x"),
+            76,
+        );
+        assert!(result.stdout.is_empty());
+        assert!(!p.repo.join("out").is_symlink());
+        assert_eq!(read(&outside), "unchanged");
+    }
+    let big = Value::Array(vec![json!(["out", link]); 200001]);
+    let o = offer(&p, "deadbeef", big).wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stdout).contains("too large"));
+    assert!(p.far.empty());
+}
+#[test]
+fn interrupted_union() {
+    let p = Pair::new();
+    p.put("old", "previous");
+    p.call("echo build > keep");
+    let w = p.work();
+    for i in 0..3 {
+        fs::remove_file(p.repo.join("old")).unwrap();
+        for j in 0..3 {
+            fs::write(p.repo.join(format!("new{j}")), vec![j as u8; 4_000_000]).unwrap()
+        }
+        let mut job = p.run(&["--what", "copy"], "true").spawn().unwrap();
+        let entry = p.far.find("copy");
+        let keeper = entry["keeper"].as_i64().unwrap() as i32;
+        until(|| w.join(format!("new{i}")).exists());
+        let stopped = Stopped::new(keeper);
+        let union = read(w.parent().unwrap().join("files.json"));
+        stopped.kill();
+        assert_eq!(job.wait().unwrap().code(), Some(76));
+        assert!(union.contains("old") && union.contains("new2"));
+        for j in 0..3 {
+            fs::remove_file(p.repo.join(format!("new{j}"))).unwrap()
+        }
+        p.put("old", "next");
+        p.call(
+            "test -f keep; test $(cat old) = next; test ! -e new0; test ! -e new1; test ! -e new2",
+        );
+    }
+}
+#[test]
+fn cleanup_pins() {
+    use sha2::{Digest, Sha256};
+    let p = Pair::new();
+    let hash = format!("{:x}", Sha256::digest(b"x"));
+    let mut upload = offer(&p, "01020304", json!([["src",{"Data":[hash,1,false]}]]));
+    upload.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    let folders = p.far.state.join("folders");
+    let blob = folders.join("shop-01234567/blobs").join(hash);
+    until(|| blob.exists());
+    let mut first = p
+        .run(
+            &["--what", "one"],
+            "while ! test -f \"$HOME/go\"; do sleep .05; done",
+        )
+        .spawn()
+        .unwrap();
+    until(|| !p.far.find("one")["command"].is_null());
+    p.put("file", "wait");
+    let mut waiting = p.run(&["--what", "two"], "test -f file").spawn().unwrap();
+    p.far.find("two");
+    check(
+        p.run(&["--project", "idle"], "true")
+            .env("BOCK_TEST_FREE_GB", "0"),
+        0,
+    );
+    until(|| fs::read_dir(&folders).unwrap().count() <= 2);
+    let pinned = blob.exists();
+    drop(upload.stdin.take());
+    upload.wait().unwrap();
+    write(&p.far.root.join("go"), "");
+    assert!(first.wait().unwrap().success());
+    assert!(waiting.wait().unwrap().success());
+    assert!(pinned);
+}
+#[test]
+fn warm_incremental() {
+    let p = Pair::new();
+    p.put("tracked", "first");
+    p.put("empty", "");
+    p.put("bin", "ok");
+    private(&p.repo.join("bin"), 0o755);
+    symlink("tracked", p.repo.join("link")).unwrap();
+    git(&p.repo, &["add", "."]);
+    fs::write(p.repo.join("large"), vec![7; 20 * 1024 * 1024]).unwrap();
+    let run = |s| check(p.run(&[], s).env("MODE", "count"), 0);
+    let bytes = || p.far.root.join("bytes").metadata().unwrap().len();
+    run(
+        "test -x bin && test -L link && test ! -s empty && test $(wc -c < large) = 20971520; echo made > product",
+    );
+    assert!(bytes() > 20000000);
+    let w = p.work();
+    let stamp = || w.join("tracked").metadata().unwrap().modified().unwrap();
+    let t = stamp();
+    run("test -f product");
+    assert_eq!(stamp(), t);
+    assert!(bytes() < 4096);
+    p.put("tracked", "other");
+    p.put("new", "fresh");
+    fs::rename(p.repo.join("bin"), p.repo.join("renamed")).unwrap();
+    fs::remove_file(p.repo.join("empty")).unwrap();
+    run(
+        "test ! -e bin && test ! -e empty && test -x renamed && test -f new && test -f product; cat link",
+    );
+    assert_eq!(read(w.join("tracked")), "other");
+    assert_ne!(stamp(), t);
+    p.put("tracked", "first");
+    run("test $(cat tracked) = first; echo changed > tracked");
+    run("test $(cat tracked) = first");
+    assert!(bytes() < 4096);
+}
+#[test]
+fn inventory() {
+    let p = Pair::new();
+    p.put(".gitignore", "out/\n");
+    fs::create_dir(p.repo.join("out")).unwrap();
+    p.put("out/ignore", "x");
+    fs::create_dir(p.repo.join("d")).unwrap();
+    p.put("visible", "yes");
+    git(&p.repo, &["init", "-q", "nested"]);
+    let secrets = [
+        ".EnV.prod",
+        "a.PEM",
+        "b.kEy",
+        "c.P8",
+        "d.P12",
+        "e.jks",
+        "f.keySTORE",
+    ];
+    for n in secrets {
+        p.put(&format!("d/{n}"), "x")
+    }
+    let files = check(p.cmd().arg("files"), 0);
+    assert_eq!(files.stdout, b".gitignore\nvisible\n");
+    let o = p.call("find . ! -type d | cut -c3- | LC_ALL=C sort");
+    assert_eq!(o.stdout, files.stdout);
+    let err = String::from_utf8(o.stderr).unwrap();
+    for n in secrets.into_iter().chain(["nested"]) {
+        assert!(err.contains(n), "{err}")
+    }
+}
+#[test]
+fn delete_only_manifest_paths() {
+    let p = Pair::new();
+    p.put("old", "tracked");
+    p.call("touch product");
+    fs::remove_file(p.repo.join("old")).unwrap();
+    p.call("test ! -e old; test -f product");
+}
+#[test]
+fn prefix_signal() {
+    let h = Home::new();
+    write(
+        &h.state.join("room.toml"),
+        "front=['sh','-c','trap \"touch stopped; exit 0\" TERM; touch ready; while :; do sleep .05; done']\n",
+    );
+    let mut job = h.spawn("prefix", &[], "exit 3");
+    until(|| h.root.join("ready").exists());
+    let item = h.find("prefix");
+    h.call(&["cancel", item["id"].as_str().unwrap()], 0);
+    job.end(143);
+    assert!(h.root.join("stopped").exists());
+}
+#[test]
+fn repair_and_preserve() {
+    let p = Pair::new();
+    fs::create_dir(p.repo.join("a")).unwrap();
+    p.put("a/src", "safe");
+    p.put("old", "zero");
+    p.put("plain", "one");
+    let outside = p.far.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    write(&outside.join("src"), "outside");
+    p.call("rm -rf a plain; ln -s \"$HOME/outside\" a; mkdir plain; touch plain/tmp product");
+    fs::remove_file(p.repo.join("old")).unwrap();
+    p.call("test ! -L a; test $(cat a/src) = safe; test ! -e old; test -f product; test -f plain; chmod 500 a; echo bad > a/src");
+    assert_eq!(read(outside.join("src")), "outside");
+    p.call("test $(cat a/src) = safe; rm -rf a; touch a");
+    p.call("test -f a/src; test -f product");
+}
+#[test]
+fn snapshot_and_turns() {
+    let p = Pair::new();
+    p.put("src", "before");
+    let mut one = p
+        .run(
+            &["--what", "first"],
+            "while ! test -f \"$HOME/go\"; do sleep .05; done",
+        )
+        .spawn()
+        .unwrap();
+    until(|| !p.far.find("first")["command"].is_null());
+    let two = p
+        .run(&["--what", "second", "--now"], "cat src")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    p.far.find("second");
+    p.put("src", "after");
+    let status = p.far.status();
+    let other = check(
+        &mut p.run(&["--project", "other", "--for", "4s"], "cat src"),
+        0,
+    );
+    write(&p.far.root.join("go"), "");
+    assert!(one.wait().unwrap().success());
+    let o = two.wait_with_output().unwrap();
+    assert_eq!(status["waiting"][0]["why"], "warm folder in use");
+    assert_eq!(other.stdout, b"after");
+    assert_eq!(o.stdout, b"before");
+}
+#[test]
+fn bring_and_wait() {
+    let p = Pair::new();
+    p.put(".gitignore", "out/\nreport\n");
+    p.put("src", "safe");
+    fs::create_dir(p.repo.join("out")).unwrap();
+    p.put("out/obsolete", "x");
+    p.put("report", "old");
+    for b in ["src", "../x", "/x", "src/child", "."] {
+        let o = check(&mut p.run(&["--bring", b], "exit 1"), 2);
+        assert!(String::from_utf8_lossy(&o.stderr).contains(".gitignore"))
+    }
+    let opts = ["--bring", "out", "--bring", "report", "--bring", "missing"];
+    let o=check(&mut p.run(&opts,"mkdir -p out/empty; echo new > report; ln -s /outside out/link; echo file > out/file; exit 7"),7);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("missing"));
+    assert_eq!(read(p.repo.join("report")), "new\n");
+    assert!(!p.repo.join("out/obsolete").exists());
+    assert!(p.repo.join("out/empty").is_dir());
+    assert_eq!(
+        fs::read_link(p.repo.join("out/link")).unwrap(),
+        Path::new("/outside")
+    );
+    let o = check(
+        &mut p.run(
+            &["--bring", "report", "--for", "1s"],
+            "sleep 2; echo done > report",
+        ),
+        75,
+    );
+    let err = String::from_utf8(o.stderr).unwrap();
+    let id = err.split_whitespace().rev().nth(1).unwrap();
+    check(p.cmd().args(["wait", id]), 0);
+    assert_eq!(read(p.repo.join("report")), "done\n");
+}
+#[test]
+fn disconnect_both_ways() {
+    for mode in ["cutin", "cutout"] {
+        let p = Pair::new();
+        fs::write(p.repo.join("big"), vec![1; 1000000]).unwrap();
+        p.put(".gitignore", "result\n");
+        p.put("result", "old");
+        check(
+            p.run(
+                &["--bring", "result"],
+                "echo once >> \"$HOME/count\"; cp big result",
+            )
+            .env("MODE", mode),
+            0,
+        );
+        assert_eq!(read(p.far.root.join("count")), "once\n");
+        assert_eq!(fs::read(p.repo.join("result")).unwrap(), vec![1; 1000000]);
+        assert!(read(p.far.root.join("connections")).lines().count() >= 2);
+    }
+}
+#[test]
+fn budget_copy() {
+    let p = Pair::new();
+    let o = check(p.run(&["--for", "1s"], "false").env("MODE", "pause"), 2);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not copied in time, nothing ran"))
+}
+#[test]
+fn repositories() {
+    let mut p = Pair::new();
+    check(p.run(&[], "true").current_dir(&p.local.root), 2);
+    check(
+        p.run(&["--no-copy"], "test . -ef \"$HOME\"")
+            .current_dir(&p.local.root),
+        0,
+    );
+    let sub = p.local.root.join("library");
+    git(&p.repo, &["init", "-q", sub.to_str().unwrap()]);
+    write(&sub.join("lib"), "value");
+    git(&sub, &["add", "."]);
+    git(&sub, &["commit", "-qm", "initial"]);
+    git(
+        &p.repo,
+        &["submodule", "add", "-q", sub.to_str().unwrap(), "deps"],
+    );
+    fs::create_dir(p.repo.join("sub")).unwrap();
+    p.put("sub/file", "file");
+    git(&p.repo, &["add", "."]);
+    git(&p.repo, &["commit", "-qm", "initial"]);
+    p.put("deps/lib", "dirty");
+    check(
+        p.run(
+            &[],
+            "test -f file; test $(cat ../deps/lib) = dirty; test ! -e ../.git",
+        )
+        .current_dir(p.repo.join("sub")),
+        0,
+    );
+    let tree = p.local.root.join("tree");
+    git(
+        &p.repo,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    p.repo = tree;
+    p.call("test -f sub/file");
+    assert_eq!(
+        fs::read_dir(p.far.state.join("folders")).unwrap().count(),
+        2
+    );
+}
+#[test]
+fn prefix_and_install() {
+    let p = Pair::new();
+    let room = p.far.state.join("room.toml");
+    write(&room, "mistake=2");
+    let o = check(&mut p.run(&[], "true"), 2);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("mistake"));
+    write(&room, "front=['sh','-c','echo prefix; exit 9']");
+    assert_eq!(check(&mut p.run(&[], "true"), 9).stdout, b"prefix\n");
+    p.far.room(5, 7);
+    let old = read(&room);
+    check(p.cmd().args(["add", "studio", "--binary", BIN]), 0);
+    assert_eq!(read(room), old);
+    assert!(p.far.root.join(".local/bin/bock").is_file());
+    assert!(p.far.empty());
+}
+#[test]
+fn cargo_reuses_target() {
+    let p = Pair::new();
+    p.put(
+        "Cargo.toml",
+        "[package]\nname='shop'\nversion='0.1.0'\nedition='2024'\n",
+    );
+    fs::create_dir(p.repo.join("src")).unwrap();
+    let build = || {
+        String::from_utf8(
+            p.call("unset CARGO_TARGET_DIR; cargo build --offline")
+                .stdout,
+        )
+        .unwrap()
+        .contains("Compiling shop")
+    };
+    for value in [1, 2, 1] {
+        p.put(
+            "src/main.rs",
+            &format!("fn main(){{println!(\"{value}\")}}"),
+        );
+        assert!(build());
+        assert!(!build());
+    }
+}
