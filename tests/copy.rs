@@ -493,6 +493,19 @@ fn snapshot_and_turns() {
     assert_eq!(o.stdout, b"before");
 }
 #[test]
+fn clear_blocked_result() {
+    let p = Pair::new();
+    p.call("mkdir cache; echo old >cache/report; ln -s cache out");
+    check(
+        &mut p.run(
+            &["--bring", "out/report"],
+            "test ! -L out; mkdir out; test -f cache/report; echo new >out/report",
+        ),
+        0,
+    );
+    assert_eq!(read(p.repo.join("out/report")), "new\n");
+}
+#[test]
 fn no_stale_bundle() {
     let p = Pair::new();
     p.put(".gitignore", "out\n");

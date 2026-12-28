@@ -193,17 +193,23 @@ impl Plan {
         let obsolete = union.len();
         union.extend_from_slice(&self.list);
         store::save(&path, &union)?;
+        let mut dirty = HashSet::new();
         for (p, _) in &union[..obsolete] {
             if !files::valid(p) {
                 return Err("bad old list".into());
             }
-            files::delete(&root, p, false)?
+            files::delete(&root, p, &mut dirty)?
+        }
+        for parent in dirty {
+            files::walk(&root, parent, None, true)?
+                .ok_or("missing parent")?
+                .sync_all()?
         }
         for (p, k) in &self.list {
             files::apply(&root, p, k, &folder.join("blobs"), self.mask)?
         }
         for path in &self.bring {
-            files::delete(&root, path, true)?;
+            files::clear(&root, path)?;
         }
         let cwd = files::walk(&root, &self.sub, Some(self.mask), true)?.unwrap();
         if let Some(path) = std::env::var_os("BOCK_TEST_PREPARE_GATE") {

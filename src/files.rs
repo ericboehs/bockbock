@@ -342,19 +342,37 @@ fn git(
     }
     Ok(())
 }
+type Stamp = (u64, u64, i64, i64, i64, i64, i64);
+fn stamp(d: &File, p: &str) -> rustix::io::Result<Stamp> {
+    let m = statat(d, split(p).1, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok((
+        m.st_dev as _,
+        m.st_ino as _,
+        m.st_size as _,
+        m.st_mtime as _,
+        m.st_mtime_nsec as _,
+        m.st_ctime as _,
+        m.st_ctime_nsec as _,
+    ))
+}
+#[test]
+fn pinned_stamp() {
+    let root = std::env::temp_dir().join(random().unwrap());
+    fs::create_dir(&root).unwrap();
+    let old = File::open(&root).unwrap();
+    fs::write(root.join("a"), "old").unwrap();
+    let saved = root.with_extension("saved");
+    fs::rename(&root, &saved).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a"), "new").unwrap();
+    assert_ne!(
+        stamp(&old, "src/a").unwrap(),
+        stamp(&File::open(&root).unwrap(), "src/a").unwrap()
+    );
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(saved).unwrap();
+}
 pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
-    let stamp = |p: &str| -> Result<_> {
-        let m = root.join(p).symlink_metadata()?;
-        Ok((
-            m.dev(),
-            m.ino(),
-            m.size(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        ))
-    };
     for attempt in 1..=3 {
         let mut list = vec![];
         let mut seen = HashMap::new();
@@ -364,7 +382,7 @@ pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
             "",
             &mut |d, p| {
                 let read = (|| {
-                    seen.insert(p.to_owned(), stamp(p)?);
+                    seen.insert(p.to_owned(), stamp(d, p)?);
                     snapshot(d, p, &mut list, cache, false)
                 })();
                 match read {
@@ -384,8 +402,8 @@ pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
         git(
             root,
             "",
-            &mut |_, p| {
-                changed |= seen.remove(p) != stamp(p).ok();
+            &mut |d, p| {
+                changed |= seen.remove(p) != stamp(d, p).ok();
                 Ok(())
             },
             true,
@@ -403,27 +421,61 @@ pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
     }
     Err("files keep changing".into())
 }
-pub fn delete(root: &File, path: &str, result: bool) -> Result<()> {
+pub fn clear(root: &File, path: &str) -> Result<()> {
+    let mut d = root.try_clone()?;
+    for part in split(path).0.split('/').filter(|p| !p.is_empty()) {
+        writable(&d)?;
+        if !matches!(kind(&d, part), Ok(FileType::Directory)) {
+            return remove(&d, part);
+        }
+        d = open(&d, part, OFlags::DIRECTORY)?;
+    }
+    writable(&d)?;
+    remove(&d, split(path).1)
+}
+pub fn delete<'a>(
+    root: &File,
+    path: &'a str,
+    dirty: &mut std::collections::HashSet<&'a str>,
+) -> Result<()> {
     let (mut parent, n) = split(path);
     let Some(d) = walk(root, parent, None, true)? else {
         return Ok(());
     };
-    if !result && matches!(kind(&d, n), Ok(FileType::Directory)) {
+    if matches!(kind(&d, n), Ok(FileType::Directory)) {
         return Ok(());
     }
     remove(&d, n)?;
-    d.sync_all()?;
-    while !result && !parent.is_empty() {
+    dirty.insert(parent);
+    while !parent.is_empty() {
         let (up, name) = split(parent);
         let dir = walk(root, up, None, true)?.ok_or("missing parent")?;
         match unlinkat(&dir, name, AtFlags::REMOVEDIR) {
             Err(Errno::NOTEMPTY | Errno::EXIST) => break,
             r => r?,
         }
-        dir.sync_all()?;
+        dirty.remove(parent);
+        dirty.insert(up);
         parent = up;
     }
     Ok(())
+}
+#[test]
+fn sync_once() {
+    let path = std::env::temp_dir().join(random().unwrap());
+    fs::create_dir_all(path.join("src")).unwrap();
+    let d = File::open(&path).unwrap();
+    let mut dirty = std::collections::HashSet::new();
+    for p in ["src/a", "src/b", "src/c"] {
+        fs::write(path.join(p), "").unwrap();
+    }
+    for p in ["src/a", "src/b"] {
+        delete(&d, p, &mut dirty).unwrap();
+    }
+    assert_eq!(dirty, ["src"].into());
+    delete(&d, "src/c", &mut dirty).unwrap();
+    assert_eq!(dirty, [""].into());
+    fs::remove_dir(path).unwrap();
 }
 pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Result<()> {
     let (parent, n) = split(path);
