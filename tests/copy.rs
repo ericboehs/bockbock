@@ -552,6 +552,33 @@ fn completed(p: &Pair) -> String {
         .into()
 }
 #[test]
+fn newer_nested_result() {
+    let p = Pair::new();
+    p.put(".gitignore", "out\n");
+    check(&mut p.run(&["--bring", "out"], "mkdir out"), 0);
+    let id = completed(&p);
+    check(
+        &mut p.run(&["--bring", "out/report"], "echo newer >out/report"),
+        0,
+    );
+    check(p.cmd().args(["wait", &id]), 76);
+    assert_eq!(read(p.repo.join("out/report")), "newer\n");
+}
+#[test]
+fn moved_checkout() {
+    let p = Pair::new();
+    check(&mut p.run(&["--bring", "out"], "echo ok >out"), 0);
+    let id = completed(&p);
+    fs::rename(&p.repo, p.local.root.join("saved")).unwrap();
+    fs::create_dir(&p.repo).unwrap();
+    check(p.cmd().args(["wait", &id]), 76);
+    assert!(!p.repo.join("out").exists());
+    fs::remove_dir(&p.repo).unwrap();
+    symlink(&p.far.root, &p.repo).unwrap();
+    check(p.cmd().args(["wait", &id]), 76);
+    assert!(!p.far.root.join("out").exists());
+}
+#[test]
 fn older_result() {
     let p = Pair::new();
     p.put(".gitignore", "out\n");

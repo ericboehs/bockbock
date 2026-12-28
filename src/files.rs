@@ -543,6 +543,11 @@ pub fn publish(
     let before = map.len();
     map.retain(|p, _| !matches!(p.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound));
     let target = dest.root.join(path);
+    if map.iter().any(|(p, (_, time))| {
+        *time > dest.called && (target.starts_with(p) || p.starts_with(&target))
+    }) {
+        return Err(format!("{path}: newer results already brought").into());
+    }
     let identity = || {
         target
             .symlink_metadata()
@@ -553,12 +558,7 @@ pub fn publish(
         r => {
             let id = r?;
             match map.get(&target) {
-                Some((saved, time)) if *saved == id => {
-                    if *time > dest.called {
-                        return Err(format!("{path}: newer results already brought").into());
-                    }
-                    true
-                }
+                Some((saved, _)) if *saved == id => true,
                 _ => return Err(format!(
                     "{path} exists and wasn't brought by bock; move it away or name another path"
                 )
@@ -589,11 +589,24 @@ pub fn publish(
     }
     Ok(())
 }
+pub fn checkout(path: &Path) -> Result<(File, (u64, u64))> {
+    let d: File = rustix::fs::open(
+        path,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into();
+    let m = d.metadata()?;
+    Ok((d, (m.dev(), m.ino())))
+}
 pub fn install(dest: &Destination, list: &List, cache: &Path) -> Result<()> {
     let s = Store::open()?;
     let roots = &dest.bring;
     let mask = dest.mask;
-    let root = File::open(&dest.root)?;
+    let (root, id) = checkout(&dest.root)?;
+    if id != dest.checkout {
+        return Err("project folder changed".into());
+    }
     for path in roots {
         if !list.iter().any(|(p, _)| p == path) {
             eprintln!("bock: missing result {path:?}");

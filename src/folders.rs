@@ -22,6 +22,7 @@ pub struct Plan {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Destination {
     pub root: PathBuf,
+    pub checkout: (u64, u64),
     pub called: SystemTime,
     pub token: String,
     pub bring: Vec<String>,
@@ -78,6 +79,7 @@ impl Plan {
     ) -> Result<(Self, Destination)> {
         let called = SystemTime::now();
         let root = root()?;
+        let checkout = files::checkout(&root)?.1;
         let cwd = std::env::current_dir()?;
         let sub = cwd
             .strip_prefix(&root)?
@@ -131,6 +133,7 @@ impl Plan {
         plan.check()?;
         let dest = Destination {
             root,
+            checkout,
             bring,
             mask,
             called,
