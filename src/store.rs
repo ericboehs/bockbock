@@ -2,8 +2,9 @@ use crate::{Result, process, queue::*};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
+    fs::TryLockError,
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, TryLockError, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawFd,
