@@ -6,19 +6,34 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
+// Each connected fixture now runs two relays and a supervisor as well as
+// bock. Bound the launch burst so it doesn't consume the 1s login budgets.
+static PAIRS: AtomicUsize = AtomicUsize::new(0);
 struct Pair {
     local: Home,
     far: Home,
 }
+impl Drop for Pair {
+    fn drop(&mut self) {
+        PAIRS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 impl Pair {
     fn new() -> Self {
-        let p = Self {
-            local: Home::new(),
-            far: Home::new(),
-        };
+        let local = Home::new();
+        let far = Home::new();
+        until(|| {
+            PAIRS
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < 8).then_some(n + 1)
+                })
+                .is_ok()
+        });
+        let p = Self { local, far };
         p.far.room(10, 12);
         ssh_peer(&p.far);
         let ssh = p.local.root.join("ssh");
@@ -291,6 +306,7 @@ fn retry_refusal_is_uncertain() {
     until(|| p.far.root.join("count").exists() && p.far.empty());
     assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
     says(&check(out, 76), "room.toml");
+    drop(p);
     let p = Pair::new();
     says(
         &call(p.run("exit 2").env("MODE", "first"), 2),
@@ -604,9 +620,9 @@ fn teardown_stopped_peer() {
 }
 #[test]
 fn late_far_budget() {
+    let p = Pair::new();
     let start = Instant::now();
     for delay in ["0.70", "0.73", "0.80", "0.95"] {
-        let p = Pair::new();
         let o = p
             .cmd(&[
                 "run",
@@ -635,6 +651,7 @@ fn late_far_budget() {
         });
         call(&mut p.cmd(&["wait", id]), 0);
         assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+        fs::remove_file(p.far.root.join("count")).unwrap();
     }
 }
 #[test]
