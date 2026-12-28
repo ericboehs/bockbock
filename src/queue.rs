@@ -144,6 +144,27 @@ mod tests {
         });
     }
     #[test]
+    fn memory_and_exclusivity() {
+        let mut q = Queue::empty();
+        add(&mut q, "studio", Priority::Normal, 2);
+        add(&mut q, "shop", Priority::Normal, 1);
+        q.start(0, 0);
+        let mut room = Room { cpu: 4, mem_gb: 1 };
+        assert_eq!(
+            q.blocked(q.waiting()[0], room).unwrap(),
+            "needs 1 GB, 0 are free"
+        );
+        room.mem_gb = 2;
+        assert!(q.blocked(q.waiting()[0], room).is_none());
+        q.jobs[1].job.alone = true;
+        assert!(q.blocked(q.waiting()[0], room).is_some());
+        q.jobs[1].job.alone = false;
+        q.jobs[0].job.alone = true;
+        assert!(q.blocked(q.waiting()[0], room).is_some());
+        assert_eq!(room.remaining(Room { cpu: 8, mem_gb: 4 }), Room::default());
+    }
+
+    #[test]
     fn turns_and_priority() {
         use Priority::*;
         let mut q = Queue::empty();
@@ -161,7 +182,7 @@ mod tests {
         assert!(q.blocked(line[1], room).is_none());
         add(&mut q, "new", Night, 1);
         add(&mut q, "studio", Now, 1);
-        assert_eq!(q.waiting()[0].priority as u8, Now as u8);
+        assert!(q.waiting()[0].priority == Now);
         assert_eq!(q.waiting().last().unwrap().project, "new");
     }
 }
