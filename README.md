@@ -1,4 +1,4 @@
-<img src="docs/logo.svg" width="120" alt="A white hen">
+<img src="docs/logo.svg" width="120" alt="A white rooster with one eyebrow raised">
 
 # Bock Bock
 

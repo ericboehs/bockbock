@@ -101,6 +101,7 @@ fn running_deaths() {
 #[test]
 fn keeper_death_reserves_room() {
     let h = Home::new();
+    let spawned = Instant::now();
     let mut first = h.spawn(
         "first",
         &["--alone"],
@@ -119,6 +120,7 @@ fn keeper_death_reserves_room() {
         libc::SIGKILL,
     );
     next.end(0);
+    assert!(spawned.elapsed() < Duration::from_secs(45));
     let observed = fs::read_to_string(h.root.join("observed")).unwrap();
     assert!(
         observed.trim().is_empty() || observed.trim().starts_with('Z'),

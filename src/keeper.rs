@@ -73,8 +73,9 @@ impl Task<'_> {
         let mut last = clock();
         let mut cancelled = false;
         loop {
+            let look = self.store.look();
             cancelled |= self.cancelled(&mut lease).unwrap_or(true);
-            match self.store.look() {
+            match look {
                 Ok(mut l) => {
                     last = clock();
                     let i = self.index(&l.q)?;

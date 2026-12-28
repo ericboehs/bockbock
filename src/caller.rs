@@ -97,7 +97,15 @@ fn project(cwd: &Path) -> String {
             .strip_prefix("gitdir: ")
             .and_then(|s| s.rsplit_once("/.git/worktrees/"))
     {
-        return name(Path::new(main));
+        let mut path = std::path::PathBuf::new();
+        for part in root.join(main).components() {
+            if part == std::path::Component::ParentDir {
+                path.pop();
+            } else {
+                path.push(part);
+            }
+        }
+        return name(&path);
     }
     name(root)
 }
@@ -200,17 +208,16 @@ fn follow(task: &Task, pid: i32, lease: File) -> Result<Outcome> {
             }
             dead = Some(clock());
         }
-        if (broken || pending.is_empty()) && result.is_none() {
-            if let Some(when) = dead {
-                let l = store.look()?;
-                if (!l.q.jobs.iter().any(|e| e.job.id == task.job.id)
+        if result.is_none() && (dead.is_some() || pending.is_empty() || broken) {
+            let look = dead.map(|_| store.look()).transpose()?;
+            if let Some(data) = store::read(&dir.join("result.json"))? {
+                result = Some(serde_json::from_slice(&data)?);
+            } else if let (Some(l), Some(when)) = (look, dead)
+                && (!l.q.jobs.iter().any(|e| e.job.id == task.job.id)
                     || clock() - when > task.time.patience + Duration::from_secs(5))
-                    && store::read(&dir.join("result.json"))?.is_none()
-                {
-                    return Ok(Outcome::new(76, "keeper lost"));
-                }
+            {
+                result = Some(Outcome::new(76, "keeper lost"));
             }
-            result = store::read(&dir.join("result.json"))?;
         }
         if p::CANCEL.load(Ordering::Relaxed) && !broken {
             store::file(&dir.join("cancel"))?;
@@ -227,13 +234,7 @@ fn follow(task: &Task, pid: i32, lease: File) -> Result<Outcome> {
                 pending = &buf[..n];
             }
             if !pending.is_empty() {
-                let mut fd = libc::pollfd {
-                    fd: 1,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                // SAFETY: fd describes one writable pollfd.
-                if unsafe { libc::poll(&mut fd, 1, task.time.tick().as_millis() as i32) } > 0 {
+                if p::writable(1, task.time.tick()) {
                     match stdout.write(pending) {
                         Ok(n) if n > 0 => pending = &pending[n..],
                         Err(e)
@@ -254,7 +255,7 @@ fn follow(task: &Task, pid: i32, lease: File) -> Result<Outcome> {
             if dead.is_none() {
                 p::wait(pid, true)?;
             }
-            return Ok(serde_json::from_slice(&data)?);
+            return Ok(data);
         }
         sleep(task.time.tick())
     }

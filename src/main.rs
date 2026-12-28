@@ -75,11 +75,15 @@ fn main() {
         Ok(Some(o)) => o,
         Err(e) => Outcome::new(2, &e.to_string()),
     };
-    let _ = writeln!(
-        io::stderr(),
-        "bock: {} ({})",
-        end.reason.replace(char::is_control, " "),
-        end.code
-    );
+    if !process::CANCEL.load(std::sync::atomic::Ordering::Relaxed)
+        || process::writable(2, Duration::from_millis(100))
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "bock: {} ({})",
+            end.reason.replace(char::is_control, " "),
+            end.code
+        );
+    }
     std::process::exit(end.code.into());
 }
