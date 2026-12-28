@@ -27,6 +27,7 @@ pub fn cancel(s: &Store, id: &str) -> Result<()> {
             return Err("ambiguous job number".into());
         }
     }
+    drop(l);
     writeln!(
         io::stderr(),
         "bock: {} already over",
@@ -94,15 +95,7 @@ pub fn show(s: &Store, json: bool) -> Result<()> {
                 format!("waits {age}: {why}"),
             )
         } else {
-            let row = if held.contains(&j.id) {
-                let group = q
-                    .jobs
-                    .iter()
-                    .find(|e| e.job.id == j.id)
-                    .unwrap()
-                    .guard
-                    .unwrap()
-                    .pid;
+            let row = if let Some(group) = held.get(&j.id) {
                 value["held"] = json!(true);
                 value["group"] = json!(group);
                 (

@@ -157,7 +157,7 @@ pub struct Locked<'a> {
     _lock: File,
     store: &'a Store,
     pub q: Queue,
-    pub held: Vec<String>,
+    pub held: std::collections::BTreeMap<String, i32>,
 }
 impl Store {
     pub fn open() -> Result<Self> {
@@ -271,7 +271,7 @@ impl Store {
             }
         }
         Ok(Locked {
-            held: vec![],
+            held: Default::default(),
             _lock: lock,
             store: self,
             q,
@@ -300,7 +300,7 @@ impl Locked<'_> {
                     return Ok(());
                 }
                 if !process::gone(g.pid) {
-                    self.held.push(e.job.id.clone());
+                    self.held.insert(e.job.id.clone(), g.pid);
                     return Ok(());
                 }
             }
