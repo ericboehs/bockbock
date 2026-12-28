@@ -41,26 +41,27 @@ impl Timing {
 }
 
 fn dispatch() -> Result<Option<Outcome>> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args_os()
+        .skip(1)
+        .map(|s| s.into_string().map_err(|_| "arguments must be UTF-8"))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter();
     let action = args.next().unwrap_or_default();
     let rest: Vec<_> = args.collect();
     let mask = store::mask(0o077);
     match (action.as_str(), rest.as_slice()) {
-        ("--help", []) => writeln!(
-            io::stderr(),
-            "bock: run [--here] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nbock: status [--json]\nbock: cancel ID\nbock: --help | --version"
+        ("--help" | "-h", []) => writeln!(
+            io::stdout(),
+            "run [--here] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json]\ncancel ID\n--help | --version"
         )?,
-        ("--version", []) => writeln!(io::stderr(), "bock: {}", env!("CARGO_PKG_VERSION"))?,
+        ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
         ("status", []) => status::show(&Store::open()?, false)?,
         ("status", [flag]) if flag == "--json" => status::show(&Store::open()?, true)?,
         ("cancel", [id]) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
             status::cancel(&Store::open()?, id)?
         }
         ("run", _) => {
-            let opts = match caller::parse(rest) {
-                Ok(o) => o,
-                Err(e) => return Ok(Some(Outcome::new(2, &e.to_string()))),
-            };
+            let opts = caller::parse(rest)?;
             return Ok(Some(caller::run(opts, mask)?));
         }
         _ => return Ok(Some(Outcome::new(2, "invalid command; try --help"))),
@@ -72,12 +73,12 @@ fn main() {
     let end = match dispatch() {
         Ok(None) => return,
         Ok(Some(o)) => o,
-        Err(e) => Outcome::new(76, &e.to_string()),
+        Err(e) => Outcome::new(2, &e.to_string()),
     };
     let _ = writeln!(
         io::stderr(),
         "bock: {} ({})",
-        end.reason.replace(['\r', '\n'], " "),
+        end.reason.replace(char::is_control, " "),
         end.code
     );
     std::process::exit(end.code.into());
