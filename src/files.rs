@@ -1,0 +1,387 @@
+use crate::{Result, store};
+use rustix::{fs::*, io::Errno};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    process::Command,
+};
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub enum Kind {
+    Data(String, u64, bool),
+    Link(String),
+    Dir,
+}
+pub type List = Vec<(String, Kind)>;
+pub const MAX: usize = 64 * 1024 * 1024;
+pub fn valid(s: &str) -> bool {
+    !s.contains('\0')
+        && s.split('/')
+            .all(|p| !matches!(p, "" | "." | "..") && !p.eq_ignore_ascii_case(".git"))
+}
+pub fn below(path: &str, root: &str) -> bool {
+    Path::new(path).starts_with(root)
+}
+pub fn check(list: &List, roots: Option<&[String]>) -> Result<BTreeMap<String, u64>> {
+    if list.len() > 200000 || serde_json::to_vec(list)?.len() > MAX {
+        return Err("list too large".into());
+    }
+    let mut seen = HashMap::new();
+    let mut blobs = BTreeMap::new();
+    for (path, k) in list {
+        if !valid(path) || roots.is_some_and(|rs| !rs.iter().any(|r| below(path, r))) {
+            return Err(format!("invalid path {path:?}").into());
+        }
+        for part in Path::new(path)
+            .ancestors()
+            .take_while(|p| !p.as_os_str().is_empty())
+        {
+            let p = part.to_str().unwrap();
+            let key = p.to_lowercase();
+            let dir = p != path || *k == Kind::Dir;
+            let (original, is_dir, explicit) = seen.entry(key).or_insert((p, dir, false));
+            if *original != p || *is_dir != dir || (*explicit && p == path) {
+                return Err(format!("conflicting paths {original} and {path}").into());
+            }
+            *explicit |= p == path;
+        }
+        match k {
+            Kind::Data(h, n, _)
+                if h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+            {
+                if blobs.insert(h.clone(), *n).is_some_and(|old| old != *n) {
+                    return Err("inconsistent size".into());
+                }
+            }
+            Kind::Link(t) if !t.is_empty() && !t.contains('\0') => (),
+            Kind::Dir if roots.is_some() => (),
+            _ => return Err("bad entry".into()),
+        }
+    }
+    Ok(blobs)
+}
+pub fn random() -> Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
+}
+pub fn hash(input: &mut impl Read, mut out: impl Write) -> Result<(String, u64)> {
+    let mut h = Sha256::new();
+    let mut buf = [0; 65536];
+    let mut size = 0;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+        size += n as u64;
+    }
+    Ok((format!("{:x}", h.finalize()), size))
+}
+fn kind(d: &File, n: &str) -> rustix::io::Result<FileType> {
+    Ok(FileType::from_raw_mode(
+        statat(d, n, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+    ))
+}
+fn open(d: &File, n: &str, flags: OFlags) -> rustix::io::Result<File> {
+    Ok(openat(
+        d,
+        n,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?
+    .into())
+}
+fn writable(d: &File) -> Result<()> {
+    let bits = d.metadata()?.mode() & 0o777;
+    if bits & 0o700 != 0o700 {
+        fchmod(d, Mode::from_raw_mode((bits | 0o700) as _))?
+    }
+    Ok(())
+}
+fn children(d: &File) -> Result<Vec<String>> {
+    let mut names = vec![];
+    for e in Dir::read_from(d)? {
+        let e = e?;
+        let n = e.file_name().to_str()?;
+        if n != "." && n != ".." {
+            names.push(n.to_owned())
+        }
+    }
+    Ok(names)
+}
+fn remove(d: &File, n: &str) -> Result<()> {
+    let flags = match kind(d, n) {
+        Err(Errno::NOENT) => return Ok(()),
+        Ok(FileType::Directory) => {
+            let sub = open(d, n, OFlags::DIRECTORY)?;
+            writable(&sub)?;
+            for name in children(&sub)? {
+                remove(&sub, &name)?
+            }
+            AtFlags::REMOVEDIR
+        }
+        other => {
+            other?;
+            AtFlags::empty()
+        }
+    };
+    unlinkat(d, n, flags)?;
+    Ok(())
+}
+// Each lookup consumes exactly one component relative to an already pinned directory.
+pub fn walk(root: &File, path: &str, create: bool, repair: bool) -> Result<Option<File>> {
+    let mut d = root.try_clone()?;
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        if repair {
+            writable(&d)?
+        }
+        match kind(&d, part) {
+            Ok(FileType::Directory) => (),
+            Err(Errno::NOENT) if !create => return Ok(None),
+            Ok(_) if !create => return Ok(None),
+            other => {
+                if !matches!(other, Err(Errno::NOENT)) {
+                    other?;
+                    if !repair {
+                        return Err("unsafe result parent".into());
+                    }
+                    remove(&d, part)?
+                }
+                mkdirat(&d, part, Mode::from_raw_mode(0o777))?;
+            }
+        }
+        d = open(&d, part, OFlags::DIRECTORY)?;
+    }
+    if repair {
+        writable(&d)?
+    }
+    Ok(Some(d))
+}
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+fn snapshot(
+    d: &File,
+    path: &str,
+    list: &mut List,
+    cache: Option<&Path>,
+    recursive: bool,
+) -> Result<()> {
+    let n = split(path).1;
+    let k = match kind(d, n) {
+        Err(Errno::NOENT) => return Ok(()),
+        Ok(FileType::Directory) if recursive => Kind::Dir,
+        Ok(FileType::Directory) => return Ok(()),
+        Ok(FileType::Symlink) => Kind::Link(readlinkat(d, n, Vec::new())?.into_string()?),
+        Ok(FileType::RegularFile) => {
+            let mut f = open(d, n, OFlags::RDONLY)?;
+            let before = f.metadata()?;
+            let temp = cache.map(|p| p.join("content"));
+            let (h, size) = if let Some(t) = temp {
+                let mut out = File::create_new(&t)?;
+                let data = hash(&mut f, &mut out)?;
+                fs::rename(t, cache.unwrap().join(&data.0))?;
+                data
+            } else {
+                hash(&mut f, io::sink())?
+            };
+            if size != before.len() || before.modified()? != f.metadata()?.modified()? {
+                return Err("file changed during copy".into());
+            }
+            Kind::Data(h, size, before.mode() & 0o111 != 0)
+        }
+        other => {
+            other?;
+            return Err(format!("unsupported file {path:?}").into());
+        }
+    };
+    if list.len() >= 200000 {
+        return Err("list too large".into());
+    }
+    list.push((path.into(), k.clone()));
+    if k == Kind::Dir {
+        let sub = open(d, n, OFlags::DIRECTORY)?;
+        for child in children(&sub)? {
+            snapshot(&sub, &format!("{path}/{child}"), list, cache, true)?
+        }
+    }
+    Ok(())
+}
+pub fn results(root: &File, roots: &[String], cache: &Path) -> Result<List> {
+    let mut list = vec![];
+    for path in roots {
+        if let Some(d) = walk(root, split(path).0, false, false)? {
+            snapshot(&d, path, &mut list, Some(cache), true)?
+        }
+    }
+    check(&list, Some(roots))?;
+    Ok(list)
+}
+fn git(root: &Path, prefix: &str, list: &mut List, cache: Option<&Path>) -> Result<()> {
+    let base = root.join(prefix);
+    let dir = File::open(&base)?;
+    let output = |args: &[&str]| -> Result<Vec<String>> {
+        let out = Command::new("git")
+            .current_dir(&base)
+            .args(["ls-files", "-z"])
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|b| !b.is_empty())
+            .map(|b| {
+                std::str::from_utf8(b)
+                    .map(String::from)
+                    .map_err(|_| format!("not UTF-8: {:?}", String::from_utf8_lossy(b)).into())
+            })
+            .collect()
+    };
+    let modules: std::collections::HashSet<_> = output(&["--stage"])?
+        .into_iter()
+        .filter(|s| s.starts_with("160000 "))
+        .filter_map(|s| Some(s.split_once('\t')?.1.to_owned()))
+        .collect();
+    for entry in output(&["--cached", "--others", "--exclude-standard"])? {
+        let path = entry.trim_end_matches('/');
+        let full = format!("{prefix}{path}");
+        if !valid(path) {
+            return Err(format!("bad git path {path:?}").into());
+        }
+        if full.to_lowercase().split('/').any(|p| {
+            p.starts_with(".env")
+                || [".pem", ".key", ".p8", ".p12", ".jks", ".keystore"]
+                    .iter()
+                    .any(|s| p.ends_with(s))
+        }) {
+            eprintln!("bock: omitted {full:?}");
+            continue;
+        }
+        let (parent, n) = split(path);
+        let Some(d) = walk(&dir, parent, false, false)? else {
+            continue;
+        };
+        if matches!(kind(&d, n), Ok(FileType::Directory)) {
+            if modules.contains(path) && kind(&open(&d, n, OFlags::DIRECTORY)?, ".git").is_ok() {
+                git(root, &format!("{full}/"), list, cache)?
+            } else if entry.ends_with('/') {
+                eprintln!("bock: omitted nested repository {full:?}")
+            }
+        } else {
+            snapshot(&d, &full, list, cache, false)?
+        }
+    }
+    Ok(())
+}
+pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
+    for _ in 0..3 {
+        let mut list = vec![];
+        match git(root, "", &mut list, cache) {
+            Err(e) if e.to_string() == "file changed during copy" => continue,
+            r => r?,
+        }
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list.dedup();
+        check(&list, None)?;
+        return Ok(list);
+    }
+    Err("files keep changing".into())
+}
+pub fn delete(root: &File, path: &str) -> Result<()> {
+    let (parent, n) = split(path);
+    if let Some(d) = walk(root, parent, false, true)?
+        && !matches!(kind(&d, n), Ok(FileType::Directory))
+    {
+        remove(&d, n)?
+    }
+    Ok(())
+}
+pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Result<()> {
+    let (parent, n) = split(path);
+    let d = walk(root, parent, true, true)?.unwrap();
+    let current = kind(&d, n);
+    match k {
+        Kind::Link(t)
+            if matches!(current, Ok(FileType::Symlink))
+                && readlinkat(&d, n, Vec::new())?.as_bytes() == t.as_bytes() =>
+        {
+            return Ok(());
+        }
+        Kind::Data(h, size, x) if matches!(current, Ok(FileType::RegularFile)) => {
+            if let Ok(mut f) = open(&d, n, OFlags::RDONLY) {
+                let m = f.metadata()?;
+                if m.nlink() == 1
+                    && m.len() == *size
+                    && (m.mode() & 0o111 != 0) == *x
+                    && hash(&mut f, io::sink())?.0 == *h
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Kind::Dir if matches!(current, Ok(FileType::Directory)) => return Ok(()),
+        _ => (),
+    }
+    remove(&d, n)?;
+    match k {
+        Kind::Dir => mkdirat(&d, n, Mode::RWXU)?,
+        Kind::Link(t) => symlinkat(t.as_str(), &d, n)?,
+        Kind::Data(h, size, x) => {
+            let mut out: File = openat(
+                &d,
+                n,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW,
+                Mode::RWXU,
+            )?
+            .into();
+            let mut input = store::required(&cache.join(h))?;
+            if hash(&mut input, &mut out)? != (h.clone(), *size) {
+                return Err("damaged blob".into());
+            }
+            fchmod(
+                &out,
+                Mode::from_raw_mode(((if *x { 0o777 } else { 0o666 }) & !mask) as _),
+            )?;
+        }
+    }
+    Ok(())
+}
+pub fn install(root: &File, roots: &[String], list: &List, cache: &Path, mask: u32) -> Result<()> {
+    for path in roots {
+        if !list.iter().any(|(p, _)| p == path) {
+            eprintln!("bock: missing result {path:?}");
+            continue;
+        }
+        let (parent, n) = split(path);
+        let d = walk(root, parent, true, false)?.unwrap();
+        let tmp = format!(".bock-{}", random()?);
+        mkdirat(&d, tmp.as_str(), Mode::RWXU)?;
+        let stage = open(&d, &tmp, OFlags::DIRECTORY)?;
+        let result = (|| -> Result<()> {
+            for (p, k) in list.iter().filter(|(p, _)| below(p, path)) {
+                apply(&stage, &format!("new{}", &p[path.len()..]), k, cache, mask)?
+            }
+            if matches!(kind(&d, n), Err(Errno::NOENT)) {
+                renameat(&stage, "new", &d, n)?
+            } else {
+                renameat_with(&stage, "new", &d, n, RenameFlags::EXCHANGE)?
+            }
+            Ok(())
+        })();
+        remove(&d, &tmp)?;
+        result?;
+    }
+    Ok(())
+}

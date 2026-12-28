@@ -40,7 +40,7 @@ fn check(path: &Path, meta: fs::Metadata, dir: bool) -> Result<()> {
     };
     Err(format!("{}: {why}", path.display()).into())
 }
-fn directory(path: &Path) -> Result<()> {
+pub fn directory(path: &Path) -> Result<()> {
     check(
         path,
         path.symlink_metadata()
@@ -101,6 +101,9 @@ fn open(path: &Path, create: bool) -> Result<Option<File>> {
     };
     check(path, f.metadata()?, false)?;
     Ok(Some(f))
+}
+pub fn required(path: &Path) -> Result<File> {
+    open(path, false)?.ok_or_else(|| format!("missing {}", path.display()).into())
 }
 pub fn file(path: &Path) -> Result<File> {
     Ok(open(path, true)?.unwrap())

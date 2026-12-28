@@ -1,0 +1,286 @@
+use crate::{
+    Result,
+    files::{self, Kind, List},
+    store::{self, Store},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Plan {
+    pub name: String,
+    pub sub: String,
+    pub bring: Vec<String>,
+    pub list: List,
+    pub mask: u32,
+}
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Destination {
+    pub root: PathBuf,
+    pub bring: Vec<String>,
+    pub mask: u32,
+}
+pub struct Scratch(pub PathBuf);
+impl Scratch {
+    pub fn new(s: &Store) -> Result<Self> {
+        let p = s.0.join(format!("transfer-{}", files::random()?));
+        fs::create_dir(&p)?;
+        Ok(Self(p))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+pub fn root() -> Result<PathBuf> {
+    Ok(std::env::current_dir()?
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+        .ok_or("outside git; use --no-copy")?
+        .to_owned())
+}
+fn valid(n: &str) -> bool {
+    n.rsplit_once('-').is_some_and(|(p, id)| {
+        !p.is_empty()
+            && p.len() <= 40
+            && !p.starts_with('.')
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && store::valid(id)
+    })
+}
+fn directory(p: &Path) -> Result<()> {
+    fs::create_dir_all(p)?;
+    store::directory(p)
+}
+impl Plan {
+    pub fn new(
+        s: &Store,
+        project: &str,
+        bring: &[String],
+        mask: u32,
+        cache: &Path,
+    ) -> Result<(Self, Destination)> {
+        let root = root()?;
+        let cwd = std::env::current_dir()?;
+        let sub = cwd
+            .strip_prefix(&root)?
+            .to_str()
+            .ok_or("not UTF-8")?
+            .to_owned();
+        let bring = bring
+            .iter()
+            .map(|p| {
+                if sub.is_empty() {
+                    p.clone()
+                } else {
+                    format!("{sub}/{p}")
+                }
+            })
+            .collect::<Vec<_>>();
+        let id = {
+            let _lock = s.lock()?;
+            let path = s.0.join("caller-id");
+            if store::read(&path)?.is_none() {
+                store::save(&path, &files::random()?)?
+            }
+            store::read(&path)?.unwrap()
+        };
+        let mut prefix: String = project
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c))
+            .skip_while(|c| *c == '.')
+            .take(40)
+            .collect();
+        if prefix.is_empty() {
+            prefix.push('_')
+        }
+        let key = [id.as_slice(), root.as_os_str().as_encoded_bytes()].concat();
+        let name = format!(
+            "{prefix}-{}",
+            &files::hash(&mut key.as_slice(), std::io::sink())?.0[..8]
+        );
+        let plan = Self {
+            name,
+            sub,
+            bring: bring.clone(),
+            list: files::project(&root, Some(cache))?,
+            mask,
+        };
+        plan.check()?;
+        Ok((plan, Destination { root, bring, mask }))
+    }
+    pub fn check(&self) -> Result<()> {
+        if !valid(&self.name)
+            || (!self.sub.is_empty() && !files::valid(&self.sub))
+            || self.mask > 0o777
+        {
+            return Err("invalid warm folder".into());
+        }
+        files::check(&self.list, None)?;
+        for (i, b) in self.bring.iter().enumerate() {
+            let lower = b.to_lowercase();
+            let overlaps = |p: &str| {
+                files::below(&lower, &p.to_lowercase()) || files::below(&p.to_lowercase(), &lower)
+            };
+            if !files::valid(b)
+                || self.bring[..i].iter().any(|p| overlaps(p))
+                || self.list.iter().any(|(p, _)| overlaps(p))
+            {
+                return Err(format!(
+                    "cannot bring {b:?}; use a separate result path and add it to .gitignore"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+    pub fn folder(&self, s: &Store) -> Result<PathBuf> {
+        let folders = s.0.join("folders");
+        directory(&folders)?;
+        let p = folders.join(&self.name);
+        directory(&p)?;
+        directory(&p.join("blobs"))?;
+        Ok(p)
+    }
+    fn work(&self, s: &Store) -> Result<File> {
+        let path = self.folder(s)?.join("work");
+        directory(&path)?;
+        Ok(File::open(path)?)
+    }
+    pub fn prepare(&self, s: &Store) -> Result<()> {
+        let folder = self.folder(s)?;
+        let path = folder.join("files.json");
+        let root = self.work(s)?;
+        let mut union = previous(&path)?;
+        let names: HashSet<_> = self.list.iter().map(|(p, _)| p).collect();
+        union.retain(|(p, _)| !names.contains(p));
+        let obsolete = union.len();
+        union.extend_from_slice(&self.list);
+        store::save(&path, &union)?;
+        for (p, _) in &union[..obsolete] {
+            if !files::valid(p) {
+                return Err("bad old list".into());
+            }
+            files::delete(&root, p)?
+        }
+        for (p, k) in &self.list {
+            files::apply(&root, p, k, &folder.join("blobs"), self.mask)?
+        }
+        let cwd = files::walk(&root, &self.sub, true, true)?.unwrap();
+        rustix::process::fchdir(cwd)?;
+        store::save(&path, &self.list)
+    }
+    pub fn collect(&self, s: &Store, job: &Path) -> Result<()> {
+        if self.bring.is_empty() {
+            return Ok(());
+        }
+        let cache = job.join("results");
+        fs::create_dir(&cache)?;
+        let list = files::results(&self.work(s)?, &self.bring, &cache)?;
+        store::save(&job.join("results.json"), &list)
+    }
+}
+fn previous(p: &Path) -> Result<List> {
+    store::read(p)?
+        .map(|v| serde_json::from_slice(&v))
+        .transpose()
+        .map(|l| l.unwrap_or_default())
+        .map_err(Into::into)
+}
+fn hashes(list: List) -> HashSet<String> {
+    list.into_iter()
+        .filter_map(|(_, k)| {
+            if let Kind::Data(h, ..) = k {
+                Some(h)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn clean(s: &Store) -> Result<()> {
+    let cfg = s.config()?;
+    let base = s.0.join("folders");
+    store::directory(&base)?;
+    let trash = s.0.join("trash");
+    directory(&trash)?;
+    let mut removed = vec![];
+    let lock = s.lock()?;
+    let mut active = HashMap::<String, HashSet<String>>::new();
+    for e in fs::read_dir(s.0.join("jobs"))? {
+        let e = e?;
+        let p = e.path();
+        if !store::valid(&e.file_name().to_string_lossy())
+            || !e.file_type()?.is_dir()
+            || store::read(&p.join("result.json"))?.is_some()
+        {
+            continue;
+        }
+        if let Some(data) = store::read(&p.join("plan.json"))? {
+            let plan: Plan = serde_json::from_slice(&data)?;
+            active
+                .entry(plan.name)
+                .or_default()
+                .extend(hashes(plan.list))
+        }
+    }
+    let mut idle = vec![];
+    for e in fs::read_dir(&base)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let p = e.path();
+        if !valid(&name) || !e.file_type()?.is_dir() {
+            continue;
+        }
+        store::directory(&p)?;
+        let mut keep = hashes(previous(&p.join("files.json"))?);
+        if let Some(extra) = active.remove(&name) {
+            keep.extend(extra)
+        } else {
+            idle.push((e.metadata()?.modified()?, p.clone()))
+        }
+        let blobs = p.join("blobs");
+        store::directory(&blobs)?;
+        for b in fs::read_dir(blobs)? {
+            let b = b?;
+            let h = b.file_name().to_string_lossy().into_owned();
+            if h.len() == 64 && h.bytes().all(|v| v.is_ascii_hexdigit()) && !keep.contains(&h) {
+                fs::remove_file(b.path())?
+            }
+        }
+    }
+    idle.sort();
+    for (last, p) in idle {
+        let st = rustix::fs::statvfs(&base)?;
+        let free = std::env::var("BOCK_TEST_FREE_GB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(st.f_bavail.saturating_mul(st.f_frsize) / 1_000_000_000);
+        if SystemTime::now()
+            .duration_since(last)
+            .unwrap_or_default()
+            .as_secs()
+            / 86400
+            < cfg.keep_days.unwrap_or(7)
+            && free >= cfg.keep_free_gb.unwrap_or(20)
+        {
+            break;
+        }
+        let dest = trash.join(files::random()?);
+        fs::rename(p, &dest)?;
+        removed.push(dest);
+    }
+    drop(lock);
+    for p in removed {
+        fs::remove_dir_all(p)?
+    }
+    Ok(())
+}
