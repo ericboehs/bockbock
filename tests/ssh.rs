@@ -30,6 +30,7 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+  slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
   version) echo '{"bock":2}'; exit 0;;
   fail) echo 'no route' >&2; exit 255;;
@@ -597,6 +598,56 @@ fn note_failure_preserves_code() {
     says(&o, "command exited");
 }
 #[test]
+fn wait_retries_and_login_timeout() {
+    let p = Pair::new();
+    let o = call(
+        p.cmd(&["run", "--on", "studio", "--for", "1s", "--", "true"])
+            .env("MODE", "slow"),
+        2,
+    );
+    says(&o, "not reached in time, nothing ran");
+    let o = call(&mut p.run("echo $BOCK_JOB"), 0);
+    let id = std::str::from_utf8(&o.stdout).unwrap().trim();
+    let n = p.connections().len();
+    let o = call(
+        p.cmd(&["wait", id])
+            .env("MODE", "fail")
+            .env("BOCK_TEST_LEASE_MS", "1200"),
+        76,
+    );
+    says(&o, "job may still be there");
+    assert!(p.connections().len() > n + 1);
+}
+#[test]
+fn failed_output() {
+    for far in [true, false] {
+        let p = Pair::new();
+        let h = if far { &p.far } else { &p.local };
+        let mut cmd = p.cmd(&["run"]);
+        if far {
+            cmd.args(["--on", "studio"]);
+        }
+        let o = call(cmd.args(["--", "sh", "-c", "echo $BOCK_JOB; exit 3"]), 3);
+        let id = std::str::from_utf8(&o.stdout).unwrap().trim();
+        let note = p.local.state.join(format!("calls/{id}.json"));
+        let mut data: Value = serde_json::from_slice(&fs::read(&note).unwrap()).unwrap();
+        data["offset"] = json!(0);
+        write(&note, &data.to_string());
+        assert!(h.state.join("jobs").join(id).join("result.json").exists());
+        let mut c = p
+            .cmd(&["wait", id])
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(c.stdout.take());
+        let err = check(c.wait_with_output().unwrap(), 76);
+        says(&err, "output failed");
+        says(&err, "command exited (3)");
+        assert_eq!(call(&mut p.cmd(&["wait", id]), 3).stdout, o.stdout);
+    }
+}
+#[test]
 fn uncertain_errors() {
     let p = Pair::new();
     call(
@@ -608,7 +659,7 @@ fn uncertain_errors() {
     p.far.pid("ready");
     let dir = p.dir();
     let id = dir.file_name().unwrap().to_str().unwrap();
-    let stopped = Stopped::new(p.ssh());
+    let stopped = Stopped::new(*p.connections().last().unwrap());
     p.release();
     until(|| dir.join("result.json").exists());
     write(&p.far.state.join("queue.json"), "bad");

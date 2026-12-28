@@ -184,20 +184,32 @@ pub fn far(mask: u32) -> Result<()> {
     Ok(())
 }
 
+fn expired(first: u64, now: u64) -> bool {
+    now.saturating_sub(first) > 12 * 3600
+}
+#[test]
+fn retry_age() {
+    assert!(!expired(20, 20 + 43200));
+    assert!(expired(20, 20 + 43201));
+}
+
 struct Session<'a> {
     req: &'a mut Request,
     time: Timing,
     deadline: Option<Duration>,
-    sent: bool,
+    sent: Option<u64>,
     heard: Duration,
 }
 impl Session<'_> {
     fn stop(&self) -> Option<Outcome> {
         if !p::CANCEL.load(Ordering::Relaxed) && self.deadline.is_some_and(|t| clock() >= t) {
+            if self.sent.is_none() {
+                return Some(Outcome::new(2, "not reached in time, nothing ran"));
+            }
             return Some(Outcome::new(75, "not finished"));
         }
-        if clock() - self.heard >= self.time.lease && self.sent {
-            return Some(Outcome::new(76, "lost connection"));
+        if clock() - self.heard >= self.time.lease && self.sent.is_some() {
+            return Some(Outcome::new(76, "lost connection; job may still be there"));
         }
         None
     }
@@ -230,7 +242,10 @@ impl Session<'_> {
             if !stdout.empty() {
                 match stdout.flush(tick) {
                     Ok(n) => self.req.offset += n as u64,
-                    Err(_) => p::CANCEL.store(true, Ordering::Relaxed),
+                    Err(e) => {
+                        self.req.write_error = Some(e.to_string());
+                        p::CANCEL.store(true, Ordering::Relaxed)
+                    }
                 }
                 last = clock();
                 self.heard = last;
@@ -254,9 +269,26 @@ impl Session<'_> {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
                         Ok(Frame::Bock(1)) => {
+                            let now = crate::store::now();
+                            if self.req.run.is_some() && self.sent.is_some_and(|t| expired(t, now))
+                            {
+                                return Ok(Outcome::new(
+                                    76,
+                                    "the computer may no longer know this job",
+                                ));
+                            }
                             link.send(&self.req)?;
+                            while !link.empty() {
+                                if let Some(end) = self.stop() {
+                                    return Ok(end);
+                                }
+                                if clock() - last >= self.time.silence {
+                                    return Err("silent connection".into());
+                                }
+                                link.flush(tick)?;
+                            }
+                            self.sent.get_or_insert(now);
                             ready = true;
-                            self.sent = true;
                         }
                         Ok(_) => return Err("unsupported protocol".into()),
                         Err(_) => {
@@ -299,36 +331,19 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
     if host.is_empty() || host.starts_with('-') {
         return Err("invalid host".into());
     }
+    let sent = req.run.is_none().then(crate::store::now);
     let mut session = Session {
         req,
         time: Timing::new(),
         deadline,
-        sent: false,
+        sent,
         heard: clock(),
     };
     let mut attempt = 0;
     loop {
         let child = Command::new(env::var_os("BOCK_SSH").unwrap_or_else(|| "ssh".into()))
-            .args([
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-o",
-                "ForwardAgent=no",
-                "-o",
-                "ClearAllForwardings=yes",
-                "-o",
-                "ControlMaster=no",
-                "-o",
-                "ServerAliveInterval=15",
-                "-o",
-                "ServerAliveCountMax=3",
-                "--",
-                host,
-                "exec ~/.local/bin/bock far",
-            ])
+            .args("-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 --".split_whitespace())
+            .args([host,"exec ~/.local/bin/bock far"])
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -345,7 +360,11 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
             }
             Err(e) => Err(e.into()),
         };
-        if result.is_ok() || !session.sent || session.req.status.is_some() || session.req.cancel {
+        if result.is_ok()
+            || session.sent.is_none()
+            || session.req.status.is_some()
+            || session.req.cancel
+        {
             return result;
         }
         let delay = session.time.retry * [1, 2, 4, 10][attempt];

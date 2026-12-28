@@ -151,6 +151,8 @@ pub struct Request {
     pub cancel: bool,
     #[serde(default)]
     pub long: bool,
+    #[serde(skip)]
+    pub write_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -268,6 +270,17 @@ fn invoke(
     };
     if !req.cancel {
         call.offset = req.offset;
+        if let Some(e) = req.write_error
+            && end.reason == "command exited"
+        {
+            end = Outcome::new(
+                76,
+                &format!(
+                    "{}: output failed: {e}; command exited ({})",
+                    req.id, end.code
+                ),
+            );
+        }
         if let Err(e) = s.lock().and_then(|_lock| store::save(&path, &call)) {
             let _ = std::io::Write::write_fmt(
                 &mut io::stderr(),
@@ -465,8 +478,10 @@ fn follow(
                 match store::file(&dir.join("alive"))?.try_lock() {
                     Ok(()) => {
                         if !l.q.jobs.iter().any(|e| e.job.id == r.id)
-                            || clock() - *dead.get_or_insert_with(clock)
-                                > time.patience + Duration::from_secs(5)
+                            || clock()
+                                > *dead.get_or_insert_with(clock)
+                                    + time.patience
+                                    + Duration::from_secs(5)
                         {
                             result = Some(Outcome::new(76, "keeper lost"));
                         }
@@ -526,7 +541,10 @@ fn follow(
         match link.flush(time.tick()) {
             Ok(n) => r.offset += n as u64,
             Err(e) if link.far() => return Err(e),
-            Err(_) => p::CANCEL.store(true, Ordering::Relaxed),
+            Err(e) => {
+                r.write_error = Some(e.to_string());
+                p::CANCEL.store(true, Ordering::Relaxed)
+            }
         }
     }
 }
