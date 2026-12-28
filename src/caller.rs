@@ -377,6 +377,7 @@ pub fn serve(
                     priority: o.priority,
                     alone: o.alone,
                     since: store::now(),
+                    warm: None,
                 };
                 if !exists {
                     fs::create_dir(&dir)?;
@@ -391,7 +392,7 @@ pub fn serve(
                     task = Some(Task {
                         store,
                         job,
-                        args: o.args,
+                        args: store.config()?.front.into_iter().chain(o.args).collect(),
                         env: o.env,
                         limit: o.limit,
                         time: Timing::new(),

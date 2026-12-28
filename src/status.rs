@@ -62,7 +62,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             format!("{}m {}s", seconds / 60, seconds % 60)
         };
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
-            let why = if i == 0 {
+            let why = if i == 0 || q.busy(j) {
                 q.blocked(j, room).unwrap_or_else(|| "ready".into())
             } else {
                 format!("waits for {}: {}", line[0].project, line[0].what)
@@ -72,7 +72,11 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             value["why"] = json!(why);
             waiting.push(value);
             (
-                if i == 0 { "NEXT" } else { "WAITS" },
+                if i == 0 && !q.busy(j) {
+                    "NEXT"
+                } else {
+                    "WAITS"
+                },
                 format!("waits {age}: {why}"),
             )
         } else {

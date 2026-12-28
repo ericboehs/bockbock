@@ -152,6 +152,16 @@ impl Outcome {
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    cpu: Option<u64>,
+    mem_gb: Option<u64>,
+    #[serde(default)]
+    pub front: Vec<String>,
+    pub keep_days: Option<u64>,
+    pub keep_free_gb: Option<u64>,
+}
 pub struct Store(pub PathBuf, pub String);
 pub struct Locked<'a> {
     _lock: File,
@@ -253,7 +263,7 @@ impl Store {
         }
         Ok(())
     }
-    pub fn room(&self) -> Result<Room> {
+    pub fn config(&self) -> Result<Config> {
         let path = self.0.join("room.toml");
         if let Some(bytes) = read(&path)? {
             return toml::from_str(
@@ -261,10 +271,14 @@ impl Store {
             )
             .map_err(|e| format!("{}: {e}", path.display()).into());
         }
+        Ok(Config::default())
+    }
+    pub fn room(&self) -> Result<Room> {
+        let c = self.config()?;
         let r = process::capacity();
         Ok(Room {
-            cpu: (r.cpu * 3 / 4).max(1),
-            mem_gb: (r.mem_gb * 3 / 4).max(1),
+            cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
+            mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
         })
     }
     pub fn lock(&self) -> Result<Locked<'_>> {
