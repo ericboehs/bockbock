@@ -27,7 +27,10 @@ pub struct Destination {
     pub bring: Vec<String>,
     pub mask: u32,
 }
-pub struct Scratch(pub PathBuf, File);
+pub struct Scratch {
+    pub path: PathBuf,
+    _pin: File,
+}
 impl Scratch {
     pub fn new(s: &Store) -> Result<Self> {
         let p = s.0.join(format!("transfer-{}", files::random()?));
@@ -35,13 +38,12 @@ impl Scratch {
         fs::create_dir(&p)?;
         let pin = store::file(&p.join("pin"))?;
         pin.try_lock()?;
-        Ok(Self(p, pin))
+        Ok(Self { path: p, _pin: pin })
     }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _pin = &self.1;
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 pub fn root() -> Result<PathBuf> {
@@ -57,8 +59,7 @@ fn valid(n: &str) -> bool {
             && !p.is_empty()
             && p.len() <= 40
             && !p.starts_with('.')
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             && store::valid(id)
     })
 }
@@ -77,24 +78,11 @@ impl Plan {
         let called = SystemTime::now();
         let root = root()?;
         let cwd = std::env::current_dir()?;
-        let sub = cwd
-            .strip_prefix(&root)?
-            .to_str()
-            .ok_or("not UTF-8")?
-            .to_owned();
-        let prefix = if sub.is_empty() {
-            String::new()
-        } else {
-            format!("{sub}/")
-        };
+        let sub = cwd.strip_prefix(&root)?.to_str().ok_or("not UTF-8")?.to_owned();
+        let prefix = if sub.is_empty() { String::new() } else { format!("{sub}/") };
         let bring: Vec<_> = bring
             .iter()
-            .map(|p| {
-                format!(
-                    "{prefix}{}",
-                    p.trim_start_matches("./").trim_end_matches('/')
-                )
-            })
+            .map(|p| format!("{prefix}{}", p.trim_start_matches("./").trim_end_matches('/')))
             .collect();
         let id = {
             let _lock = s.lock()?;
@@ -127,13 +115,7 @@ impl Plan {
             mask,
         };
         plan.check()?;
-        let dest = Destination {
-            root,
-            bring,
-            mask,
-            called,
-            token: files::random()?,
-        };
+        let dest = Destination { root, bring, mask, called, token: files::random()? };
         for path in &dest.bring {
             if let Some((parent, _)) = path.rsplit_once('/') {
                 files::walk(&File::open(&dest.root)?, parent, None, false)?;
@@ -230,13 +212,7 @@ fn previous(p: &Path) -> Result<List> {
 }
 fn hashes(list: List) -> HashSet<String> {
     list.into_iter()
-        .filter_map(|(_, k)| {
-            if let Kind::Data(h, ..) = k {
-                Some(h)
-            } else {
-                None
-            }
-        })
+        .filter_map(|(_, k)| if let Kind::Data(h, ..) = k { Some(h) } else { None })
         .collect()
 }
 
@@ -246,7 +222,15 @@ pub fn clean(s: &Store) -> Result<()> {
     directory(&base)?;
     let trash = s.0.join("trash");
     directory(&trash)?;
-    while retire(s, &base, &trash, &cfg)?.is_some() {}
+    empty_trash(s)?;
+    while let Some(p) = retire(s, &base, &trash, &cfg)? {
+        files::remove(&File::open(&trash)?, p.file_name().unwrap())?;
+    }
+    Ok(())
+}
+pub fn empty_trash(s: &Store) -> Result<()> {
+    let trash = s.0.join("trash");
+    store::directory(&trash)?;
     let d = File::open(&trash)?;
     for entry in fs::read_dir(trash)? {
         let name = entry?.file_name();
@@ -268,10 +252,7 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
         }
         if let Some(data) = store::read(&p.join("plan.json"))? {
             let plan: Plan = serde_json::from_slice(&data)?;
-            active
-                .entry(plan.name)
-                .or_default()
-                .extend(hashes(plan.list))
+            active.entry(plan.name).or_default().extend(hashes(plan.list))
         }
     }
     let mut idle = vec![];
@@ -308,11 +289,7 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(st.f_bavail.saturating_mul(st.f_frsize) / 1_000_000_000);
-        if SystemTime::now()
-            .duration_since(last)
-            .unwrap_or_default()
-            .as_secs()
-            / 86400
+        if SystemTime::now().duration_since(last).unwrap_or_default().as_secs() / 86400
             < cfg.keep_days.unwrap_or(7)
             && free >= cfg.keep_free_gb.unwrap_or(20)
         {

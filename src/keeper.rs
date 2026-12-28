@@ -40,24 +40,20 @@ impl Task<'_> {
             lease.seen = clock();
             lease.last = current;
         }
-        let ttl = if meta.len() == 0 {
-            self.time.lease
+        let ttl = if meta.len() == 0 { self.time.lease } else { self.time.extended };
+        Ok(if p::CANCEL.load(Ordering::Relaxed) || dir.join("cancel").try_exists()? {
+            Some("cancelled")
         } else {
-            self.time.extended
-        };
-        Ok(
-            if p::CANCEL.load(Ordering::Relaxed) || dir.join("cancel").try_exists()? {
-                Some("cancelled")
-            } else {
-                (clock() - lease.seen >= ttl).then_some("caller gone")
-            },
-        )
+            (clock() - lease.seen >= ttl).then_some("caller gone")
+        })
     }
 
     pub fn keep(&self) -> Result<()> {
         let result = self.run();
         if self.plan.is_some() {
             let _ = crate::folders::clean(self.store);
+        } else {
+            let _ = crate::folders::empty_trash(self.store);
         }
         result
     }
@@ -71,10 +67,7 @@ impl Task<'_> {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
             other => other?,
         }
-        let mut lease = Lease {
-            last: None,
-            seen: clock(),
-        };
+        let mut lease = Lease { last: None, seen: clock() };
         {
             let q = &mut l.q;
             if self.index(q).is_ok() || store::read(&dir.join("result.json"))?.is_some() {
@@ -148,10 +141,7 @@ impl Task<'_> {
     }
 
     fn index(&self, q: &Queue) -> Result<usize> {
-        Ok(q.jobs
-            .iter()
-            .position(|e| e.job.id == self.job.id)
-            .ok_or("missing job")?)
+        Ok(q.jobs.iter().position(|e| e.job.id == self.job.id).ok_or("missing job")?)
     }
 
     fn supervise(&self, lease: &mut Lease) -> Result<Outcome> {

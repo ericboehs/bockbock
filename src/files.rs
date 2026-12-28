@@ -26,8 +26,7 @@ pub const MAX: usize = 64 * 1024 * 1024;
 pub fn valid(s: &str) -> bool {
     s.len() <= 4096
         && !s.contains('\0')
-        && s.split('/')
-            .all(|p| !matches!(p, "" | "." | "..") && !p.eq_ignore_ascii_case(".git"))
+        && s.split('/').all(|p| !matches!(p, "" | "." | "..") && !p.eq_ignore_ascii_case(".git"))
 }
 pub fn below(path: &str, root: &str) -> bool {
     Path::new(path).starts_with(root)
@@ -42,10 +41,7 @@ pub fn check(list: &List, roots: Option<&[String]>) -> Result<BTreeMap<String, u
         if !valid(path) || roots.is_some_and(|rs| !rs.iter().any(|r| below(path, r))) {
             return Err(format!("invalid path {path:?}").into());
         }
-        for part in Path::new(path)
-            .ancestors()
-            .take_while(|p| !p.as_os_str().is_empty())
-        {
+        for part in Path::new(path).ancestors().take_while(|p| !p.as_os_str().is_empty()) {
             let p = part.to_str().unwrap();
             let key = p.to_lowercase();
             let dir = p != path || *k == Kind::Dir;
@@ -58,8 +54,7 @@ pub fn check(list: &List, roots: Option<&[String]>) -> Result<BTreeMap<String, u
         match k {
             Kind::Data(h, n, _)
                 if h.len() == 64
-                    && h.bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+                    && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
             {
                 if blobs.insert(h.clone(), *n).is_some_and(|old| old != *n) {
                     return Err("inconsistent size".into());
@@ -93,18 +88,12 @@ pub fn hash(input: &mut impl Read, mut out: impl Write) -> Result<(String, u64)>
     Ok((format!("{:x}", h.finalize()), size))
 }
 fn kind(d: &File, n: impl rustix::path::Arg) -> rustix::io::Result<FileType> {
-    Ok(FileType::from_raw_mode(
-        statat(d, n, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
-    ))
+    Ok(FileType::from_raw_mode(statat(d, n, AtFlags::SYMLINK_NOFOLLOW)?.st_mode))
 }
 fn open(d: &File, n: impl rustix::path::Arg, flags: OFlags) -> Result<File> {
-    let f: File = openat(
-        d,
-        n,
-        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?
-    .into();
+    let f: File =
+        openat(d, n, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())?
+            .into();
     if flags.contains(OFlags::DIRECTORY) {
         same_device(d.metadata()?.dev(), f.metadata()?.dev())?;
     }
@@ -191,10 +180,7 @@ pub fn walk(root: &File, path: &str, mask: Option<u32>, repair: bool) -> Result<
 }
 fn mkdir(d: &File, n: &str, mask: u32) -> Result<()> {
     mkdirat(d, n, Mode::RWXU)?;
-    fchmod(
-        open(d, n, OFlags::DIRECTORY)?,
-        Mode::from_raw_mode((0o777 & !mask) as _),
-    )?;
+    fchmod(open(d, n, OFlags::DIRECTORY)?, Mode::from_raw_mode((0o777 & !mask) as _))?;
     Ok(())
 }
 fn split(path: &str) -> (&str, &str) {
@@ -244,13 +230,7 @@ fn snapshot(
     if k == Kind::Dir {
         let sub = open(d, n, OFlags::DIRECTORY)?;
         for child in children(&sub)? {
-            snapshot(
-                &sub,
-                &format!("{path}/{}", child.to_str()?),
-                list,
-                cache,
-                true,
-            )?
+            snapshot(&sub, &format!("{path}/{}", child.to_str()?), list, cache, true)?
         }
     }
     Ok(())
@@ -280,11 +260,7 @@ fn git(
                 cmd.env_remove(key);
             }
         }
-        let out = cmd
-            .current_dir(&base)
-            .args(["ls-files", "-z"])
-            .args(args)
-            .output()?;
+        let out = cmd.current_dir(&base).args(["ls-files", "-z"]).args(args).output()?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
         }
@@ -336,10 +312,8 @@ fn git(
             } else if !quiet && entry.ends_with('/') {
                 eprintln!("bock: omitted nested repository {full:?}")
             }
-        } else {
-            if kind(&d, n) != Err(Errno::NOENT) {
-                visit(&d, &full)?
-            }
+        } else if kind(&d, n) != Err(Errno::NOENT) {
+            visit(&d, &full)?
         }
     }
     Ok(())
@@ -347,40 +321,34 @@ fn git(
 pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
     let stamp = |p: &str| -> Result<_> {
         let m = root.join(p).symlink_metadata()?;
-        Ok((
-            m.dev(),
-            m.ino(),
-            m.size(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        ))
+        Ok((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
     };
     for attempt in 1..=3 {
         let mut list = vec![];
         let mut seen = HashMap::new();
-        let scan = git(
+        let mut changed = false;
+        git(
             root,
             "",
             &mut |d, p| {
-                seen.insert(p.to_owned(), stamp(p)?);
-                snapshot(d, p, &mut list, cache, false)
+                let read = (|| {
+                    seen.insert(p.to_owned(), stamp(p)?);
+                    snapshot(d, p, &mut list, cache, false)
+                })();
+                match read {
+                    Err(e)
+                        if e.downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                            || e.downcast_ref() == Some(&Errno::NOENT) =>
+                    {
+                        changed = true;
+                        Ok(())
+                    }
+                    other => other,
+                }
             },
             attempt > 1,
-        );
-        if let Err(e) = scan {
-            if attempt < 3
-                && (e
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-                    || e.downcast_ref() == Some(&Errno::NOENT))
-            {
-                continue;
-            }
-            return Err(e);
-        }
-        let mut changed = false;
+        )?;
         git(
             root,
             "",
@@ -468,10 +436,7 @@ pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Resu
             if hash(&mut input, &mut out)? != (h.clone(), *size) {
                 return Err("damaged blob".into());
             }
-            fchmod(
-                &out,
-                Mode::from_raw_mode(((if *x { 0o777 } else { 0o666 }) & !mask) as _),
-            )?;
+            fchmod(&out, Mode::from_raw_mode(((if *x { 0o777 } else { 0o666 }) & !mask) as _))?;
         }
     }
     Ok(())
@@ -491,11 +456,7 @@ pub fn publish(
     let before = map.len();
     map.retain(|p, _| !matches!(p.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound));
     let target = dest.root.join(path);
-    let identity = || {
-        target
-            .symlink_metadata()
-            .map(|m| (m.dev(), m.ino(), m.created().ok()))
-    };
+    let identity = || target.symlink_metadata().map(|m| (m.dev(), m.ino(), m.created().ok()));
     let exists = match identity() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         r => {

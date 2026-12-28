@@ -47,11 +47,7 @@ pub struct Link {
 }
 impl Link {
     pub fn stdio(far: bool) -> Result<Self> {
-        let input = if far {
-            Some(io::stdin().as_fd().try_clone_to_owned()?.into())
-        } else {
-            None
-        };
+        let input = if far { Some(io::stdin().as_fd().try_clone_to_owned()?.into()) } else { None };
         let output = io::stdout().as_fd().try_clone_to_owned()?;
         Ok(Self::new(input, output.into()))
     }
@@ -123,10 +119,8 @@ impl Link {
         }
     }
     fn line(&mut self, max: usize) -> Result<Option<Vec<u8>>> {
-        if let Some(n) = self.incoming[self.scanned..]
-            .iter()
-            .position(|b| *b == b'\n')
-            .map(|n| n + self.scanned)
+        if let Some(n) =
+            self.incoming[self.scanned..].iter().position(|b| *b == b'\n').map(|n| n + self.scanned)
             && n <= max
         {
             self.scanned = 0;
@@ -204,11 +198,7 @@ impl Link {
             let result = (|| -> Result<()> {
                 while left > 0 || !self.empty() {
                     if clock() - last > time.silence
-                        || if cancelled() {
-                            send
-                        } else {
-                            deadline.is_some_and(|d| clock() >= d)
-                        }
+                        || if cancelled() { send } else { deadline.is_some_and(|d| clock() >= d) }
                     {
                         self.interrupted = true;
                         return Err("copy interrupted".into());
@@ -220,18 +210,12 @@ impl Link {
                             self.append(&buf[..n]);
                             left -= n as u64;
                         }
-                        if self
-                            .flush(time.tick())
-                            .inspect_err(|_| self.interrupted = true)?
-                            > 0
-                        {
+                        if self.flush(time.tick()).inspect_err(|_| self.interrupted = true)? > 0 {
                             last = clock()
                         }
                     } else {
                         if self.incoming.is_empty()
-                            && !self
-                                .read(time.tick())
-                                .inspect_err(|_| self.interrupted = true)?
+                            && !self.read(time.tick()).inspect_err(|_| self.interrupted = true)?
                         {
                             continue;
                         }
@@ -276,21 +260,14 @@ pub fn far(mask: u32) -> Result<()> {
             break serde_json::from_slice(&line).map_err(|_| "invalid request")?;
         }
     };
-    let error = if req.status.is_some() || req.cancel {
-        2
-    } else {
-        76
-    };
+    let error = if req.status.is_some() || req.cancel { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
         let store = Store::open()?;
         if let Some(json) = req.status {
             let mut data = vec![];
             status::show(&store, json, &mut data)?;
             link.send(Frame::Status(
-                String::from_utf8(data)?
-                    .lines()
-                    .map(str::to_owned)
-                    .collect(),
+                String::from_utf8(data)?.lines().map(str::to_owned).collect(),
             ))?;
             return Ok(Outcome::new(0, "status"));
         }
@@ -320,10 +297,7 @@ pub fn far(mask: u32) -> Result<()> {
                 )?;
                 let blobs = files::check(&list, Some(&plan.bring))?;
                 link.send(Frame::Results(list))?;
-                if link
-                    .contents(&dir.join("results"), &blobs, true, None)
-                    .is_err()
-                {
+                if link.contents(&dir.join("results"), &blobs, true, None).is_err() {
                     std::process::exit(76)
                 }
             }
@@ -446,12 +420,14 @@ impl Session<'_> {
                     match serde_json::from_slice::<Frame>(&line) {
                         Ok(Frame::Bock(3)) => link.send(&self.req)?,
                         Ok(_) => {
-                            return Err(format!("unsupported protocol; run bock add {host}").into());
+                            return Ok(Outcome::new(
+                                if self.sent.is_some() { 76 } else { 2 },
+                                &format!("unsupported protocol; run bock add {host}"),
+                            ));
                         }
                         Err(_) => {
-                            banner = banner
-                                .checked_sub(line.len())
-                                .ok_or("login banner too long")?
+                            banner =
+                                banner.checked_sub(line.len()).ok_or("login banner too long")?
                         }
                     }
                     continue;
@@ -464,7 +440,7 @@ impl Session<'_> {
                             return Ok(Outcome::new(2, "invalid content request"));
                         }
                         if let Err(e) = link.contents(
-                            &self.req.scratch.as_ref().unwrap().0,
+                            &self.req.scratch.as_ref().unwrap().path,
                             &missing,
                             true,
                             self.deadline,
@@ -503,7 +479,7 @@ impl Session<'_> {
                             Ok(b) => b,
                             Err(e) => return Ok(Outcome::new(76, &e.to_string())),
                         };
-                        let cache = &self.req.scratch.as_ref().unwrap().0;
+                        let cache = &self.req.scratch.as_ref().unwrap().path;
                         if let Err(e) = link.contents(cache, &blobs, false, self.deadline) {
                             if link.interrupted {
                                 return Err(e);
@@ -531,7 +507,7 @@ impl Session<'_> {
                             && let Err(e) = files::install(
                                 self.req.dest.as_ref().unwrap(),
                                 &list,
-                                &self.req.scratch.as_ref().unwrap().0,
+                                &self.req.scratch.as_ref().unwrap().path,
                             )
                         {
                             end.delivery = Some(format!("cannot bring results: {e}"));
@@ -604,18 +580,7 @@ mv -f "$t" bock"#,
     let exe = env::current_exe()?;
     let probe = Command::new(&exe)
         .args(["run", "--on", host, "--no-copy", "--for", "1s"])
-        .args([
-            "--cpu",
-            "1",
-            "--mem",
-            "1",
-            "--now",
-            "--project",
-            "bock",
-            "--",
-            "sleep",
-            "2",
-        ])
+        .args(["--cpu", "1", "--mem", "1", "--now", "--project", "bock", "--", "sleep", "2"])
         .output()?;
     let log = String::from_utf8_lossy(&probe.stderr);
     let id = log
@@ -676,10 +641,7 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
                 return Ok(end);
             }
             if p::CANCEL.load(Ordering::Relaxed) {
-                return Ok(Outcome::new(
-                    76,
-                    "disconnected; job will stop when lease expires",
-                ));
+                return Ok(Outcome::new(76, "disconnected; job will stop when lease expires"));
             }
             sleep(session.time.tick().min(until.saturating_sub(clock())))
         }

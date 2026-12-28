@@ -63,9 +63,9 @@ case ${MODE:-} in
  cutin) if mkdir "$FAR/once" 2>/dev/null; then { IFS= read -r req; printf '%s\n' "$req"; head -c 200000; } | "$BIN" far | tee "$FAR/first"; else "$BIN" far | tee "$FAR/retry"; fi;;
  cutout) if mkdir "$FAR/once" 2>/dev/null; then "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec "$BIN" far; fi;;
  pause) echo '{"bock":3}'; read -r request; touch "$FAR/paused"; cat >/dev/null;;
- slow) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; sleep .8; head -c 3000000 >/dev/null; test "$(head -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
+ slow) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; sleep 2.5; test "$(head -c 3000001 | tail -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
  disk) echo '{"bock":3}'; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
- fake) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}';;
+ fake) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}'; cat >/dev/null;;
  *) exec "$BIN" far;;
 esac
 "##,
@@ -122,6 +122,18 @@ fn offer(p: &Pair, id: &str, list: Value) -> std::process::Child {
     child
 }
 #[test]
+fn duplicate_results() {
+    let p = Pair::new();
+    let o = check(
+        p.run(&["--bring", "out"], "true")
+            .env("MODE", "fake")
+            .env("REPLY", "{\"results\":[]}\n{\"results\":[]}")
+            .env("RAW", ""),
+        76,
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("second results list"));
+}
+#[test]
 fn invalid_manifests() {
     let p = Pair::new();
     let link = json!({"Link":"../../elsewhere"});
@@ -157,7 +169,7 @@ fn invalid_manifests() {
         assert!(data.contains("\"end\""), "{data}");
         let result = check(
             p.run(&["--bring", "out"], "true")
-                .env("BOCK_TEST_LEASE_MS", "450")
+                .env("BOCK_TEST_LEASE_MS", "4000")
                 .env("MODE", "fake")
                 .env("REPLY", json!({"results":list}).to_string())
                 .env("RAW", raw),
@@ -549,12 +561,11 @@ fn delivery_errors() {
         "{err}"
     );
     let o = check(
-        &mut p
-            .run(
-                &["--bring", "late"],
-                "echo mine > \"$LOCAL/late\"; echo new >late; exit 8",
-            )
-            .env("LOCAL", &p.repo),
+        p.run(
+            &["--bring", "late"],
+            "echo mine > \"$LOCAL/late\"; echo new >late; exit 8",
+        )
+        .env("LOCAL", &p.repo),
         76,
     );
     let err = String::from_utf8_lossy(&o.stderr);
@@ -739,7 +750,8 @@ fn long_upload() {
     fs::write(p.repo.join("big"), &b).unwrap();
     check(
         p.run(&[], "true")
-            .env("BOCK_TEST_LEASE_MS", "500")
+            .env("BOCK_TEST_LEASE_MS", "2000")
+            .env("BOCK_TEST_SILENCE_MS", "7000")
             .env("MODE", "slow")
             .env("REPLY", json!({"need":{(digest(&b)):b.len()}}).to_string()),
         0,

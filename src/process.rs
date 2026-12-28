@@ -16,11 +16,8 @@ pub fn signals(reset: bool) {
     // SAFETY: the handler only stores to a lock-free atomic.
     unsafe {
         for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            let handler = if reset {
-                libc::SIG_DFL
-            } else {
-                cancel as *const () as libc::sighandler_t
-            };
+            let handler =
+                if reset { libc::SIG_DFL } else { cancel as *const () as libc::sighandler_t };
             if libc::signal(s, handler) == libc::SIG_IGN && !reset {
                 libc::signal(s, libc::SIG_IGN);
             }
@@ -35,11 +32,7 @@ pub fn writable(fd: i32, timeout: Duration) -> bool {
     ready(fd, libc::POLLOUT, timeout)
 }
 pub fn ready(fd: i32, events: i16, timeout: Duration) -> bool {
-    let mut poll = libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
+    let mut poll = libc::pollfd { fd, events, revents: 0 };
     // SAFETY: poll points to one writable pollfd. ERR/HUP also wake a blocked caller.
     unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) > 0 }
 }
@@ -69,10 +62,7 @@ pub fn detach() -> io::Result<()> {
             libc::close(fd);
         }
     }
-    let null = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/null")?;
+    let null = fs::OpenOptions::new().read(true).write(true).open("/dev/null")?;
     // SAFETY: null stays open across all three duplications.
     unsafe {
         if libc::setsid() < 0
@@ -118,9 +108,7 @@ pub fn wait(pid: i32, block: bool) -> io::Result<Option<u8>> {
 }
 
 pub fn code(status: ExitStatus) -> u8 {
-    status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap()) as u8
+    status.code().unwrap_or_else(|| 128 + status.signal().unwrap()) as u8
 }
 
 pub fn clock() -> Duration {
@@ -128,10 +116,7 @@ pub fn clock() -> Duration {
     let clock = libc::CLOCK_UPTIME_RAW;
     #[cfg(target_os = "linux")]
     let clock = libc::CLOCK_MONOTONIC;
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: t points to a writable timespec.
     assert_eq!(unsafe { libc::clock_gettime(clock, &mut t) }, 0);
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
@@ -163,10 +148,7 @@ fn memory() -> u64 {
 pub fn capacity() -> Room {
     // SAFETY: sysconf takes an integer selector.
     let cpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u64;
-    Room {
-        cpu,
-        mem_gb: (memory() >> 30).max(1),
-    }
+    Room { cpu, mem_gb: (memory() >> 30).max(1) }
 }
 
 #[cfg(target_os = "linux")]
@@ -179,26 +161,15 @@ fn info(pid: i32) -> io::Result<Option<(i32, u64)>> {
 fn zombie_with_worker_is_live() {
     for n in [1, 2] {
         let stat = format!("1 (test) Z 1 8 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {n} 0 42");
-        assert_eq!(
-            parse_stat(stat.as_bytes()).unwrap(),
-            (n == 2).then_some((8, 42))
-        );
+        assert_eq!(parse_stat(stat.as_bytes()).unwrap(), (n == 2).then_some((8, 42)));
     }
 }
 #[cfg(target_os = "linux")]
 fn parse_stat(stat: &[u8]) -> io::Result<Option<(i32, u64)>> {
     let tail = stat.rsplit(|&b| b == b')').next().unwrap();
-    let fields: Vec<_> = std::str::from_utf8(tail)
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect();
+    let fields: Vec<_> = std::str::from_utf8(tail).unwrap_or_default().split_whitespace().collect();
     let bad = || io::Error::other("bad process stat");
-    let number = |i: usize| {
-        fields
-            .get(i)
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(bad)
-    };
+    let number = |i: usize| fields.get(i).and_then(|s| s.parse::<u64>().ok()).ok_or_else(bad);
     let start = number(19)?;
     Ok((fields[0] != "Z" || number(17)? > 1).then_some((number(2)? as i32, start)))
 }
@@ -209,22 +180,15 @@ fn info(pid: i32) -> io::Result<Option<(i32, u64)>> {
     let size = size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: read the structure only when libproc filled the entire buffer.
     let p = unsafe {
-        if libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            data.as_mut_ptr().cast(),
-            size,
-        ) != size
+        if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, data.as_mut_ptr().cast(), size)
+            != size
         {
             return Err(io::Error::last_os_error());
         }
         data.assume_init()
     };
-    Ok((p.pbi_status != libc::SZOMB).then_some((
-        p.pbi_pgid as i32,
-        p.pbi_start_tvsec * 1_000_000 + p.pbi_start_tvusec,
-    )))
+    Ok((p.pbi_status != libc::SZOMB)
+        .then_some((p.pbi_pgid as i32, p.pbi_start_tvsec * 1_000_000 + p.pbi_start_tvusec)))
 }
 
 pub fn identify(pid: i32, group: i32) -> io::Result<Identity> {
@@ -321,7 +285,5 @@ pub fn boot() -> io::Result<String> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(String::from_utf8_lossy(&buf[..len])
-        .trim_end_matches('\0')
-        .into())
+    Ok(String::from_utf8_lossy(&buf[..len]).trim_end_matches('\0').into())
 }
