@@ -30,7 +30,7 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
-  ignored) trap '' CHLD;;
+  ignored) export BOCK_TEST_FAR_HELPER=1; exec "$TEST_EXE" --nocapture --exact far_reaps_with_ignored_sigchld;;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
   version) echo '{"bock":2}'; exit 0;;
@@ -154,11 +154,18 @@ const GATE: &str =
 
 #[test]
 fn far_reaps_with_ignored_sigchld() {
+    if std::env::var_os("BOCK_TEST_FAR_HELPER").is_some() {
+        use std::os::unix::process::CommandExt;
+        println!(); // Terminate the test harness banner before the hello.
+        // SAFETY: this dedicated ssh helper replaces itself immediately.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        panic!("{}", Command::new(BIN).arg("far").exec());
+    }
     let p = Pair::new();
-    says(
-        &call(p.run("exit 3").env("MODE", "ignored"), 3),
-        "command exited",
-    );
+    let mut cmd = p.run("exit 3");
+    cmd.env("MODE", "ignored")
+        .env("TEST_EXE", std::env::current_exe().unwrap());
+    says(&call(&mut cmd, 3), "command exited");
     assert_eq!(p.connections().len(), 1);
 }
 #[test]
