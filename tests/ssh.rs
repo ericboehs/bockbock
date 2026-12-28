@@ -683,7 +683,8 @@ fn uncertain_errors() {
     let id = dir.file_name().unwrap().to_str().unwrap();
     let stopped = Stopped::new(*p.connections().last().unwrap());
     p.release();
-    until(|| dir.join("result.json").exists());
+    // Do not race the keeper's final queue rename after publishing result.json.
+    until(|| p.far.queue()["jobs"].as_array().is_some_and(Vec::is_empty));
     write(&p.far.state.join("queue.json"), "bad");
     stopped.kill();
     says(&r.end(76), "queue.json");
