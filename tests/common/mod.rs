@@ -33,6 +33,45 @@ pub fn write(path: &Path, data: &str) {
     fs::write(path, data).unwrap();
     private(path, 0o600)
 }
+// Only the two relays belong to ssh's group. A disconnect closes both pipes
+// without signalling the peer or a keeper that hasn't detached yet.
+pub fn ssh_peer(far: &Home) {
+    write(
+        &far.root.join("peer"),
+        r#"use strict;
+use warnings;
+defined(my $recv = open(my $from, '-|')) or die $!;
+if ($recv) {
+    open STDIN, '<&', $from or die $!;
+    exec 'cat' or die $!;
+}
+defined(my $send = open(my $to, '|-')) or die $!;
+if ($send) {
+    open STDOUT, '>&', $to or die $!;
+    exec 'cat' or die $!;
+}
+setpgrp or die $!;
+defined(my $peer = fork) or die $!;
+if (!$peer) {
+    open my $ids, '>>', "$ENV{FAR}/peers" or die $!;
+    print $ids "$$\n";
+    close $ids;
+    exec @ARGV or die $!;
+}
+close STDIN;
+close STDOUT;
+close STDERR;
+# Even a stopped peer must go on fixture teardown. As group leader we
+# pin this number; never signal a group looked up from a stale pid file.
+$SIG{ALRM} = sub {
+    kill 'KILL', -$$ unless -d $ENV{FAR};
+    alarm 1;
+};
+alarm 1;
+while (waitpid($peer, 0) < 0 && $!{EINTR}) {}
+"#,
+    );
+}
 pub fn signal(pid: i32, sig: i32) {
     assert!(pid > 1);
     // SAFETY: positive child PID from our own handle or isolated queue.

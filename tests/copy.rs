@@ -43,6 +43,7 @@ impl Pair {
     fn new() -> Self {
         let local = Home::new();
         let far = Home::new();
+        ssh_peer(&far);
         let repo = local.root.join("shop");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
@@ -59,7 +60,7 @@ case "$command" in
 esac
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
- count) tee "$FAR/bytes" | "$BIN" far;;
+ count) tee "$FAR/bytes" | perl "$FAR/peer" "$BIN" far;;
  cutin)
     if mkdir "$FAR/once" 2>/dev/null; then
         {
@@ -74,16 +75,16 @@ case ${MODE:-} in
                 sleep .02
             done
             touch "$FAR/stored"
-        } | "$BIN" far | tee "$FAR/first"
+        } | perl "$FAR/peer" "$BIN" far | tee "$FAR/first"
     else
-        "$BIN" far | tee "$FAR/retry"
+        perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
     fi;;
- cutout) if mkdir "$FAR/once" 2>/dev/null; then "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec "$BIN" far; fi;;
+ cutout) if mkdir "$FAR/once" 2>/dev/null; then perl "$FAR/peer" "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec perl "$FAR/peer" "$BIN" far; fi;;
  pause) echo '{"bock":3}'; read -r request; touch "$FAR/paused"; cat >/dev/null;;
  slow) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; sleep 2.5; test "$(head -c 3000001 | tail -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
  disk) echo '{"bock":3}'; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
  fake) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}'; cat >/dev/null;;
- *) exec "$BIN" far;;
+ *) exec perl "$FAR/peer" "$BIN" far;;
 esac
 "##,
         );
