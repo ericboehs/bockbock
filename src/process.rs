@@ -17,14 +17,14 @@ pub fn signals(reset: bool) {
     unsafe {
         libc::signal(libc::SIGCHLD, libc::SIG_DFL);
         for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::signal(
-                s,
-                if reset {
-                    libc::SIG_DFL
-                } else {
-                    cancel as *const () as libc::sighandler_t
-                },
-            );
+            let handler = if reset {
+                libc::SIG_DFL
+            } else {
+                cancel as *const () as libc::sighandler_t
+            };
+            if libc::signal(s, handler) == libc::SIG_IGN && !reset {
+                libc::signal(s, libc::SIG_IGN);
+            }
         }
         if reset {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -41,6 +41,22 @@ pub fn fork() -> io::Result<i32> {
 }
 
 pub fn detach() -> io::Result<()> {
+    // SAFETY: single-threaded fork child; no inherited descriptors are used again.
+    unsafe {
+        libc::signal(libc::SIGTERM, cancel as *const () as libc::sighandler_t);
+    }
+    let mut fds = vec![];
+    for entry in fs::read_dir("/dev/fd")? {
+        if let Ok(fd @ 3..) = entry?.file_name().to_string_lossy().parse::<i32>() {
+            fds.push(fd);
+        }
+    }
+    for fd in fds {
+        // SAFETY: the directory iterator has closed and no new files were opened.
+        unsafe {
+            libc::close(fd);
+        }
+    }
     let null = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -142,19 +158,41 @@ pub fn capacity() -> Room {
 }
 
 #[cfg(target_os = "linux")]
-fn info(pid: i32) -> Option<(i32, u64)> {
-    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    // The command name can contain arbitrary bytes, including parentheses.
-    let tail = stat.rsplit(|&b| b == b')').next()?;
-    let mut fields = std::str::from_utf8(tail).ok()?.split_whitespace();
-    if fields.next()? == "Z" {
-        return None;
+fn info(pid: i32) -> io::Result<Option<(i32, u64)>> {
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    parse_stat(&stat)
+}
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn zombie_with_worker_is_live() {
+    for n in [1, 2] {
+        let stat = format!("1 (test) Z 1 8 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {n} 0 42");
+        assert_eq!(
+            parse_stat(stat.as_bytes()).unwrap(),
+            (n == 2).then_some((8, 42))
+        );
     }
-    Some((fields.nth(1)?.parse().ok()?, fields.nth(16)?.parse().ok()?))
+}
+#[cfg(target_os = "linux")]
+fn parse_stat(stat: &[u8]) -> io::Result<Option<(i32, u64)>> {
+    let tail = stat.rsplit(|&b| b == b')').next().unwrap();
+    let fields: Vec<_> = std::str::from_utf8(tail)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let bad = || io::Error::other("bad process stat");
+    let number = |i: usize| {
+        fields
+            .get(i)
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(bad)
+    };
+    let start = number(19)?;
+    Ok((fields[0] != "Z" || number(17)? > 1).then_some((number(2)? as i32, start)))
 }
 
 #[cfg(target_os = "macos")]
-fn info(pid: i32) -> Option<(i32, u64)> {
+fn info(pid: i32) -> io::Result<Option<(i32, u64)>> {
     let mut data = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = size_of::<libc::proc_bsdinfo>() as i32;
     // SAFETY: read the structure only when libproc filled the entire buffer.
@@ -167,29 +205,43 @@ fn info(pid: i32) -> Option<(i32, u64)> {
             size,
         ) != size
         {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         data.assume_init()
     };
-    (p.pbi_status != libc::SZOMB).then_some((
+    Ok((p.pbi_status != libc::SZOMB).then_some((
         p.pbi_pgid as i32,
         p.pbi_start_tvsec * 1_000_000 + p.pbi_start_tvusec,
-    ))
+    )))
 }
 
 pub fn identify(pid: i32, group: i32) -> io::Result<Identity> {
-    info(pid)
+    info(pid)?
         .filter(|p| p.0 == group)
         .map(|(_, start)| Identity { pid, start })
         .ok_or_else(|| io::Error::other("cannot identify process"))
 }
 
 pub fn matches(id: Identity, group: i32) -> bool {
-    info(id.pid) == Some((group, id.start))
+    info(id.pid).ok().flatten() == Some((group, id.start))
 }
 
-pub fn members(group: i32, include_leader: bool) -> io::Result<bool> {
-    let live = |pid| (include_leader || pid != group) && info(pid).is_some_and(|p| p.0 == group);
+pub fn gone(group: i32) -> bool {
+    // SAFETY: signal zero only probes existence.
+    unsafe {
+        libc::kill(-group, 0) == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+
+pub fn members(group: i32) -> io::Result<bool> {
+    let live = |pid| {
+        pid != group
+            && match info(pid) {
+                Ok(p) => p.is_some_and(|p| p.0 == group),
+                Err(e) => !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+            }
+    };
     #[cfg(target_os = "linux")]
     {
         for entry in fs::read_dir("/proc")? {
@@ -204,11 +256,38 @@ pub fn members(group: i32, include_leader: bool) -> io::Result<bool> {
         let mut ids = vec![0i32; 65536];
         // SAFETY: libproc receives a writable array and its size in bytes.
         let n = unsafe {
+            *libc::__error() = 0;
             libc::proc_listpgrppids(group, ids.as_mut_ptr().cast(), (ids.len() * 4) as i32)
         };
-        if n < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+        if n < 0 || n == 0 && io::Error::last_os_error().raw_os_error() != Some(0) {
             return Err(io::Error::last_os_error());
         }
-        Ok(ids.into_iter().take(n.max(0) as usize).any(live))
+        Ok(ids.into_iter().take(n as usize).any(live))
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn boot() -> io::Result<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().into())
+}
+#[cfg(target_os = "macos")]
+pub fn boot() -> io::Result<String> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: buffer and length describe writable storage for a UUID string.
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(String::from_utf8_lossy(&buf[..len])
+        .trim_end_matches('\0')
+        .into())
 }
