@@ -25,6 +25,7 @@ use std::{
 pub enum Frame {
     Bock(u32),
     Heartbeat(bool),
+    Joined(bool),
     Cancel(bool),
     Output(usize),
     Status(Vec<String>),
@@ -251,6 +252,9 @@ impl Session<'_> {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
                         Ok(Frame::Bock(1)) => {
+                            if let Some(o) = &mut self.req.run {
+                                o.budget = self.deadline.map(|t| t.saturating_sub(clock()));
+                            }
                             link.send(&self.req)?;
                             ready = true;
                             self.sent = true;
@@ -268,7 +272,11 @@ impl Session<'_> {
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
                         raw = n
                     }
-                    Frame::End(end) => return Ok(end),
+                    Frame::Joined(true) => self.req.seen = true,
+                    Frame::End(end) => {
+                        self.req.seen |= end.code != 2 && !end.reason.starts_with("never arrived");
+                        return Ok(end);
+                    }
                     Frame::Heartbeat(true) => (),
                     Frame::Status(lines) if self.req.status.is_some() => {
                         for s in lines {

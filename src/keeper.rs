@@ -21,6 +21,7 @@ pub struct Task<'a> {
     pub args: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
     pub limit: Duration,
+    pub budget: Option<Duration>,
     pub time: Timing,
     pub mask: u32,
     pub room: Room,
@@ -29,6 +30,7 @@ pub struct Task<'a> {
 struct Lease {
     last: Option<SystemTime>,
     seen: Duration,
+    until: Option<Duration>,
 }
 impl Task<'_> {
     fn stop_reason(&self, lease: &mut Lease) -> Result<Option<&'static str>> {
@@ -39,10 +41,14 @@ impl Task<'_> {
             lease.seen = clock();
             lease.last = current;
         }
-        let ttl = if meta.len() == 0 {
-            self.time.lease
-        } else {
-            self.time.extended
+        // Pre-arm the handoff so a connection lost just before --for expires still works.
+        let ttl = match lease.until {
+            Some(end) if meta.len() != 0 && end.saturating_sub(lease.seen) <= self.time.lease => {
+                self.time
+                    .extended
+                    .saturating_add(end.saturating_sub(lease.seen))
+            }
+            _ => self.time.lease,
         };
         Ok(
             if p::CANCEL.load(Ordering::Relaxed) || dir.join("cancel").try_exists()? {
@@ -66,6 +72,7 @@ impl Task<'_> {
         let mut lease = Lease {
             last: None,
             seen: clock(),
+            until: self.budget.and_then(|d| clock().checked_add(d)),
         };
         {
             let q = &mut l.q;

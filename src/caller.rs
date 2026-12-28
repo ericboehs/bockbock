@@ -27,7 +27,7 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub struct Options {
     on: Option<String>,
-    budget: Option<Duration>,
+    pub budget: Option<Duration>,
     parent: Option<String>,
     env: BTreeMap<String, String>,
     project: Option<String>,
@@ -152,10 +152,13 @@ pub struct Request {
     pub status: Option<bool>,
     #[serde(default)]
     pub cancel: bool,
+    #[serde(default)]
+    pub seen: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct Call {
+    seen: bool,
     on: Option<String>,
     offset: u64,
 }
@@ -169,6 +172,7 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let id = format!("{:08x}", u32::from_ne_bytes(bytes));
     let call = Call {
+        seen: false,
         on: o.on.take(),
         offset: 0,
     };
@@ -189,21 +193,13 @@ pub fn resume(prefix: &str, cancel: bool) -> Result<Outcome> {
     let s = Store::open()?;
     let mut found = None;
     let l = s.look()?;
-    for dir in ["jobs", "calls"] {
+    for (dir, suffix) in [("jobs", ""), ("calls", ".json")] {
         for entry in fs::read_dir(s.0.join(dir))? {
-            let path = entry?.path();
-            let Some(id) = path.file_stem().and_then(|n| n.to_str()) else {
+            let name = entry?.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(suffix)) else {
                 continue;
             };
-            if !store::valid(id)
-                || !id.starts_with(prefix)
-                || path
-                    != s.0.join(dir).join(if dir == "jobs" {
-                        id.into()
-                    } else {
-                        format!("{id}.json")
-                    })
-            {
+            if !store::valid(id) || !id.starts_with(prefix) {
                 continue;
             }
             if found.replace(id.to_owned()).is_some_and(|old| old != id) {
@@ -250,6 +246,7 @@ fn invoke(
 ) -> Result<Outcome> {
     p::signals(false);
     req.offset = call.offset;
+    req.seen = call.seen;
     let deadline = req
         .run
         .as_ref()
@@ -270,10 +267,17 @@ fn invoke(
     };
     if !req.cancel {
         call.offset = req.offset;
-        let _lock = s.lock()?;
-        store::save(&path, &call)?;
+        call.seen = req.seen;
+        if let Err(e) = s.lock().and_then(|_lock| store::save(&path, &call)) {
+            return Ok(Outcome::new(
+                76,
+                &format!("cannot save call {}: {e}", req.id),
+            ));
+        }
         if end.code == 75 && end.reason == "not finished"
-            || end.code == 76 && end.reason != "command exited"
+            || end.code == 76
+                && (end.reason.starts_with("lost connection")
+                    || end.reason.starts_with("disconnected"))
         {
             end.reason.push_str(&format!("; bock wait {}", req.id));
         }
@@ -298,10 +302,13 @@ pub fn serve(
     }
     let dir = store.dir(id);
     let l = store.look()?;
-    let mut pid = None;
+    let mut task = None;
     let queued = l.q.jobs.iter().any(|e| e.job.id == *id);
     let exists = dir.try_exists()?;
     let done = exists && store::read(&dir.join("result.json"))?.is_some();
+    if r.seen && !queued && !done {
+        return Ok(Outcome::new(76, "computer no longer knows this job"));
+    }
     if let Some(o) = r.run.take() {
         if o.args.first().is_none_or(String::is_empty)
             || o.env
@@ -312,7 +319,6 @@ pub fn serve(
         }
         let cwd = env::current_dir()?;
         cwd.to_str().ok_or("working directory is not UTF-8")?;
-        let room = store.room()?;
         if l.q.running().any(|j| Some(&j.id) == o.parent.as_ref()) {
             if link.far() {
                 return Err("would wait for itself; use bock run without --on".into());
@@ -350,6 +356,7 @@ pub fn serve(
             store::save(&path, &request)?;
         }
         if !queued && !done {
+            let room = store.room()?;
             let needs = Room {
                 cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
                 mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
@@ -370,36 +377,18 @@ pub fn serve(
             store::file(&dir.join("lease"))?.set_len(u64::from(o.budget.is_some()))?;
             let alive = store::file(&dir.join("alive"))?;
             if alive.try_lock().is_ok() {
-                let task = Task {
+                task = Some(Task {
                     store,
                     job,
                     args: o.args,
                     env: o.env,
                     limit: o.limit,
+                    budget: o.budget,
                     time: Timing::new(),
                     mask,
                     room,
-                };
-                drop(alive);
-                drop(l);
-                let child = p::fork()?;
-                if child == 0 {
-                    let mut registered = false;
-                    let ok = task.keep(&mut registered).is_ok();
-                    std::process::exit(if ok {
-                        0
-                    } else if registered {
-                        76
-                    } else {
-                        2
-                    })
-                }
-                pid = Some(child);
-            } else {
-                drop(l)
+                });
             }
-        } else {
-            drop(l)
         }
     } else {
         if !exists || !done && !queued && store::file(&dir.join("alive"))?.try_lock().is_ok() {
@@ -408,8 +397,23 @@ pub fn serve(
         if !done {
             store::file(&dir.join("lease"))?.set_len(0)?;
         }
-        drop(l);
     }
+    drop(l);
+    let pid = if let Some(task) = task {
+        let child = p::fork()?;
+        if child == 0 {
+            let mut registered = false;
+            let code = match task.keep(&mut registered) {
+                Ok(()) => 0,
+                Err(_) if registered => 76,
+                Err(_) => 2,
+            };
+            std::process::exit(code);
+        }
+        Some(child)
+    } else {
+        None
+    };
     Ok(follow(store, r, pid, link, deadline).unwrap_or_else(|e| Outcome::new(76, &e.to_string())))
 }
 
@@ -439,18 +443,31 @@ fn follow(
             if code == 2 {
                 return Ok(Outcome::new(2, "cannot join queue"));
             }
-            dead = Some(clock());
+            dead = (code != 0).then(clock);
             look = clock();
         }
         if result.is_none() && clock() >= look {
             let l = if pid.is_none() {
                 Some(store.look()?)
+            } else if !r.seen {
+                store.lock().ok()
             } else {
                 None
             };
+            if !r.seen
+                && l.as_ref()
+                    .is_some_and(|l| l.q.jobs.iter().any(|e| e.job.id == r.id))
+            {
+                r.seen = true;
+                if link.far() {
+                    link.send(Frame::Joined(true))?;
+                }
+            }
             if let Some(data) = store::read(&dir.join("result.json"))? {
+                r.seen = true;
                 result = Some(serde_json::from_slice(&data)?);
-            } else if let Some(l) = l
+            } else if pid.is_none()
+                && let Some(l) = l
                 && ((!l.q.jobs.iter().any(|e| e.job.id == r.id)
                     && store::file(&dir.join("alive"))?.try_lock().is_ok())
                     || dead.is_some_and(|t| clock() - t > time.patience + Duration::from_secs(5)))
