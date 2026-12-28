@@ -182,6 +182,7 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     let mut scratch = None;
     let mut dest = None;
     if o.on.is_some() && !o.no_copy {
+        p::signals(false);
         let temp = Scratch::new(&s)?;
         let (plan, target) = Plan::new(&s, o.project.as_ref().unwrap(), &o.bring, mask, &temp.0)?;
         o.plan = Some(plan);

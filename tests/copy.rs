@@ -60,10 +60,12 @@ esac
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
  count) tee "$FAR/bytes" | "$BIN" far;;
- cutin) if mkdir "$FAR/once" 2>/dev/null; then { IFS= read -r req; printf '%s\\n' "$req"; head -c 200000; } | "$BIN" far; else exec "$BIN" far; fi;;
+ cutin) if mkdir "$FAR/once" 2>/dev/null; then { IFS= read -r req; printf '%s\n' "$req"; head -c 200000; } | "$BIN" far | tee "$FAR/first"; else "$BIN" far | tee "$FAR/retry"; fi;;
  cutout) if mkdir "$FAR/once" 2>/dev/null; then "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec "$BIN" far; fi;;
  pause) echo '{"bock":3}'; read -r request; touch "$FAR/paused"; cat >/dev/null;;
- fake) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW";;
+ slow) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; sleep .8; head -c 3000000 >/dev/null; test "$(head -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
+ disk) echo '{"bock":3}'; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
+ fake) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}';;
  *) exec "$BIN" far;;
 esac
 "##,
@@ -136,26 +138,35 @@ fn invalid_manifests() {
         json!([["out//x", link]]),
         json!([["out/x\0", link]]),
         json!([["out",{"Data":["0".repeat(64),1,false]}]]),
-        json!([["out",{"Data":["0".repeat(64),8,false]}]]),
+        json!([["out",{"Data":[digest(b"x"),8,false]}]]),
     ]
     .into_iter()
     .enumerate()
     {
         let mut child = offer(&p, &format!("{i:08x}"), list.clone());
-        let _ = child.stdin.take().unwrap().write_all(b"x+");
+        let (raw, why) = match i {
+            3..=5 => ("", "conflicting paths"),
+            9 => ("x", "wrong checksum or size"),
+            10 => ("xxxxxxxx", "wrong checksum or size"),
+            _ => ("", "invalid path"),
+        };
+        let _ = write!(child.stdin.take().unwrap(), "{raw}+");
         let output = child.wait_with_output().unwrap();
         let data = String::from_utf8(output.stdout).unwrap();
-        assert!(!data.contains("command exited"), "{data}");
+        assert!(data.contains(why), "{data}");
         assert!(data.contains("\"end\""), "{data}");
         let result = check(
             p.run(&["--bring", "out"], "true")
                 .env("BOCK_TEST_LEASE_MS", "450")
                 .env("MODE", "fake")
                 .env("REPLY", json!({"results":list}).to_string())
-                .env("RAW", "x"),
+                .env("RAW", raw),
             76,
         );
-        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(why),
+            "{result:?}"
+        );
         assert!(!p.repo.join("out").is_symlink());
         assert_eq!(read(&outside), "unchanged");
     }
@@ -666,12 +677,22 @@ fn bring_and_wait() {
     check(p.cmd().args(["wait", id]), 0);
     assert_eq!(read(p.repo.join("report")), "done\n");
 }
+fn digest(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(b))
+}
 #[test]
 fn disconnect_both_ways() {
     for mode in ["cutin", "cutout"] {
         let p = Pair::new();
         fs::write(p.repo.join("big"), vec![1; 1000000]).unwrap();
         p.put(".gitignore", "result\n");
+        let big = digest(&vec![1; 1000000]);
+        let small = (0u32..)
+            .map(|n| n.to_string())
+            .find(|s| digest(s.as_bytes()) < big)
+            .unwrap();
+        p.put("small", &small);
 
         check(
             p.run(
@@ -681,10 +702,84 @@ fn disconnect_both_ways() {
             .env("MODE", mode),
             0,
         );
+        if mode == "cutin" {
+            let h = digest(small.as_bytes());
+            assert!(
+                read(p.far.root.join("first"))
+                    .lines()
+                    .any(|l| l.contains("need") && l.contains(&h))
+            );
+            let retry = read(p.far.root.join("retry"));
+            assert!(retry.contains("need") && !retry.contains(&h), "{retry}");
+        }
         assert_eq!(read(p.far.root.join("count")), "once\n");
         assert_eq!(fs::read(p.repo.join("result")).unwrap(), vec![1; 1000000]);
         assert!(read(p.far.root.join("connections")).lines().count() >= 2);
     }
+}
+#[test]
+fn cancel_copy() {
+    let p = Pair::new();
+    let job = p
+        .run(&[], "true")
+        .env("MODE", "pause")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until(|| p.far.root.join("paused").exists());
+    signal(job.id() as i32, libc::SIGTERM);
+    let o = job.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(143), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cancelled while copying, nothing ran"));
+}
+#[test]
+fn long_upload() {
+    let p = Pair::new();
+    let b = vec![0; 3000000];
+    fs::write(p.repo.join("big"), &b).unwrap();
+    check(
+        p.run(&[], "true")
+            .env("BOCK_TEST_LEASE_MS", "500")
+            .env("MODE", "slow")
+            .env("REPLY", json!({"need":{(digest(&b)):b.len()}}).to_string()),
+        0,
+    );
+}
+#[test]
+fn disk_error() {
+    let p = Pair::new();
+    let o = check(
+        p.run(&["--bring", "out", "--for", "3s"], "true")
+            .env("MODE", "disk")
+            .env("LOCAL", &p.local.state)
+            .env(
+                "REPLY",
+                json!({"results":[["out",{"Data":[digest(b"x"),1,false]}]]}).to_string(),
+            ),
+        76,
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains(&completed(&p)),
+        "{o:?}"
+    );
+    assert_eq!(read(p.far.root.join("connections")).lines().count(), 1);
+}
+#[test]
+fn drain_after_cancel() {
+    let p = Pair::new();
+    let job = p
+        .run(
+            &["--bring", "out"],
+            "echo x >out; touch \"$HOME/ready\"; sleep 15",
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until(|| p.far.root.join("ready").exists());
+    signal(job.id() as i32, libc::SIGTERM);
+    let o = job.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(143), "{o:?}");
+    assert!(!p.repo.join("out").exists());
 }
 #[test]
 fn budget_copy() {

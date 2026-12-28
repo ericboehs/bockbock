@@ -43,6 +43,7 @@ pub struct Link {
     pending: Vec<u8>,
     sent: usize,
     scanned: usize,
+    interrupted: bool,
 }
 impl Link {
     pub fn stdio(far: bool) -> Result<Self> {
@@ -62,6 +63,7 @@ impl Link {
             pending: vec![],
             sent: 0,
             scanned: 0,
+            interrupted: false,
         }
     }
     pub fn far(&self) -> bool {
@@ -155,12 +157,21 @@ impl Link {
                 .is_ok_and(|(hash, size)| hash == *h && size == *n)
         });
         self.send(Frame::Need(missing.clone()))?;
+        let time = Timing::new();
+        let mut last = clock();
         while !self.empty() {
-            self.flush(Duration::from_secs(1))?;
+            if self.flush(time.tick())? > 0 {
+                last = clock()
+            } else if clock() - last > time.silence {
+                return Err("silent upload".into());
+            }
         }
         self.contents(cache, &missing, false, None)?;
+        last = clock();
         while self.incoming.is_empty() {
-            self.read(Duration::from_secs(1))?;
+            if !self.read(time.tick())? && clock() - last > time.silence {
+                return Err("confirmation timed out".into());
+            }
         }
         if self.incoming.remove(0) != b'+' {
             return Err("copy not confirmed".into());
@@ -180,43 +191,60 @@ impl Link {
         for (h, &size) in blobs {
             let path = cache.join(h);
             let temp = cache.join(format!(".part-{}", std::process::id()));
+            let cancelled = || p::CANCEL.load(Ordering::Relaxed);
             let mut f = if send {
-                store::required(&path)?
+                Some(store::required(&path)?)
+            } else if cancelled() {
+                None
             } else {
                 let _ = fs::remove_file(&temp);
-                File::create_new(&temp)?
+                Some(File::create_new(&temp)?)
             };
             let mut left = size;
             let result = (|| -> Result<()> {
                 while left > 0 || !self.empty() {
-                    if deadline.is_some_and(|d| clock() >= d)
-                        || clock() - last > time.silence
-                        || p::CANCEL.load(Ordering::Relaxed)
+                    if clock() - last > time.silence
+                        || if cancelled() {
+                            send
+                        } else {
+                            deadline.is_some_and(|d| clock() >= d)
+                        }
                     {
+                        self.interrupted = true;
                         return Err("copy interrupted".into());
                     }
                     if send {
                         if self.empty() {
                             let n = left.min(buf.len() as u64) as usize;
-                            f.read_exact(&mut buf[..n])?;
+                            f.as_mut().unwrap().read_exact(&mut buf[..n])?;
                             self.append(&buf[..n]);
                             left -= n as u64;
                         }
-                        if self.flush(time.tick())? > 0 {
+                        if self
+                            .flush(time.tick())
+                            .inspect_err(|_| self.interrupted = true)?
+                            > 0
+                        {
                             last = clock()
                         }
                     } else {
-                        if self.incoming.is_empty() && !self.read(time.tick())? {
+                        if self.incoming.is_empty()
+                            && !self
+                                .read(time.tick())
+                                .inspect_err(|_| self.interrupted = true)?
+                        {
                             continue;
                         }
                         let n = left.min(self.incoming.len() as u64) as usize;
-                        f.write_all(&self.incoming[..n])?;
+                        if !cancelled() {
+                            f.as_mut().unwrap().write_all(&self.incoming[..n])?;
+                        }
                         self.incoming.drain(..n);
                         left -= n as u64;
                         last = clock();
                     }
                 }
-                if !send {
+                if !send && !cancelled() {
                     drop(f);
                     if files::hash(&mut store::required(&temp)?, io::sink())? != (h.clone(), size) {
                         return Err("wrong checksum or size".into());
@@ -225,7 +253,7 @@ impl Link {
                 }
                 Ok(())
             })();
-            if !send && result.is_err() {
+            if !send && (result.is_err() || cancelled()) {
                 let _ = fs::remove_file(temp);
             }
             result?;
@@ -329,6 +357,9 @@ struct Session<'a> {
 }
 impl Session<'_> {
     fn stop(&self) -> Option<Outcome> {
+        if self.copying && p::CANCEL.load(Ordering::Relaxed) {
+            return Some(Outcome::new(143, "cancelled while copying, nothing ran"));
+        }
         if !p::CANCEL.load(Ordering::Relaxed) && self.deadline.is_some_and(|t| clock() >= t) {
             if self.copying {
                 return Some(Outcome::new(2, "not copied in time, nothing ran"));
@@ -432,12 +463,21 @@ impl Session<'_> {
                         if missing.iter().any(|(h, n)| allowed.get(h) != Some(n)) {
                             return Ok(Outcome::new(2, "invalid content request"));
                         }
-                        link.contents(
+                        if let Err(e) = link.contents(
                             &self.req.scratch.as_ref().unwrap().0,
                             &missing,
                             true,
                             self.deadline,
-                        )?;
+                        ) {
+                            if link.interrupted {
+                                return Err(e);
+                            }
+                            return Ok(Outcome::new(
+                                76,
+                                &format!("{}: copy failed: {e}", self.req.id),
+                            ));
+                        }
+                        self.heard = clock();
                         if let Some(end) = self.stop() {
                             return Ok(end);
                         }
@@ -464,7 +504,15 @@ impl Session<'_> {
                             Err(e) => return Ok(Outcome::new(76, &e.to_string())),
                         };
                         let cache = &self.req.scratch.as_ref().unwrap().0;
-                        link.contents(cache, &blobs, false, self.deadline)?;
+                        if let Err(e) = link.contents(cache, &blobs, false, self.deadline) {
+                            if link.interrupted {
+                                return Err(e);
+                            }
+                            return Ok(Outcome::new(
+                                76,
+                                &format!("{}: cannot receive results: {e}", self.req.id),
+                            ));
+                        }
                         results = Some(list);
                         last = clock();
                     }
@@ -612,6 +660,11 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
             }
             Err(e) => Err(e.into()),
         };
+        if result.is_err()
+            && let Some(end) = session.stop()
+        {
+            return Ok(end);
+        }
         if result.is_ok() || session.sent.is_none() || req_once {
             return result;
         }
@@ -619,14 +672,14 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
         attempt = (attempt + 1).min(3);
         let until = clock() + delay;
         while clock() < until {
+            if let Some(end) = session.stop() {
+                return Ok(end);
+            }
             if p::CANCEL.load(Ordering::Relaxed) {
                 return Ok(Outcome::new(
                     76,
                     "disconnected; job will stop when lease expires",
                 ));
-            }
-            if let Some(end) = session.stop() {
-                return Ok(end);
             }
             sleep(session.time.tick().min(until.saturating_sub(clock())))
         }
