@@ -51,7 +51,7 @@ fn head_of_line_and_turns() {
     let mut block = h.spawn(
         "block",
         &["--project", "shop", "--cpu", "3", "--mem", "1"],
-        "echo $$ > ready; sleep 30",
+        "echo $$ > ready; sleep 60",
     );
     h.pid("ready");
     let mut big = h.spawn(

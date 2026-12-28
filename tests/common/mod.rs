@@ -44,7 +44,13 @@ pub fn live(pid: i32) -> bool {
         .output()
         .unwrap();
     let state = String::from_utf8_lossy(&out.stdout);
-    !state.trim().is_empty() && !state.trim().starts_with('Z')
+    if !out.status.success() {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stderr.is_empty() && state.is_empty(), "{out:?}");
+        return false;
+    }
+    assert!(!state.trim().is_empty());
+    !state.trim().starts_with('Z')
 }
 
 pub struct Home {
@@ -65,6 +71,7 @@ impl Home {
     pub fn room(&self, cpu: u32, mem: u32) {
         let temp = self.root.join("new-room");
         write(&temp, &format!("cpu={cpu}\nmem_gb={mem}\n"));
+        private(&temp, 0o644);
         fs::rename(temp, self.state.join("room.toml")).unwrap();
     }
     pub fn cmd(&self) -> Command {
@@ -146,6 +153,26 @@ impl Drop for Home {
     }
 }
 
+pub struct Stopped(pub i32);
+impl Stopped {
+    pub fn new(pid: i32) -> Self {
+        signal(pid, libc::SIGSTOP);
+        Self(pid)
+    }
+    pub fn kill(self) {
+        signal(self.0, libc::SIGKILL);
+        std::mem::forget(self);
+    }
+}
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        // SAFETY: resume only the test's stopped process.
+        unsafe {
+            libc::kill(self.0, libc::SIGCONT);
+        }
+    }
+}
+
 pub struct Run {
     pub child: Child,
     log: PathBuf,
@@ -173,6 +200,14 @@ impl Drop for Run {
             unsafe {
                 libc::kill(self.child.id() as i32, libc::SIGTERM);
             }
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(4) {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    return;
+                }
+                sleep(Duration::from_millis(20));
+            }
+            let _ = self.child.kill();
             let _ = self.child.wait();
         }
     }

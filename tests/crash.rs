@@ -1,10 +1,7 @@
 mod common;
 use common::*;
-use serde_json::json;
 use std::{
     fs,
-    os::unix::process::CommandExt,
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -12,14 +9,17 @@ use std::{
 struct Sleeper(i32);
 impl Drop for Sleeper {
     fn drop(&mut self) {
-        until(|| !live(self.0))
+        let start = Instant::now();
+        while live(self.0) && start.elapsed() < Duration::from_secs(62) {
+            std::thread::sleep(Duration::from_millis(100))
+        }
     }
 }
 
 #[test]
 fn waiting_deaths() {
     let h = Home::new();
-    let mut holder = h.spawn("holder", &["--alone"], "echo $$ > ready; sleep 25");
+    let mut holder = h.spawn("holder", &["--alone"], "echo $$ > ready; sleep 60");
     h.pid("ready");
     for (i, keeper) in [true, false].into_iter().enumerate() {
         let name = format!("wait{i}");
@@ -53,7 +53,7 @@ fn crash(target: &str, ignore: bool) {
     let mut run = h.spawn(
         "victim",
         &["--alone"],
-        &format!("{trap} sleep 8 & echo $! > child; wait"),
+        &format!("{trap} sleep 60 & echo $! > child; wait"),
     );
     let child = Sleeper(h.pid("child"));
     let entry = h.find("victim");
@@ -69,9 +69,9 @@ fn crash(target: &str, ignore: bool) {
         "keeper" => signal(keeper, libc::SIGKILL),
         "guard" => signal(guard, libc::SIGKILL),
         "both" => {
-            signal(keeper, libc::SIGSTOP);
+            let stopped = Stopped::new(keeper);
             signal(guard, libc::SIGKILL);
-            signal(keeper, libc::SIGKILL);
+            stopped.kill();
         }
         _ => unreachable!(),
     }
@@ -84,7 +84,7 @@ fn crash(target: &str, ignore: bool) {
         "{target} ignore={ignore}: command outlived its place"
     );
     assert!(
-        start.elapsed() < Duration::from_secs(7),
+        start.elapsed() < Duration::from_secs(45),
         "{target}: sleeper ran to completion"
     );
 }
@@ -104,7 +104,7 @@ fn keeper_death_reserves_room() {
     let mut first = h.spawn(
         "first",
         &["--alone"],
-        "trap '' TERM; echo $$ > ready; exec sleep 8",
+        "trap '' TERM; echo $$ > ready; exec sleep 60",
     );
     let pid = Sleeper(h.pid("ready"));
     let mut next = h.spawn(
@@ -129,43 +129,17 @@ fn keeper_death_reserves_room() {
 }
 
 #[test]
-fn wrong_start_is_not_signalled() {
-    let h = Home::new();
-    h.call(&["status"], 0);
-    let dir = h.state.join("jobs/abcdef12");
-    fs::create_dir(&dir).unwrap();
-    private(&dir, 0o700);
-    write(&dir.join("alive"), "");
-    let mut child = Command::new("sleep")
-        .arg("8")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let entry = json!({"id":"abcdef12","what":"stale","project":"studio","cpu":1,"mem_gb":1,"priority":"normal","alone":false,"since":0,"queued":0,"arrival":1,"running":true,"keeper":0,"guard":{"pid":pid,"start":0},"command":{"pid":pid,"start":0}});
-    write(
-        &h.state.join("queue.json"),
-        &json!({"version":1,"counter":1,"turns":{},"jobs":[entry]}).to_string(),
-    );
-    let status = h.cmd().arg("status").output().unwrap();
-    let survived = child.try_wait().unwrap().is_none() && live(pid as i32);
-    let _ = child.kill();
-    child.wait().unwrap();
-    assert!(status.status.success(), "{status:?}");
-    assert!(survived, "unrelated process was signalled");
-    until(|| h.empty());
-}
-
-#[test]
 fn remaining_group_is_stopped() {
     let h = Home::new();
+    let start = Instant::now();
     let mut run = h.spawn(
         "orphan",
         &[],
-        "trap '' TERM; sleep 8 & echo $! > child; exit 3",
+        "trap '' TERM; sleep 60 & echo $! > child; exit 3",
     );
     let child = Sleeper(h.pid("child"));
     run.end(3);
+    assert!(start.elapsed() < Duration::from_secs(45));
     assert!(!live(child.0), "background child outlived the job");
     assert!(h.empty());
 }

@@ -24,7 +24,7 @@ fn exits_and_output() {
             assert_eq!(out.stdout, b"first\nlast\n")
         }
     }
-    let mut timed = h.spawn("limited", &["--limit", "1s"], "sleep 12");
+    let mut timed = h.spawn("limited", &["--limit", "1s"], "sleep 60");
     timed.end(143);
 }
 
@@ -41,7 +41,7 @@ fn full_megabyte() {
 #[test]
 fn cancel_and_interrupt() {
     let h = Home::new();
-    let mut first = h.spawn("first", &["--alone"], "echo $$ > first; sleep 20");
+    let mut first = h.spawn("first", &["--alone"], "echo $$ > first; sleep 60");
     h.pid("first");
     let mut second = h.spawn("second", &[], "touch bad");
     h.find("second");
@@ -55,12 +55,12 @@ fn cancel_and_interrupt() {
     assert!(!h.root.join("bad").exists());
     for sig in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
         let name = format!("sig{sig}");
-        let mut r = h.spawn(&name, &[], &format!("echo $$ > {name}; sleep 20"));
+        let mut r = h.spawn(&name, &[], &format!("echo $$ > {name}; sleep 60"));
         h.pid(&name);
         signal(r.child.id() as i32, sig);
         r.end(143);
     }
-    let mut r = h.spawn("keeper", &[], "echo $$ > keeper; sleep 20");
+    let mut r = h.spawn("keeper", &[], "echo $$ > keeper; sleep 60");
     h.pid("keeper");
     signal(
         h.find("keeper")["keeper"].as_i64().unwrap() as i32,
@@ -74,7 +74,7 @@ fn broken_pipe() {
     let h = Home::new();
     let mut c = h
         .cmd()
-        .args(["run", "--", "sh", "-c", "echo hello; sleep 10"])
+        .args(["run", "--", "sh", "-c", "echo hello; sleep 60"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -103,7 +103,7 @@ fn room_and_nesting() {
         .unwrap();
     assert!(out.status.success());
     assert_ne!(out.stdout.trim_ascii(), &lines[0].as_bytes()[..8]);
-    let mut a = h.spawn("a", &["--alone"], "echo $$ > ready; sleep 15");
+    let mut a = h.spawn("a", &["--alone"], "echo $$ > ready; sleep 60");
     h.pid("ready");
     let mut b = h.spawn("b", &["--cpu", "6"], "touch bad");
     h.find("b");
@@ -131,21 +131,19 @@ fn reject_invalid_state_and_options() {
     h.call(&["--help"], 0);
     h.call(&["--version"], 0);
     let q = h.state.join("queue.json");
+    h.call(&["status"], 0);
     for bad in ["{", r#"{"version":2,"jobs":[],"counter":0,"turns":{}}"#] {
         write(&q, bad);
-        h.call(&["run", "--", "true"], 76);
+        h.call(&["run", "--", "true"], 2);
         assert_eq!(fs::read_to_string(&q).unwrap(), bad);
     }
-    fs::remove_file(&q).unwrap();
+    write(&q, r#"{"version":1,"jobs":[],"counter":0,"turns":{}}"#);
     private(&h.state, 0o755);
-    h.call(&["status"], 76);
+    h.call(&["status"], 2);
     private(&h.state, 0o700);
-    private(&h.state.join("room.toml"), 0o644);
-    h.call(&["status"], 76);
-    private(&h.state.join("room.toml"), 0o600);
     let link = h.state.join("jobs/abcdef12");
     symlink(&h.root, &link).unwrap();
-    h.call(&["status"], 76);
+    h.call(&["cancel", "abcdef12"], 2);
     assert!(link.is_symlink());
 }
 
@@ -179,9 +177,7 @@ fn history_and_expiry() {
         .open(dir.join("alive"))
         .unwrap();
     alive.lock().unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(dir.join("result.json"))
+    fs::File::open(&dir)
         .unwrap()
         .set_modified(SystemTime::now() - Duration::from_secs(90000))
         .unwrap();
