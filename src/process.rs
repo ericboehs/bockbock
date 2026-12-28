@@ -33,9 +33,12 @@ pub fn signals(reset: bool) {
 }
 
 pub fn writable(fd: i32, timeout: Duration) -> bool {
+    ready(fd, libc::POLLOUT, timeout)
+}
+pub fn ready(fd: i32, events: i16, timeout: Duration) -> bool {
     let mut poll = libc::pollfd {
         fd,
-        events: libc::POLLOUT,
+        events,
         revents: 0,
     };
     // SAFETY: poll points to one writable pollfd. ERR/HUP also wake a blocked caller.

@@ -4,6 +4,7 @@ mod process;
 mod queue;
 mod status;
 mod store;
+mod wire;
 
 use std::{
     env,
@@ -15,6 +16,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct Timing {
     lease: Duration,
+    extended: Duration,
+    silence: Duration,
+    retry: Duration,
     patience: Duration,
     look: Duration,
 }
@@ -31,9 +35,15 @@ impl Timing {
         };
         Self {
             lease: ms("BOCK_TEST_LEASE_MS", 120000),
+            extended: ms("BOCK_TEST_EXTENDED_MS", 900000),
+            silence: ms("BOCK_TEST_SILENCE_MS", 45000),
+            retry: ms("BOCK_TEST_RETRY_MS", 1000),
             patience: ms("BOCK_TEST_PATIENCE_MS", 10000),
             look: ms("BOCK_TEST_LOOK_MS", 1000),
         }
+    }
+    fn beat(&self) -> Duration {
+        (self.lease / 8).min(self.silence / 3)
     }
     fn tick(&self) -> Duration {
         self.look.min(Duration::from_millis(50))
@@ -52,13 +62,38 @@ fn dispatch() -> Result<Option<Outcome>> {
     match (action.as_str(), rest.as_slice()) {
         ("--help" | "-h", []) => writeln!(
             io::stdout(),
-            "run [--here] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json]\ncancel ID\n--help | --version"
+            "run [--here | --on NAME] [--for DURATION] [--env NAME] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json] [--on NAME]\nwait ID\ncancel ID\n--help | --version"
         )?,
         ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
-        ("status", []) => status::show(&Store::open()?, false)?,
-        ("status", [flag]) if flag == "--json" => status::show(&Store::open()?, true)?,
-        ("cancel", [id]) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            status::cancel(&Store::open()?, id)?
+        ("far", []) => wire::far(mask)?,
+        ("status", _) => {
+            let mut json = false;
+            let mut on = None;
+            let mut it = rest.into_iter();
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--json" if !json => json = true,
+                    "--on" if on.is_none() => on = Some(it.next().ok_or("missing host")?),
+                    _ => return Err("invalid status option".into()),
+                }
+            }
+            if let Some(host) = on {
+                let mut req = caller::Request {
+                    status: Some(json),
+                    ..Default::default()
+                };
+                let end = wire::remote(&host, &mut req, None)?;
+                if end.code != 0 {
+                    return Ok(Some(end));
+                }
+            } else {
+                status::show(&Store::open()?, json, &mut io::stdout().lock())?
+            }
+        }
+        ("cancel" | "wait", [id])
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            return Ok(Some(caller::resume(id, action == "cancel")?));
         }
         ("run", _) => {
             let opts = caller::parse(rest)?;

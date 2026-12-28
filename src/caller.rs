@@ -1,3 +1,4 @@
+use crate::wire::{self, Frame, Link};
 use crate::{
     Result, Timing,
     keeper::Task,
@@ -6,10 +7,15 @@ use crate::{
     store::{self, Outcome, Store},
 };
 use lexopt::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    io::{Seek, SeekFrom},
+};
 use std::{
     env,
     fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, Read},
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
     process::{Command, Stdio},
@@ -18,7 +24,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[derive(Serialize, Deserialize)]
 pub struct Options {
+    on: Option<String>,
+    budget: Option<Duration>,
+    parent: Option<String>,
+    env: BTreeMap<String, String>,
     project: Option<String>,
     what: Option<String>,
     cpu: Option<u64>,
@@ -40,6 +51,10 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     }
     rest.pop();
     let mut o = Options {
+        on: None,
+        budget: None,
+        parent: env::var("BOCK_JOB").ok(),
+        env: BTreeMap::new(),
         project: None,
         what: None,
         cpu: None,
@@ -49,10 +64,22 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
         limit: Duration::from_secs(3600),
         args,
     };
+    let mut here = false;
     let mut parser = lexopt::Parser::from_args(rest);
     while let Some(arg) = parser.next()? {
         match arg {
-            Long("here") => (),
+            Long("here") if o.on.is_none() => here = true,
+            Long("on") if !here && o.on.is_none() => o.on = Some(parser.value()?.string()?),
+            Long("env") => {
+                let name = parser.value()?.string()?;
+                if name.is_empty() || name.contains('=') {
+                    return Err("invalid environment name".into());
+                }
+                o.env.insert(
+                    name.clone(),
+                    env::var(&name).map_err(|_| format!("{name} missing or not UTF-8"))?,
+                );
+            }
             Long("project") => o.project = Some(parser.value()?.string()?),
             Long("what") => o.what = Some(parser.value()?.string()?),
             Long("cpu") => o.cpu = Some(parser.value()?.parse()?),
@@ -60,20 +87,27 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("alone") => o.alone = true,
             Long("now") if o.priority == Priority::Normal => o.priority = Priority::Now,
             Long("night") if o.priority == Priority::Normal => o.priority = Priority::Night,
-            Long("limit") => {
+            Long(flag @ ("limit" | "for")) => {
+                let limit = flag == "limit";
                 let value = parser.value()?.string()?;
                 let (n, m) = ["s", "m", "h"]
                     .into_iter()
                     .zip([1, 60, 3600])
                     .find_map(|(u, m)| value.strip_suffix(u).map(|s| (s, m)))
                     .ok_or("expected seconds, minutes or hours")?;
-                o.limit =
+                let d =
                     Duration::from_secs(n.parse::<u64>()?.checked_mul(m).ok_or("limit too large")?);
+                if limit {
+                    o.limit = d
+                } else {
+                    o.budget = Some(d)
+                }
             }
             _ => return Err(arg.unexpected().into()),
         }
     }
-    if o.cpu == Some(0) || o.mem == Some(0) || o.limit.is_zero() {
+    if o.cpu == Some(0) || o.mem == Some(0) || o.limit.is_zero() || o.budget == Some(Duration::ZERO)
+    {
         return Err("needs and limit must be positive".into());
     }
     Ok(o)
@@ -110,153 +144,371 @@ fn project(cwd: &Path) -> String {
     name(root)
 }
 
-pub fn run(o: Options, mask: u32) -> Result<Outcome> {
-    let store = Store::open()?;
-    let cwd = env::current_dir()?;
-    cwd.to_str().ok_or("working directory is not UTF-8")?;
-    let room = store.room()?;
-    let needs = Room {
-        cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
-        mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
-    };
-    let mut random = File::open("/dev/urandom")?;
-    let mut bytes = [0; 4];
-    random.read_exact(&mut bytes)?;
-    let id = format!("{:08x}", u32::from_ne_bytes(bytes));
-    let dir = store.dir(&id);
-    let job = Job {
-        id,
-        project: o.project.unwrap_or_else(|| project(&cwd)),
-        what: o.what.unwrap_or_else(|| name(Path::new(&o.args[0]))),
-        needs,
-        priority: o.priority,
-        alone: o.alone,
-        since: store::now(),
-    };
-    let l = store.look()?;
-    if let Ok(parent) = env::var("BOCK_JOB")
-        && l.q.running().any(|j| j.id == parent)
-    {
-        drop(l);
-        store::mask(mask);
-        let saved = io::stderr().as_fd().try_clone_to_owned()?;
-        let stderr = io::stdout().as_fd().try_clone_to_owned()?;
-        let err = Command::new(&o.args[0])
-            .args(&o.args[1..])
-            .stdin(Stdio::null())
-            .stderr(stderr)
-            .exec();
-        // SAFETY: restore the saved diagnostic descriptor after failed exec.
-        unsafe {
-            libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&saved), 2);
-        }
-        return Ok(Outcome::failed(&o.args[0], err));
-    }
-    if !needs.fits(room) {
-        return Ok(Outcome::new(2, "job exceeds room"));
-    }
-    p::signals(false);
-    fs::create_dir(&dir)?;
-    let request =
-        serde_json::json!({"job":job,"command":o.args,"folder":cwd,"limit":o.limit.as_secs()});
-    store::file(&dir.join("request.json"))?.write_all(&serde_json::to_vec(&request)?)?;
-    store::file(&dir.join("alive"))?;
-    store::file(&dir.join("output"))?;
-    let lease = store::file(&dir.join("lease"))?;
-    drop(l);
-    let task = Task {
-        store: &store,
-        job,
-        args: o.args,
-        limit: o.limit,
-        time: Timing::new(),
-        mask,
-        room,
-    };
-    let pid = p::fork()?;
-    if pid == 0 {
-        let mut registered = false;
-        let ok = task.keep(&mut registered).is_ok();
-        std::process::exit(if ok {
-            0
-        } else if registered {
-            76
-        } else {
-            2
-        })
-    }
-    Ok(follow(&task, pid, lease).unwrap_or_else(|e| Outcome::new(76, &e.to_string())))
+#[derive(Serialize, Deserialize, Default)]
+pub struct Request {
+    pub id: String,
+    pub offset: u64,
+    pub run: Option<Options>,
+    pub status: Option<bool>,
+    #[serde(default)]
+    pub cancel: bool,
 }
 
-fn follow(task: &Task, pid: i32, lease: File) -> Result<Outcome> {
-    let store = task.store;
-    let dir = store.dir(&task.job.id);
-    let mut output = store::file(&dir.join("output"))?;
-    let mut stdout = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    let mut buf = [0; libc::PIPE_BUF];
-    let mut pending = &[][..];
-    let mut next = clock();
-    let mut dead = None;
-    let mut broken = false;
-    let mut result = None;
-    loop {
-        if dead.is_none()
-            && let Some(code) = p::wait(pid, false)?
+#[derive(Serialize, Deserialize, Default)]
+struct Call {
+    on: Option<String>,
+    offset: u64,
+}
+
+pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
+    let start = clock();
+    let cwd = env::current_dir()?;
+    o.project.get_or_insert_with(|| project(&cwd));
+    o.what.get_or_insert_with(|| name(Path::new(&o.args[0])));
+    let mut bytes = [0; 4];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let id = format!("{:08x}", u32::from_ne_bytes(bytes));
+    let call = Call {
+        on: o.on.take(),
+        offset: 0,
+    };
+    invoke(
+        &Store::open()?,
+        call,
+        Request {
+            id,
+            run: Some(o),
+            ..Default::default()
+        },
+        mask,
+        start,
+    )
+}
+
+pub fn resume(prefix: &str, cancel: bool) -> Result<Outcome> {
+    let s = Store::open()?;
+    let mut found = None;
+    let l = s.look()?;
+    for dir in ["jobs", "calls"] {
+        for entry in fs::read_dir(s.0.join(dir))? {
+            let path = entry?.path();
+            let Some(id) = path.file_stem().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !store::valid(id)
+                || !id.starts_with(prefix)
+                || path
+                    != s.0.join(dir).join(if dir == "jobs" {
+                        id.into()
+                    } else {
+                        format!("{id}.json")
+                    })
+            {
+                continue;
+            }
+            if found.replace(id.to_owned()).is_some_and(|old| old != id) {
+                if cancel && l.q.jobs.iter().any(|j| j.job.id.starts_with(prefix)) {
+                    drop(l);
+                    return crate::status::cancel(&s, prefix);
+                }
+                return Err("ambiguous job number".into());
+            }
+        }
+    }
+    let id = found.unwrap_or_else(|| prefix.into());
+    let data = store::read(&s.0.join(format!("calls/{id}.json")))?;
+    let call: Call = match data {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => Call::default(),
+    };
+    drop(l);
+    if cancel && call.on.is_none() {
+        return crate::status::cancel(&s, &id);
+    }
+    if !store::valid(&id) {
+        return Ok(unknown());
+    }
+    invoke(
+        &s,
+        call,
+        Request {
+            id,
+            cancel,
+            ..Default::default()
+        },
+        0,
+        clock(),
+    )
+}
+
+fn invoke(
+    s: &Store,
+    mut call: Call,
+    mut req: Request,
+    mask: u32,
+    start: Duration,
+) -> Result<Outcome> {
+    p::signals(false);
+    req.offset = call.offset;
+    let deadline = req
+        .run
+        .as_ref()
+        .and_then(|o| o.budget)
+        .and_then(|d| start.checked_add(d));
+    let path = s.0.join(format!("calls/{}.json", req.id));
+    if req.run.is_some() {
+        let _lock = s.lock()?;
+        if path.try_exists()? || s.dir(&req.id).try_exists()? {
+            return Err("job number collision".into());
+        }
+        store::save(&path, &call)?;
+    }
+    let mut end = if let Some(host) = &call.on {
+        wire::remote(host, &mut req, deadline)?
+    } else {
+        serve(s, &mut req, mask, &mut Link::stdio(false)?, deadline)?
+    };
+    if !req.cancel {
+        call.offset = req.offset;
+        let _lock = s.lock()?;
+        store::save(&path, &call)?;
+        if end.code == 75 && end.reason == "not finished"
+            || end.code == 76 && end.reason != "command exited"
         {
+            end.reason.push_str(&format!("; bock wait {}", req.id));
+        }
+    }
+    Ok(end)
+}
+
+fn unknown() -> Outcome {
+    Outcome::new(76, "never arrived, safe to run again")
+}
+
+pub fn serve(
+    store: &Store,
+    r: &mut Request,
+    mask: u32,
+    link: &mut Link,
+    deadline: Option<Duration>,
+) -> Result<Outcome> {
+    let id = &r.id;
+    if !store::valid(id) {
+        return Err("invalid job number".into());
+    }
+    let dir = store.dir(id);
+    let l = store.look()?;
+    let mut pid = None;
+    let queued = l.q.jobs.iter().any(|e| e.job.id == *id);
+    let exists = dir.try_exists()?;
+    let done = exists && store::read(&dir.join("result.json"))?.is_some();
+    if let Some(o) = r.run.take() {
+        if o.args.first().is_none_or(String::is_empty)
+            || o.env
+                .iter()
+                .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
+        {
+            return Err("invalid request".into());
+        }
+        let cwd = env::current_dir()?;
+        cwd.to_str().ok_or("working directory is not UTF-8")?;
+        let room = store.room()?;
+        if l.q.running().any(|j| Some(&j.id) == o.parent.as_ref()) {
+            if link.far() {
+                return Err("would wait for itself; use bock run without --on".into());
+            }
+            drop(l);
+            store::mask(mask);
+            let saved = io::stderr().as_fd().try_clone_to_owned()?;
+            let stderr = io::stdout().as_fd().try_clone_to_owned()?;
+            let err = Command::new(&o.args[0])
+                .args(&o.args[1..])
+                .stdin(Stdio::null())
+                .stderr(stderr)
+                .exec();
+            // SAFETY: restore the saved diagnostic descriptor after failed exec.
+            unsafe {
+                libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&saved), 2);
+            }
+            return Ok(Outcome::failed(&o.args[0], err));
+        }
+
+        let request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
+            "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>(),"parent":o.parent});
+        let path = dir.join("request.json");
+        if exists && let Some(old) = store::read(&path)? {
+            if serde_json::from_slice::<serde_json::Value>(&old)? != request {
+                return Err("different request for same number".into());
+            }
+        } else {
+            if queued || done {
+                return Err("missing request".into());
+            }
+            if !exists {
+                fs::create_dir(&dir)?
+            }
+            store::save(&path, &request)?;
+        }
+        if !queued && !done {
+            let needs = Room {
+                cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
+                mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
+            };
+            if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
+                return Err("job exceeds room".into());
+            }
+            let job = Job {
+                id: id.clone(),
+                project: o.project.ok_or("missing project")?,
+                what: o.what.ok_or("missing what")?,
+                needs,
+                priority: o.priority,
+                alone: o.alone,
+                since: store::now(),
+            };
+            store::file(&dir.join("output"))?;
+            store::file(&dir.join("lease"))?.set_len(u64::from(o.budget.is_some()))?;
+            let alive = store::file(&dir.join("alive"))?;
+            if alive.try_lock().is_ok() {
+                let task = Task {
+                    store,
+                    job,
+                    args: o.args,
+                    env: o.env,
+                    limit: o.limit,
+                    time: Timing::new(),
+                    mask,
+                    room,
+                };
+                drop(alive);
+                drop(l);
+                let child = p::fork()?;
+                if child == 0 {
+                    let mut registered = false;
+                    let ok = task.keep(&mut registered).is_ok();
+                    std::process::exit(if ok {
+                        0
+                    } else if registered {
+                        76
+                    } else {
+                        2
+                    })
+                }
+                pid = Some(child);
+            } else {
+                drop(l)
+            }
+        } else {
+            drop(l)
+        }
+    } else {
+        if !exists || !done && !queued && store::file(&dir.join("alive"))?.try_lock().is_ok() {
+            return Ok(unknown());
+        }
+        if !done {
+            store::file(&dir.join("lease"))?.set_len(0)?;
+        }
+        drop(l);
+    }
+    Ok(follow(store, r, pid, link, deadline).unwrap_or_else(|e| Outcome::new(76, &e.to_string())))
+}
+
+fn follow(
+    store: &Store,
+    r: &mut Request,
+    mut pid: Option<i32>,
+    link: &mut Link,
+    deadline: Option<Duration>,
+) -> Result<Outcome> {
+    let dir = store.dir(&r.id);
+    let lease = store::file(&dir.join("lease"))?;
+    let mut output = store::file(&dir.join("output"))?;
+    output.seek(SeekFrom::Start(r.offset))?;
+    let time = Timing::new();
+    let mut next = clock();
+    let mut look = next;
+    let mut dead = None;
+    let mut cancelled = false;
+    let mut result = None;
+    let mut buf = [0; 16384];
+    loop {
+        if let Some(child) = pid
+            && let Some(code) = p::wait(child, false)?
+        {
+            pid = None;
             if code == 2 {
                 return Ok(Outcome::new(2, "cannot join queue"));
             }
             dead = Some(clock());
+            look = clock();
         }
-        if result.is_none() && (dead.is_some() || pending.is_empty() || broken) {
-            let look = dead.map(|_| store.look()).transpose()?;
+        if result.is_none() && clock() >= look {
+            let l = if pid.is_none() {
+                Some(store.look()?)
+            } else {
+                None
+            };
             if let Some(data) = store::read(&dir.join("result.json"))? {
                 result = Some(serde_json::from_slice(&data)?);
-            } else if let (Some(l), Some(when)) = (look, dead)
-                && (!l.q.jobs.iter().any(|e| e.job.id == task.job.id)
-                    || clock() - when > task.time.patience + Duration::from_secs(5))
+            } else if let Some(l) = l
+                && ((!l.q.jobs.iter().any(|e| e.job.id == r.id)
+                    && store::file(&dir.join("alive"))?.try_lock().is_ok())
+                    || dead.is_some_and(|t| clock() - t > time.patience + Duration::from_secs(5)))
             {
                 result = Some(Outcome::new(76, "keeper lost"));
             }
+            look = clock() + time.tick();
         }
-        if p::CANCEL.load(Ordering::Relaxed) && !broken {
+        if link.far() {
+            match link.receive()? {
+                Some(Frame::Heartbeat(true)) => lease.set_modified(SystemTime::now())?,
+                Some(Frame::Cancel(true)) => {
+                    store::file(&dir.join("cancel"))?;
+                }
+                None => (),
+                _ => return Err("invalid frame".into()),
+            }
+        } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
             store::file(&dir.join("cancel"))?;
-            broken = true;
+            cancelled = true;
+            link.clear();
+        }
+        if !cancelled
+            && deadline.is_some_and(|t| clock() >= t)
+            && (result.is_none() || !link.empty())
+        {
+            lease.set_modified(SystemTime::now())?;
+            return Ok(Outcome::new(75, "not finished"));
         }
         if clock() >= next {
-            // A new time needs no space, so a build that fills the disk keeps its caller.
-            lease.set_modified(SystemTime::now())?;
-            next = clock() + (task.time.lease / 8).min(Duration::from_secs(15));
-        }
-        if !broken {
-            if pending.is_empty() {
-                let n = output.read(&mut buf)?;
-                pending = &buf[..n];
+            if !link.far() {
+                lease.set_modified(SystemTime::now())?
+            } else if link.empty() {
+                link.send(Frame::Heartbeat(true))?
             }
-            if !pending.is_empty() {
-                if p::writable(1, task.time.tick()) {
-                    match stdout.write(pending) {
-                        Ok(n) if n > 0 => pending = &pending[n..],
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                ErrorKind::WouldBlock | ErrorKind::Interrupted
-                            ) =>
-                        {
-                            sleep(task.time.tick())
-                        }
-                        _ => p::CANCEL.store(true, Ordering::Relaxed),
-                    }
+            next = clock() + time.beat();
+        }
+        if link.empty() {
+            let n = if cancelled { 0 } else { output.read(&mut buf)? };
+            if n != 0 {
+                if link.far() {
+                    link.send(Frame::Output(n))?
                 }
+                link.append(&buf[..n]);
+            } else if let Some(end) = result {
+                if let Some(child) = pid {
+                    p::wait(child, true)?;
+                }
+                return Ok(end);
+            } else {
+                sleep(time.tick());
                 continue;
             }
         }
-        if let Some(data) = result {
-            if dead.is_none() {
-                p::wait(pid, true)?;
-            }
-            return Ok(data);
+        match link.flush(time.tick()) {
+            Ok(n) => r.offset += n as u64,
+            Err(e) if link.far() => return Err(e),
+            Err(_) => p::CANCEL.store(true, Ordering::Relaxed),
         }
-        sleep(task.time.tick())
     }
 }

@@ -119,7 +119,7 @@ fn room_and_nesting() {
 fn reject_invalid_state_and_options() {
     let h = Home::new();
     for args in [
-        &["run", "--on", "studio", "--", "true"][..],
+        &["run", "--on", "-bad", "--", "true"][..],
         &["run", "--now", "--night", "--", "true"],
         &["wait"],
         &["status", "--bad"],
