@@ -88,19 +88,34 @@ pub fn hash(input: &mut impl Read, mut out: impl Write) -> Result<(String, u64)>
     }
     Ok((format!("{:x}", h.finalize()), size))
 }
-fn kind(d: &File, n: &str) -> rustix::io::Result<FileType> {
+fn kind(d: &File, n: impl rustix::path::Arg) -> rustix::io::Result<FileType> {
     Ok(FileType::from_raw_mode(
         statat(d, n, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
     ))
 }
-fn open(d: &File, n: &str, flags: OFlags) -> rustix::io::Result<File> {
-    Ok(openat(
+fn open(d: &File, n: impl rustix::path::Arg, flags: OFlags) -> Result<File> {
+    let f: File = openat(
         d,
         n,
         flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )?
-    .into())
+    .into();
+    if flags.contains(OFlags::DIRECTORY) {
+        same_device(d.metadata()?.dev(), f.metadata()?.dev())?;
+    }
+    Ok(f)
+}
+fn same_device(a: u64, b: u64) -> rustix::io::Result<()> {
+    if a != b {
+        return Err(Errno::XDEV);
+    }
+    Ok(())
+}
+#[test]
+fn devices() {
+    assert!(same_device(1, 1).is_ok());
+    assert!(same_device(1, 2).is_err());
 }
 fn writable(d: &File) -> Result<()> {
     let bits = d.metadata()?.mode() & 0o777;
@@ -109,25 +124,25 @@ fn writable(d: &File) -> Result<()> {
     }
     Ok(())
 }
-fn children(d: &File) -> Result<Vec<String>> {
+fn children(d: &File) -> Result<Vec<std::ffi::CString>> {
     let mut names = vec![];
     for e in Dir::read_from(d)? {
         let e = e?;
-        let n = e.file_name().to_str()?;
-        if n != "." && n != ".." {
+        let n = e.file_name();
+        if n != c"." && n != c".." {
             names.push(n.to_owned())
         }
     }
     Ok(names)
 }
-fn remove(d: &File, n: &str) -> Result<()> {
+pub fn remove(d: &File, n: impl rustix::path::Arg + Copy) -> Result<()> {
     let flags = match kind(d, n) {
         Err(Errno::NOENT) => return Ok(()),
         Ok(FileType::Directory) => {
             let sub = open(d, n, OFlags::DIRECTORY)?;
             writable(&sub)?;
             for name in children(&sub)? {
-                remove(&sub, &name)?
+                remove(&sub, name.as_c_str())?
             }
             AtFlags::REMOVEDIR
         }
@@ -140,12 +155,13 @@ fn remove(d: &File, n: &str) -> Result<()> {
     Ok(())
 }
 // Each lookup consumes exactly one component relative to an already pinned directory.
-pub fn walk(root: &File, path: &str, create: bool, repair: bool) -> Result<Option<File>> {
+pub fn walk(root: &File, path: &str, mask: Option<u32>, repair: bool) -> Result<Option<File>> {
     let mut d = root.try_clone()?;
     for part in path.split('/').filter(|p| !p.is_empty()) {
         if repair {
             writable(&d)?
         }
+        let create = mask.is_some();
         match kind(&d, part) {
             Ok(FileType::Directory) => (),
             Err(Errno::NOENT) if !create => return Ok(None),
@@ -159,7 +175,7 @@ pub fn walk(root: &File, path: &str, create: bool, repair: bool) -> Result<Optio
                     }
                     remove(&d, part)?
                 }
-                mkdirat(&d, part, Mode::from_raw_mode(0o777))?;
+                mkdir(&d, part, mask.unwrap())?;
             }
         }
         d = open(&d, part, OFlags::DIRECTORY)?;
@@ -168,6 +184,14 @@ pub fn walk(root: &File, path: &str, create: bool, repair: bool) -> Result<Optio
         writable(&d)?
     }
     Ok(Some(d))
+}
+fn mkdir(d: &File, n: &str, mask: u32) -> Result<()> {
+    mkdirat(d, n, Mode::RWXU)?;
+    fchmod(
+        open(d, n, OFlags::DIRECTORY)?,
+        Mode::from_raw_mode((0o777 & !mask) as _),
+    )?;
+    Ok(())
 }
 fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
@@ -197,7 +221,9 @@ fn snapshot(
             } else {
                 hash(&mut f, io::sink())?
             };
-            if size != before.len() || before.modified()? != f.metadata()?.modified()? {
+            if recursive
+                && (size != before.len() || before.modified()? != f.metadata()?.modified()?)
+            {
                 return Err("file changed during copy".into());
             }
             Kind::Data(h, size, before.mode() & 0o111 != 0)
@@ -214,7 +240,13 @@ fn snapshot(
     if k == Kind::Dir {
         let sub = open(d, n, OFlags::DIRECTORY)?;
         for child in children(&sub)? {
-            snapshot(&sub, &format!("{path}/{child}"), list, cache, true)?
+            snapshot(
+                &sub,
+                &format!("{path}/{}", child.to_str()?),
+                list,
+                cache,
+                true,
+            )?
         }
     }
     Ok(())
@@ -222,18 +254,29 @@ fn snapshot(
 pub fn results(root: &File, roots: &[String], cache: &Path) -> Result<List> {
     let mut list = vec![];
     for path in roots {
-        if let Some(d) = walk(root, split(path).0, false, false)? {
+        if let Some(d) = walk(root, split(path).0, None, false)? {
             snapshot(&d, path, &mut list, Some(cache), true)?
         }
     }
     check(&list, Some(roots))?;
     Ok(list)
 }
-fn git(root: &Path, prefix: &str, list: &mut List, cache: Option<&Path>) -> Result<()> {
+fn git(
+    root: &Path,
+    prefix: &str,
+    visit: &mut impl FnMut(&File, &str) -> Result<()>,
+    quiet: bool,
+) -> Result<()> {
     let base = root.join(prefix);
     let dir = File::open(&base)?;
     let output = |args: &[&str]| -> Result<Vec<String>> {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"GIT_") {
+                cmd.env_remove(key);
+            }
+        }
+        let out = cmd
             .current_dir(&base)
             .args(["ls-files", "-z"])
             .args(args)
@@ -264,15 +307,19 @@ fn git(root: &Path, prefix: &str, list: &mut List, cache: Option<&Path>) -> Resu
         }
         if full.to_lowercase().split('/').any(|p| {
             p.starts_with(".env")
+                || p.strip_prefix(".bock-")
+                    .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
                 || [".pem", ".key", ".p8", ".p12", ".jks", ".keystore"]
                     .iter()
                     .any(|s| p.ends_with(s))
         }) {
-            eprintln!("bock: omitted {full:?}");
+            if !quiet {
+                eprintln!("bock: omitted {full:?}");
+            }
             continue;
         }
         let (parent, n) = split(path);
-        let d = match walk(&dir, parent, false, false) {
+        let d = match walk(&dir, parent, None, false) {
             Err(e) if e.downcast_ref() == Some(&Errno::NOTDIR) => continue,
             other => match other? {
                 Some(d) => d,
@@ -281,22 +328,69 @@ fn git(root: &Path, prefix: &str, list: &mut List, cache: Option<&Path>) -> Resu
         };
         if matches!(kind(&d, n), Ok(FileType::Directory)) {
             if modules.contains(path) && kind(&open(&d, n, OFlags::DIRECTORY)?, ".git").is_ok() {
-                git(root, &format!("{full}/"), list, cache)?
-            } else if entry.ends_with('/') {
+                git(root, &format!("{full}/"), visit, quiet)?
+            } else if !quiet && entry.ends_with('/') {
                 eprintln!("bock: omitted nested repository {full:?}")
             }
         } else {
-            snapshot(&d, &full, list, cache, false)?
+            if kind(&d, n) != Err(Errno::NOENT) {
+                visit(&d, &full)?
+            }
         }
     }
     Ok(())
 }
 pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
-    for _ in 0..3 {
+    let stamp = |p: &str| -> Result<_> {
+        let m = root.join(p).symlink_metadata()?;
+        Ok((
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ))
+    };
+    for attempt in 1..=3 {
         let mut list = vec![];
-        match git(root, "", &mut list, cache) {
-            Err(e) if e.to_string() == "file changed during copy" => continue,
-            r => r?,
+        let mut seen = HashMap::new();
+        let scan = git(
+            root,
+            "",
+            &mut |d, p| {
+                seen.insert(p.to_owned(), stamp(p)?);
+                snapshot(d, p, &mut list, cache, false)
+            },
+            attempt > 1,
+        );
+        if let Err(e) = scan {
+            if attempt < 3
+                && (e
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    || e.downcast_ref() == Some(&Errno::NOENT))
+            {
+                continue;
+            }
+            return Err(e);
+        }
+        let mut changed = false;
+        git(
+            root,
+            "",
+            &mut |_, p| {
+                changed |= seen.remove(p) != stamp(p).ok();
+                Ok(())
+            },
+            true,
+        )?;
+        if changed || !seen.is_empty() {
+            if attempt < 3 {
+                continue;
+            }
+            eprintln!("bock: files changed while copying; using last list");
         }
         list.sort_by(|a, b| a.0.cmp(&b.0));
         list.dedup();
@@ -305,18 +399,31 @@ pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
     }
     Err("files keep changing".into())
 }
-pub fn delete(root: &File, path: &str) -> Result<()> {
-    let (parent, n) = split(path);
-    if let Some(d) = walk(root, parent, false, true)?
-        && !matches!(kind(&d, n), Ok(FileType::Directory))
-    {
-        remove(&d, n)?
+pub fn delete(root: &File, path: &str, result: bool) -> Result<()> {
+    let (mut parent, n) = split(path);
+    let Some(d) = walk(root, parent, None, true)? else {
+        return Ok(());
+    };
+    if !result && matches!(kind(&d, n), Ok(FileType::Directory)) {
+        return Ok(());
+    }
+    remove(&d, n)?;
+    d.sync_all()?;
+    while !result && !parent.is_empty() {
+        let (up, name) = split(parent);
+        let dir = walk(root, up, None, true)?.ok_or("missing parent")?;
+        match unlinkat(&dir, name, AtFlags::REMOVEDIR) {
+            Err(Errno::NOTEMPTY | Errno::EXIST) => break,
+            r => r?,
+        }
+        dir.sync_all()?;
+        parent = up;
     }
     Ok(())
 }
 pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Result<()> {
     let (parent, n) = split(path);
-    let d = walk(root, parent, true, true)?.unwrap();
+    let d = walk(root, parent, Some(mask), true)?.unwrap();
     let current = kind(&d, n);
     match k {
         Kind::Link(t)
@@ -343,7 +450,7 @@ pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Resu
     }
     remove(&d, n)?;
     match k {
-        Kind::Dir => mkdirat(&d, n, Mode::RWXU)?,
+        Kind::Dir => mkdir(&d, n, mask)?,
         Kind::Link(t) => symlinkat(t.as_str(), &d, n)?,
         Kind::Data(h, size, x) => {
             let mut out: File = openat(
@@ -368,20 +475,14 @@ pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Resu
 pub fn install(dest: &crate::folders::Destination, list: &List, cache: &Path) -> Result<()> {
     let roots = &dest.bring;
     let mask = dest.mask;
-    let root = walk(
-        &File::open("/")?,
-        dest.root.to_str().ok_or("not UTF-8")?,
-        false,
-        false,
-    )?
-    .ok_or("missing project")?;
+    let root = File::open(&dest.root)?;
     for path in roots {
         if !list.iter().any(|(p, _)| p == path) {
             eprintln!("bock: missing result {path:?}");
             continue;
         }
         let (parent, n) = split(path);
-        let d = walk(&root, parent, true, false)?.unwrap();
+        let d = walk(&root, parent, Some(mask), false)?.unwrap();
         let tmp = format!(".bock-{}", random()?);
         mkdirat(&d, tmp.as_str(), Mode::RWXU)?;
         let stage = open(&d, &tmp, OFlags::DIRECTORY)?;

@@ -114,7 +114,7 @@ impl Plan {
         plan.check()?;
         for path in &bring {
             if let Some((parent, _)) = path.rsplit_once('/') {
-                files::walk(&File::open(&root)?, parent, false, false)?;
+                files::walk(&File::open(&root)?, parent, None, false)?;
             }
         }
         Ok((plan, Destination { root, bring, mask }))
@@ -172,12 +172,19 @@ impl Plan {
             if !files::valid(p) {
                 return Err("bad old list".into());
             }
-            files::delete(&root, p)?
+            files::delete(&root, p, false)?
         }
         for (p, k) in &self.list {
             files::apply(&root, p, k, &folder.join("blobs"), self.mask)?
         }
-        let cwd = files::walk(&root, &self.sub, true, true)?.unwrap();
+        for path in &self.bring {
+            files::delete(&root, path, true)?;
+        }
+        let cwd = files::walk(&root, &self.sub, Some(self.mask), true)?.unwrap();
+        if let Some(path) = std::env::var_os("BOCK_TEST_PREPARE_GATE") {
+            let gate = File::open(path)?;
+            gate.lock()?;
+        }
         rustix::process::fchdir(cwd)?;
         store::save(&path, &self.list)
     }

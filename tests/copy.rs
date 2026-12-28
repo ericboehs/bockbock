@@ -175,7 +175,14 @@ fn interrupted_union() {
         for j in 0..3 {
             fs::write(p.repo.join(format!("new{j}")), vec![j as u8; 4_000_000]).unwrap()
         }
-        let mut job = p.run(&["--what", "copy"], "true").spawn().unwrap();
+        let gate = p.local.root.join("gate");
+        let lock = fs::File::create(&gate).unwrap();
+        lock.lock().unwrap();
+        let mut job = p
+            .run(&["--what", "copy"], "true")
+            .env("BOCK_TEST_PREPARE_GATE", gate)
+            .spawn()
+            .unwrap();
         let entry = p.far.find("copy");
         let keeper = entry["keeper"].as_i64().unwrap() as i32;
         until(|| w.join(format!("new{i}")).exists());
@@ -241,7 +248,7 @@ fn warm_incremental() {
     let run = |s| check(p.run(&[], s).env("MODE", "count"), 0);
     let bytes = || p.far.root.join("bytes").metadata().unwrap().len();
     run(
-        "test -x bin && test -L link && test ! -s empty && test $(wc -c < large) = 20971520; echo made > product",
+        "test -x bin; test -L link; test ! -s empty; test $(wc -c < large) = 20971520; echo made > product",
     );
     assert!(bytes() > 20000000);
     let w = p.work();
@@ -254,9 +261,7 @@ fn warm_incremental() {
     p.put("new", "fresh");
     fs::rename(p.repo.join("bin"), p.repo.join("renamed")).unwrap();
     fs::remove_file(p.repo.join("empty")).unwrap();
-    run(
-        "test ! -e bin && test ! -e empty && test -x renamed && test -f new && test -f product; cat link",
-    );
+    run("test ! -e bin; test ! -e empty; test -x renamed; test -f new; test -f product; cat link");
     assert_eq!(read(w.join("tracked")), "other");
     assert_ne!(stamp(), t);
     p.put("tracked", "first");
@@ -272,6 +277,7 @@ fn inventory() {
     p.put("out/ignore", "x");
     fs::create_dir(p.repo.join("d")).unwrap();
     p.put("visible", "yes");
+    p.put(&format!(".bock-{}", "a".repeat(32)), "left");
     git(&p.repo, &["init", "-q", "nested"]);
     let secrets = [
         ".EnV.prod",
@@ -293,6 +299,70 @@ fn inventory() {
     for n in secrets.into_iter().chain(["nested"]) {
         assert!(err.contains(n), "{err}")
     }
+}
+#[test]
+fn inventory_rechecked() {
+    let p = Pair::new();
+    p.put("a", "old");
+    let shim = p.local.root.join("git");
+    write(
+        &shim,
+        r#"#!/bin/sh
+if test -f "$FAR/again"; then echo fresh > tmp; mv tmp a; fi
+touch "$FAR/again"
+exec "$REAL" "$@"
+"#,
+    );
+    private(&shim, 0o700);
+    let git = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let o = check(
+        p.run(&[], "cat a")
+            .env("REAL", String::from_utf8(git.stdout).unwrap().trim())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    p.local.root.display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            ),
+        0,
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("files changed while copying"));
+    assert_eq!(o.stdout, b"fresh\n");
+}
+#[test]
+fn prune_and_modes() {
+    let p = Pair::new();
+    fs::create_dir_all(p.repo.join("a/b")).unwrap();
+    p.put("a/b/file", "text");
+    use std::os::unix::process::CommandExt;
+    let mut c = p.run(&["--bring", "out"], "mkdir -p out/d; touch out/d/f");
+    // SAFETY: only change the mask in the forked test child.
+    unsafe {
+        c.pre_exec(|| {
+            libc::umask(0o027);
+            Ok(())
+        });
+    }
+    check(&mut c, 0);
+    use std::os::unix::fs::PermissionsExt;
+    for d in [p.work().join("a/b"), p.repo.join("out/d")] {
+        assert_eq!(d.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+    }
+    fs::remove_file(p.repo.join("a/b/file")).unwrap();
+    p.call("test ! -e a");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn raw_names() {
+    let p = Pair::new();
+    p.call(r#"mkdir a; touch "a/$(printf '\377')""#);
+    p.put("a", "file");
+    p.call("test -f a");
 }
 #[test]
 fn delete_only_manifest_paths() {
@@ -452,7 +522,9 @@ fn repositories() {
             &[],
             "test -f file; test $(cat ../deps/lib) = dirty; test ! -e ../.git",
         )
-        .current_dir(p.repo.join("sub")),
+        .current_dir(p.repo.join("sub"))
+        .env("GIT_DIR", "/nonexistent")
+        .env("GIT_INDEX_FILE", "/nonexistent"),
         0,
     );
     let tree = p.local.root.join("tree");
