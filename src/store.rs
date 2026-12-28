@@ -113,7 +113,7 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     f.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
 }
-fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     open(path, false)?;
     let temp = path.with_extension("tmp");
     let mut f = file(&temp)?;
@@ -185,6 +185,9 @@ impl Store {
             let lock = file(&store.0.join("lock"))?;
             lock.lock()?;
             let jobs = store.0.join("jobs");
+            let calls = store.0.join("calls");
+            fs::create_dir_all(&calls)?;
+            directory(&calls)?;
             let queue = store.0.join("queue.json");
             // jobs/ comes last: with it but without queue.json, something was lost.
             if !jobs.try_exists()? {
@@ -201,6 +204,20 @@ impl Store {
         self.0.join("jobs").join(id)
     }
     fn clean(&self, q: &Queue) -> Result<()> {
+        for e in fs::read_dir(self.0.join("calls"))?.flatten() {
+            let path = e.path();
+            if path.extension().is_some_and(|s| s == "json")
+                && path.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
+                && let Ok(Some(file)) = open(&path, false)
+                && file
+                    .metadata()?
+                    .modified()?
+                    .elapsed()
+                    .is_ok_and(|d| d.as_secs() > 172800)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
         for e in fs::read_dir(self.0.join("jobs"))?.flatten() {
             let id = e.file_name().to_string_lossy().into_owned();
             let p = e.path();
@@ -222,6 +239,7 @@ impl Store {
             }
             for name in [
                 "request.json",
+                "request.tmp",
                 "alive",
                 "output",
                 "cancel",
@@ -307,9 +325,9 @@ impl Locked<'_> {
             }
         }
         let reason = if e.running {
-            "job lost"
+            "lost, it may have done part of its work"
         } else {
-            "never started"
+            "never started, safe to run again"
         };
         self.finish(i, Outcome::new(76, reason))
     }
