@@ -246,19 +246,18 @@ fn cut_waiting_running_and_finished() {
             p.far.pid("held");
         }
         let mut run = Running::start(
-            &mut p
-                .cmd(&[
-                    "run",
-                    "--on",
-                    "studio",
-                    "--use",
-                    "simulator",
-                    "--",
-                    "sh",
-                    "-c",
-                    &format!("echo $BOCK_SIMULATOR >> count; {GATE}"),
-                ])
-                .env("MODE", "follow"),
+            p.cmd(&[
+                "run",
+                "--on",
+                "studio",
+                "--use",
+                "simulator",
+                "--",
+                "sh",
+                "-c",
+                &format!("echo $BOCK_SIMULATOR >> count; {GATE}"),
+            ])
+            .env("MODE", "follow"),
         );
         let dir = p.dir();
         let mut prefix = vec![];
