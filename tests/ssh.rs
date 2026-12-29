@@ -61,6 +61,9 @@ case ${MODE:-} in
         sleep "$DELAY"
         { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
     ';;
+  lost)
+    perl "$FAR/peer" "$BIN" far | { read -r hello; echo "$hello"; cat >/dev/null; }
+    exit;;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
   version) echo '{"bock":4}'; exit 0;;
@@ -492,6 +495,24 @@ fn history_remote() {
         let out = call(&mut p.cmd(&args), 0);
         assert_eq!(out.stdout, expected.stdout);
         assert!(String::from_utf8(out.stdout).unwrap().contains("sh"));
+    }
+}
+#[test]
+fn lost_pause_answer() {
+    let p = Pair::new();
+    for (args, paused) in [
+        (&["pause", "--on", "studio", "2h"][..], true),
+        (&["resume", "--on", "studio"][..], false),
+    ] {
+        let n = p.connections().len();
+        call(p.cmd(args).env("MODE", "fail"), 2);
+        let out = call(p.cmd(args).env("MODE", "lost"), 76);
+        says(
+            &out,
+            "may have taken effect; look at bock status --on studio",
+        );
+        assert_eq!(p.connections().len(), n + 2);
+        assert_eq!(p.far.status().get("paused_until").is_some(), paused);
     }
 }
 #[test]

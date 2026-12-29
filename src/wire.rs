@@ -643,7 +643,11 @@ mv -f "$t" bock"#,
 
 pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Result<Outcome> {
     let req_once = req.status.is_some() || req.cancel;
-    let sent = req.run.is_none().then(crate::store::now);
+    let mutation = matches!(
+        req.status,
+        Some(status::Query::Pause(_) | status::Query::Resume)
+    );
+    let sent = (req.run.is_none() && !mutation).then(crate::store::now);
     let mut session = Session {
         copying: req.run.as_ref().is_some_and(|o| o.plan.is_some()),
         req,
@@ -666,11 +670,16 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
                 let end = session.talk(Link::new(Some(input.into()), output.into()), host);
                 // The unreaped child pins the process group, even on silence or a stopped ssh.
                 p::send(c.id() as i32, libc::SIGKILL);
-                c.wait()?;
-                end
+                c.wait().map_err(Into::into).and(end)
             }
             Err(e) => Err(e.into()),
         };
+        if mutation && session.sent.is_some() && !matches!(&result,Ok(end) if end.code!=76) {
+            return Ok(Outcome::new(
+                76,
+                &format!("may have taken effect; look at bock status --on {host}"),
+            ));
+        }
         if result.is_err()
             && let Some(end) = session.stop()
         {
