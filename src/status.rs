@@ -19,12 +19,20 @@ pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
 }
 
 pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
-    let room = s.room()?;
+    let (room, things) = s.room()?;
     let (q, held) = {
         let l = s.look()?;
         (l.q, l.held)
     };
-    let line = q.waiting();
+    let line = q.waiting(&things);
+    let mut totals = json!({});
+    for (n, count) in &things {
+        totals[n] = json!({"gives":count,"used":0});
+    }
+    for n in q.running().flat_map(|j| j.uses.keys()) {
+        let used = totals[n]["used"].as_u64().unwrap_or(0);
+        totals[n] = json!({"gives":things.get(n).copied().unwrap_or(0),"used":used+1});
+    }
     let mut running = vec![];
     let mut waiting = vec![];
     let used = q.used();
@@ -35,6 +43,9 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             "{} of {} processors, {} of {} GB in use\n",
             used.cpu, room.cpu, used.mem_gb, room.mem_gb
         )?;
+        for (n, v) in totals.as_object().unwrap() {
+            writeln!(out, "{n}: {} of {} in use", v["used"], v["gives"])?;
+        }
         if q.jobs.is_empty() {
             writeln!(out, "Nothing runs, nothing waits.")?
         }
@@ -63,8 +74,10 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             format!("{}m {}s", seconds / 60, seconds % 60)
         };
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
-            let why = if i == 0 || q.busy(j) {
-                q.blocked(j, room).unwrap_or_else(|| "ready".into())
+            let busy = q.busy(j, &things).is_some();
+            let why = if i == 0 || busy {
+                q.blocked(j, room, &things)
+                    .unwrap_or_else(|| "ready".into())
             } else {
                 format!("waits for {}: {}", line[0].project, line[0].what)
             };
@@ -73,11 +86,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             value["why"] = json!(why);
             waiting.push(value);
             (
-                if i == 0 && !q.busy(j) {
-                    "NEXT"
-                } else {
-                    "WAITS"
-                },
+                if i == 0 && !busy { "NEXT" } else { "WAITS" },
                 format!("waits {age}: {why}"),
             )
         } else {
@@ -95,6 +104,12 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             row
         };
         if !json {
+            let mut detail = detail;
+            for (n, v) in &j.uses {
+                if let Some(v) = v {
+                    detail.push_str(&format!(" {n} #{v}"));
+                }
+            }
             writeln!(
                 out,
                 "{label:5}  {}  {:project$}  {:what$}  {:3} cpu  {:3} GB   {detail}",
@@ -106,7 +121,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
         writeln!(
             out,
             "{}",
-            json!({"version":1,"has":process::capacity(),"gives":room,"used":used,"running":running,"waiting":waiting})
+            json!({"things":totals,"version":1,"has":process::capacity(),"gives":room,"used":used,"running":running,"waiting":waiting})
         )?
     }
     Ok(())

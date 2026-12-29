@@ -9,7 +9,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     net::Shutdown,
     os::unix::{net::UnixStream, process::CommandExt},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::Ordering,
     thread::sleep,
     time::{Duration, SystemTime},
@@ -24,7 +24,7 @@ pub struct Task<'a> {
     pub limit: Duration,
     pub time: Timing,
     pub mask: u32,
-    pub room: Room,
+    pub room: (Room, Things),
 }
 
 struct Lease {
@@ -51,7 +51,7 @@ impl Task<'_> {
         Ok((clock() - lease.seen >= ttl).then_some("caller gone"))
     }
 
-    pub fn keep(&self) -> Result<()> {
+    pub fn keep(mut self) -> Result<()> {
         let result = self.run();
         if self.plan.is_some() {
             let _ = crate::folders::clean(self.store);
@@ -60,7 +60,7 @@ impl Task<'_> {
         }
         result
     }
-    fn run(&self) -> Result<()> {
+    fn run(&mut self) -> Result<()> {
         p::detach()?;
         let dir = self.store.dir(&self.job.id);
         // Both supervisor processes inherit this open description. Never explicitly unlock it.
@@ -93,7 +93,7 @@ impl Task<'_> {
             l.save()?;
             drop(l);
         }
-        let mut room = self.room;
+        let (mut room, mut things) = self.room.clone();
         let mut last = clock();
         let mut cancelled = None;
         loop {
@@ -107,13 +107,20 @@ impl Task<'_> {
                     if let Some(reason) = cancelled {
                         return l.finish(i, Outcome::new(143, reason));
                     }
-                    room = self.store.room().unwrap_or(room);
+                    (room, things) = self.store.room().unwrap_or((room, things));
+                    if let Some(n) = self.job.uses.keys().next()
+                        && !things.contains_key(n)
+                    {
+                        return l.finish(i, Outcome::new(2, &format!("unknown thing {n}")));
+                    }
                     if !self.job.needs.fits(room) {
                         return l.finish(i, Outcome::new(2, "job exceeds room"));
                     }
-                    if l.q.waiting()[0].id == self.job.id && l.q.blocked(&self.job, room).is_none()
+                    if l.q.waiting(&things)[0].id == self.job.id
+                        && l.q.blocked(&self.job, room, &things).is_none()
                     {
                         l.q.start(i, store::now());
+                        self.job = l.q.jobs[i].job.clone();
                         l.save()?;
                         break;
                     }
@@ -270,8 +277,8 @@ impl Task<'_> {
 
     fn exec(&self, out: File) -> std::io::Error {
         store::mask(self.mask);
-        Command::new(&self.args[0])
-            .args(&self.args[1..])
+        self.job
+            .command(&self.args)
             .envs(&self.env)
             .env("BOCK_JOB", &self.job.id)
             .env("BOCK_CPU", self.job.needs.cpu.to_string())

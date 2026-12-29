@@ -77,7 +77,7 @@ fn dispatch() -> Result<Option<Outcome>> {
         ("init-room", []) => {
             let s = Store::open()?;
             let path = s.0.join("room.toml");
-            let room = s.room()?;
+            let (room, _) = s.room()?;
             if !path.try_exists()? {
                 writeln!(
                     std::fs::File::create_new(path)?,

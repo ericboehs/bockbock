@@ -166,6 +166,8 @@ impl Outcome {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub things: Things,
     cpu: Option<u64>,
     mem_gb: Option<u64>,
     #[serde(default)]
@@ -298,20 +300,29 @@ impl Store {
     pub fn config(&self) -> Result<Config> {
         let path = self.0.join("room.toml");
         if let Some(bytes) = read(&path)? {
-            return toml::from_str(
+            let config: Config = toml::from_str(
                 std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", path.display()))?,
             )
-            .map_err(|e| format!("{}: {e}", path.display()).into());
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+            for (n, count) in &config.things {
+                if !thing(n) || *count == 0 {
+                    return Err(format!("room.toml: invalid thing {n} or count").into());
+                }
+            }
+            return Ok(config);
         }
         Ok(Config::default())
     }
-    pub fn room(&self) -> Result<Room> {
+    pub fn room(&self) -> Result<(Room, Things)> {
         let c = self.config()?;
         let r = process::capacity();
-        Ok(Room {
-            cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
-            mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
-        })
+        Ok((
+            Room {
+                cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
+                mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
+            },
+            c.things,
+        ))
     }
     pub fn lock(&self) -> Result<Locked<'_>> {
         let lock = file(&self.0.join("lock"))?;
@@ -327,11 +338,17 @@ impl Store {
         })?;
         let q: Queue =
             serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        if q.version != 1 {
+        if !matches!(q.version, 1 | 2) {
             return Err(format!("{}: unsupported queue version", path.display()).into());
         }
         for e in &q.jobs {
-            if !valid(&e.job.id) || e.guard.is_some_and(|g| g.pid <= 1) {
+            if e.job.uses.len() > 1
+                || e.job.uses.iter().any(|(n, v)| {
+                    q.version != 2 || !thing(n) || v.is_some() != e.running || *v == Some(0)
+                })
+                || !valid(&e.job.id)
+                || e.guard.is_some_and(|g| g.pid <= 1)
+            {
                 return Err("invalid queue entry".into());
             }
         }
@@ -377,7 +394,12 @@ impl Locked<'_> {
         };
         self.finish(i, Outcome::new(76, reason))
     }
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
+        self.q.version = if self.q.jobs.iter().any(|e| !e.job.uses.is_empty()) {
+            2
+        } else {
+            1
+        };
         save(&self.store.0.join("queue.json"), &self.q)
     }
     pub fn finish(&mut self, i: usize, result: Outcome) -> Result<()> {

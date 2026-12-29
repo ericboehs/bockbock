@@ -15,7 +15,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::Ordering,
     thread::sleep,
     time::{Duration, SystemTime},
@@ -37,6 +37,8 @@ pub struct Options {
     what: Option<String>,
     cpu: Option<u64>,
     mem: Option<u64>,
+    #[serde(rename = "use")]
+    thing: Option<String>,
     priority: Priority,
     alone: bool,
     limit: Duration,
@@ -81,6 +83,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("what") => o.what = Some(parser.value()?.string()?),
             Long("cpu") => o.cpu = Some(parser.value()?.parse()?),
             Long("mem") => o.mem = Some(parser.value()?.parse()?),
+            Long("use") if o.thing.is_none() => o.thing = Some(parser.value()?.string()?),
             Long("alone") => o.alone = true,
             Long("now") if o.priority == Priority::Normal => o.priority = Priority::Now,
             Long("night") if o.priority == Priority::Normal => o.priority = Priority::Night,
@@ -88,6 +91,9 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("for") => o.budget = Some(duration(&parser.value()?.string()?)?),
             _ => return Err(arg.unexpected().into()),
         }
+    }
+    if o.thing.as_deref().is_some_and(|n| !thing(n)) {
+        return Err("invalid thing name".into());
     }
     if o.cpu == Some(0) || o.mem == Some(0) {
         return Err("needs and limit must be positive".into());
@@ -371,7 +377,14 @@ pub fn serve(
             }
             let cwd = env::current_dir()?;
             cwd.to_str().ok_or("working directory is not UTF-8")?;
-            if l.q.running().any(|j| Some(&j.id) == o.parent.as_ref()) {
+            let parent = l.q.running().find(|j| Some(&j.id) == o.parent.as_ref());
+            if let Some(parent) = parent {
+                if let Some(n) = &o.thing
+                    && !parent.uses.contains_key(n)
+                {
+                    return Err(format!("outer job does not use {n}").into());
+                }
+                let mut command = parent.command(&o.args);
                 if link.far() {
                     return Err("would wait for itself; use bock run without --on".into());
                 }
@@ -379,11 +392,7 @@ pub fn serve(
                 store::mask(mask);
                 let saved = io::stderr().as_fd().try_clone_to_owned()?;
                 let stderr = io::stdout().as_fd().try_clone_to_owned()?;
-                let err = Command::new(&o.args[0])
-                    .args(&o.args[1..])
-                    .stdin(Stdio::null())
-                    .stderr(stderr)
-                    .exec();
+                let err = command.stdin(Stdio::null()).stderr(stderr).exec();
                 // SAFETY: restore the saved diagnostic descriptor after failed exec.
                 unsafe {
                     libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&saved), 2);
@@ -393,6 +402,9 @@ pub fn serve(
 
             let mut request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
+            if let Some(n) = &o.thing {
+                request["use"] = n.clone().into();
+            }
             if let Some(token) = &r.token {
                 request["token"] = token.clone().into();
             }
@@ -412,7 +424,12 @@ pub fn serve(
                 if started.is_some_and(|t| wire::expired(t, store::now())) {
                     return Ok(Outcome::new(76, "connection too old to start a job"));
                 }
-                let room = store.room()?;
+                let (room, things) = store.room()?;
+                if let Some(n) = &o.thing
+                    && !things.contains_key(n)
+                {
+                    return Err(format!("unknown thing {n}").into());
+                }
                 let needs = Room {
                     cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
                     mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
@@ -421,6 +438,7 @@ pub fn serve(
                     return Err("job exceeds room".into());
                 }
                 let mut job = Job {
+                    uses: o.thing.into_iter().map(|n| (n, None)).collect(),
                     id: id.clone(),
                     project: o.project.ok_or("missing project")?,
                     what: o.what.ok_or("missing what")?,
@@ -465,7 +483,7 @@ pub fn serve(
                         limit: o.limit,
                         time: Timing::new(),
                         mask,
-                        room,
+                        room: (room, things),
                     });
                 }
             }

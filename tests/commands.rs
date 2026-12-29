@@ -132,7 +132,7 @@ fn reject_invalid_state_and_options() {
     h.call(&["--version"], 0);
     let q = h.state.join("queue.json");
     h.call(&["status"], 0);
-    for bad in ["{", r#"{"version":2,"jobs":[],"counter":0,"turns":{}}"#] {
+    for bad in ["{", r#"{"version":3,"jobs":[],"counter":0,"turns":{}}"#] {
         write(&q, bad);
         h.call(&["run", "--", "true"], 2);
         assert_eq!(fs::read_to_string(&q).unwrap(), bad);
