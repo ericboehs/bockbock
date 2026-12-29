@@ -190,6 +190,18 @@ fn pause_snapshot() {
     assert!(!show(t - 1).contains("Paused"));
 }
 #[test]
+fn pause_broken_stdout() {
+    let h = Home::new();
+    for (args, paused) in [(&["pause", "2h"][..], true), (&["resume"][..], false)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = h.cmd().args(args).stdout(writer).output().unwrap();
+        assert_eq!(out.status.code(), Some(76), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("may have taken effect"));
+        assert_eq!(h.status().get("paused_until").is_some(), paused);
+    }
+}
+#[test]
 fn pause_file() {
     let h = Home::new();
     let path = h.state.join("pause.json");

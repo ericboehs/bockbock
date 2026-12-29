@@ -327,7 +327,9 @@ pub fn far(mask: u32) -> Result<()> {
         let store = Store::open()?;
         if let Some(query) = req.status {
             let mut data = vec![];
-            query.show(&store, &mut data)?;
+            if let Some(end) = query.show(&store, &mut data)? {
+                return Ok(end);
+            }
             let status = String::from_utf8(data)?;
             link.send(Frame::Status(status.lines().map(str::to_owned).collect()))?;
             return Ok(Outcome::new(0, "status"));

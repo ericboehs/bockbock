@@ -127,7 +127,7 @@ cancel ID
                 let end = wire::remote(host, &mut req, None)?;
                 return Ok((end.code != 0).then_some(end));
             } else {
-                query.show(&Store::open()?, &mut io::stdout().lock())?
+                return query.show(&Store::open()?, &mut io::stdout().lock());
             }
         }
         ("wait", args) => {

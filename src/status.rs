@@ -46,18 +46,19 @@ impl Store {
     }
 }
 impl Query {
-    pub fn show(self, s: &Store, out: &mut impl Write) -> Result<()> {
+    pub fn show(self, s: &Store, out: &mut impl Write) -> Result<Option<Outcome>> {
         let path = s.0.join("pause.json");
         let l = s.look()?;
+        let mut sync = Ok(());
         let msg = match self {
             Self::History(json) => {
                 drop(l);
-                return crate::history::show(s, json, out);
+                return crate::history::show(s, json, out).map(|_| None);
             }
-            Self::Status(json) => return show(l, s, json, out),
+            Self::Status(json) => return show(l, s, json, out).map(|_| None),
             Self::Pause(d @ 1..=86400) => {
                 let end = store::wall() + Duration::from_secs(d);
-                store::save(&path, &end)?;
+                sync = store::replace(&path, &end)?;
                 format!(
                     "Paused for {}; {} still running",
                     crate::history::age(d),
@@ -69,6 +70,7 @@ impl Query {
                 let bad = s.paused(store::wall()).is_err();
                 if path.symlink_metadata().is_ok() || bad {
                     std::fs::remove_file(path)?;
+                    sync = std::fs::File::open(&s.0).and_then(|d| d.sync_all());
                 }
                 if bad {
                     format!("Resumed; removed {BAD}")
@@ -78,7 +80,12 @@ impl Query {
             }
         };
         drop(l);
-        Ok(writeln!(out, "{msg}")?)
+        Ok(sync.and_then(|_| writeln!(out, "{msg}")).err().map(|e| {
+            Outcome::new(
+                76,
+                &format!("{e}; may have taken effect; look at bock status"),
+            )
+        }))
     }
 }
 fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
