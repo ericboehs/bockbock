@@ -32,6 +32,7 @@ bock wait --for 9m 7f3a9c2e                            (step 2)
 bock run --on studio --bring build/report.xml ...      (step 2 and 3)
 bock add studio                                        (step 3)
 bock files                                             (step 3)
+bock forget --on studio [PATH]
 bock run ios-tests          named jobs in .bock.toml   (step 4)
 bock run --use simulator ...                           (step 4)
 bock pause [--on studio] 2h
@@ -301,6 +302,15 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 - One job at a time per warm folder. A job whose folder is in use isn't in line yet: it doesn't hold up jobs of others, and it takes its place by its old arrival when the folder is free. `bock status` shows it with that reason.
 - `.git` isn't copied. A command that asks git questions gets no answer there.
 - Contents no job needs any more are deleted when a job ends. Warm folders unused for a week are deleted, and when the disk has less than 20 GB free, the ones unused longest. Never one that a job uses or waits for. `room.toml` can change both numbers (`keep_days`, `keep_free_gb`).
+
+**Forgetting.** `bock forget --on studio` deletes the warm folder of the working folder you are in, at once instead of after a week. `bock forget --on studio PATH` does it for the working folder at PATH, also when that no longer exists: say so after you removed a worktree. PATH is the top of the working folder, taken as it is, never a folder above it.
+
+- The folder is found by the part of its name that comes from this caller and that path, so it doesn't matter which `--project` the jobs named.
+- While a job uses it, waits for it or is still copying into it, nothing is deleted; the call ends with 2 and names the job. A copy that broke off no longer counts after 15 minutes.
+- If there is none, that's fine: it says so and ends with 0.
+- The folder is out of the way when the call returns; its space comes back shortly after. The next job from that path starts with a new folder.
+- Output and results of finished jobs aren't touched, so `bock wait` still brings them.
+- If the connection is lost before the answer came, it ends with 76. Asking again does no harm.
 
 **What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(later)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
 
