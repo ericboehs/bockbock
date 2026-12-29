@@ -71,7 +71,10 @@ run NAME [OPTIONS] [-- WORDS ...]   append words to a job from .bock.toml at the
   [--here | --on NAME] [--no-copy | --bring PATH ...] [--for DURATION] [--env NAME]
   [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night]
   [--limit Ns|Nm|Nh] [--use NAME]   reserve one numbered thing from [things] in room.toml
-status [--json] [--on NAME]
+status [--json] [--on NAME]       show the current room (including [[hours]] in room.toml)
+pause [--on NAME] Ns|Nm|Nh         stop new starts for up to 24h; running jobs continue
+resume [--on NAME]                 end a pause early
+history [--json] [--on NAME]      compare requests with measured use over the last 14 days
 files
 add NAME [--binary FILE]
 wait [--for DURATION] ID
