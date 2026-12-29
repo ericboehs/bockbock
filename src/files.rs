@@ -636,7 +636,6 @@ pub fn publish(
             io::stderr(),
             "bock: warning: brought.json installed but directory sync failed: {e}"
         );
-        return Ok(());
     }
     if let Err(e) = &commit
         && (installed || *keep)
