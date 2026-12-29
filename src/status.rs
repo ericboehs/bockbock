@@ -203,15 +203,26 @@ impl Query {
     }
 }
 fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
-    let (q, held, now, room, things, pause) = {
+    let (q, held, now, room, week, pause) = {
         let locked = l;
         let week = s.room()?;
         let (now, room, pause) = s.snapshot(&week, store::wall())?;
-        (locked.q, locked.held, now, room, week.things, pause)
+        (locked.q, locked.held, now, room, week, pause)
     };
-    let line = q.waiting(room, &things);
+    let things = &week.things;
+    let line = q.waiting(room, things);
+    let guesses = if json
+        && !line.is_empty()
+        && pause == Ok(None)
+        && let Ok(times) = crate::history::medians(s, now.as_secs())
+    {
+        let t = now.as_secs();
+        q.starts(t, week.change(t, room), room, things, &held, &times)
+    } else {
+        Default::default()
+    };
     let mut totals = json!({});
-    for (n, count) in &things {
+    for (n, count) in things {
         totals[n] = json!({"gives":count,"used":0});
     }
     for n in q.running().flat_map(|j| j.uses.keys()) {
@@ -264,16 +275,18 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
         let seconds = now.as_secs().saturating_sub(j.since);
         let age = crate::history::age(seconds);
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
-            let busy = q.busy(j, room, &things).is_some();
+            let busy = q.busy(j, room, things).is_some();
             let why = if !busy && pause != Ok(None) {
                 "paused".into()
             } else if i == 0 || busy {
-                q.blocked(j, room, &things)
-                    .unwrap_or_else(|| "ready".into())
+                q.blocked(j, room, things).unwrap_or_else(|| "ready".into())
             } else {
                 format!("waits for {}: {}", line[0].project, line[0].what)
             };
             let why = why.replace(char::is_control, " ");
+            if let Some(t) = guesses.get(&j.id) {
+                value["starts_in_s"] = json!(t);
+            }
             value["place"] = json!(i + 1);
             value["why"] = json!(why);
             waiting.push(value);

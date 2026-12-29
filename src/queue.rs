@@ -66,7 +66,8 @@ pub struct Entry {
     pub command: Option<Identity>,
 }
 
-#[derive(Serialize, Deserialize)]
+pub type Times = BTreeMap<(String, String), u64>;
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Queue {
     pub version: u32,
     pub counter: u64,
@@ -162,7 +163,7 @@ impl Queue {
 
     pub fn waiting(&self, room: Room, things: &Things) -> Vec<&Job> {
         let mut line: Vec<_> = self.jobs.iter().filter(|e| !e.running).collect();
-        line.sort_by_key(|e| {
+        line.sort_by_cached_key(|e| {
             (
                 self.busy(&e.job, room, things).is_some(),
                 e.job.priority,
@@ -171,6 +172,50 @@ impl Queue {
             )
         });
         line.into_iter().map(|e| &e.job).collect()
+    }
+
+    pub fn starts(
+        &self,
+        now: u64,
+        until: u64,
+        room: Room,
+        things: &Things,
+        held: &BTreeMap<String, i32>,
+        times: &Times,
+    ) -> BTreeMap<String, u64> {
+        let mut q = self.clone();
+        let mut guesses = BTreeMap::new();
+        let end = |j: &Job| {
+            let ran = times.get(&(j.project.clone(), j.what.clone()))?;
+            let t = j.since.checked_add(*ran)?;
+            (t >= now && !held.contains_key(&j.id)).then_some(t)
+        };
+        let mut t = now;
+        // One step per completion time; start everything ready at that time.
+        while t < until {
+            q.jobs.retain(|e| !e.running || end(&e.job) != Some(t));
+            while let Some(&first) = q.waiting(room, things).first() {
+                if q.counter == u64::MAX || q.blocked(first, room, things).is_some() {
+                    break;
+                }
+                let i = q
+                    .jobs
+                    .iter()
+                    .position(|e| std::ptr::eq(&e.job, first))
+                    .unwrap();
+                guesses.insert(first.id.clone(), t - now);
+                q.start(i, t);
+                if end(&q.jobs[i].job) == Some(t) {
+                    q.jobs.remove(i);
+                }
+            }
+            if let Some(next) = q.running().filter_map(end).min() {
+                t = next;
+            } else {
+                break;
+            }
+        }
+        guesses
     }
 
     pub fn running(&self) -> impl Iterator<Item = &Job> {
@@ -233,6 +278,160 @@ mod tests {
             guard: None,
             command: None,
         });
+    }
+    #[test]
+    fn start_table() {
+        use Priority::*;
+        let things = Things::from([("phone".into(), 1)]);
+        let times = Times::from([
+            (("a".into(), "test".into()), 10),
+            (("b".into(), "test".into()), 4),
+        ]);
+        for (case, expected) in [
+            ("free", vec![Some(0), Some(0), Some(0)]),
+            ("turns", vec![Some(0), Some(14), Some(10)]),
+            ("now", vec![Some(10), Some(20), Some(6)]),
+            ("alone", vec![Some(6), Some(16), Some(16)]),
+            ("phone", vec![Some(6), Some(0), Some(0)]),
+            ("warm", vec![Some(6), Some(0), Some(0)]),
+            ("unknown", vec![None, None, None]),
+            ("overdue", vec![None, None, None]),
+            ("held", vec![None, None, None]),
+            ("change", vec![None, None, None]),
+            ("pause", vec![None, None, None]),
+            ("dead", vec![None, Some(0), Some(0)]),
+            ("zero", vec![Some(0), Some(0), Some(0)]),
+            ("odd", vec![None, None, None]),
+        ] {
+            let mut q = Queue::empty();
+            let mut held = BTreeMap::new();
+            let mut times = times.clone();
+            let mut until = u64::MAX;
+            for p in ["a", "a", "a", "b"] {
+                add(&mut q, p, Normal, 1);
+            }
+            match case {
+                "turns" | "zero" => {
+                    q.jobs.remove(0);
+                    for e in &mut q.jobs {
+                        e.job.needs.cpu = 8;
+                    }
+                    if case == "zero" {
+                        times.values_mut().for_each(|v| *v = 0);
+                    }
+                }
+                _ => {
+                    match case {
+                        "now" => {
+                            for e in &mut q.jobs {
+                                e.job.needs.cpu = 8;
+                            }
+                            q.jobs[3].job.priority = Now;
+                        }
+                        "alone" => {
+                            q.jobs[1].job.alone = true;
+                            q.jobs[1].job.priority = Now;
+                        }
+                        "phone" => {
+                            for e in &mut q.jobs[..2] {
+                                e.job.uses.insert("phone".into(), None);
+                            }
+                        }
+                        "warm" => {
+                            for e in &mut q.jobs[..2] {
+                                e.job.warm = Some("folder".into());
+                            }
+                        }
+                        "dead" => {
+                            q.dead_waiters.insert("2".into());
+                        }
+                        "pause" => until = 100,
+                        "free" => (),
+                        _ => q.jobs[0].job.alone = true,
+                    }
+                    if case == "unknown" {
+                        q.jobs[0].job.what = "other".into();
+                    }
+                    if case == "change" {
+                        until = 106;
+                    }
+                    if case == "held" {
+                        held.insert("1".into(), 42);
+                    }
+                    q.start(
+                        0,
+                        match case {
+                            "overdue" => 89,
+                            "odd" => u64::MAX,
+                            _ => 96,
+                        },
+                    );
+                }
+            }
+            let got = q.starts(100, until, FULL, &things, &held, &times);
+            assert_eq!(
+                q.jobs
+                    .iter()
+                    .filter(|e| !e.running)
+                    .map(|e| got.get(&e.job.id).copied())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{case}"
+            );
+        }
+    }
+    #[test]
+    fn compare_starts() {
+        let things = Things::from([("phone".into(), 2)]);
+        let mut seed = 33u32;
+        let mut roll = |n| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % n
+        };
+        for n in [1, 5, 8, 10, 12, 15, 18, 23, 50, 200] {
+            let mut times = Times::new();
+            let mut q = Queue::empty();
+            for _ in 0..n {
+                let p = format!("p{}", roll(6));
+                times
+                    .entry((p.clone(), "test".into()))
+                    .or_insert(1 + roll(6) as u64);
+                add(
+                    &mut q,
+                    &p,
+                    [Priority::Normal, Priority::Night, Priority::Now][roll(3) as usize],
+                    1 + roll(6) as u64,
+                );
+                let j = &mut q.jobs.last_mut().unwrap().job;
+                j.alone = roll(7) == 0;
+                if roll(3) == 0 {
+                    j.warm = Some(format!("f{}", roll(2)));
+                }
+                if roll(2) == 0 {
+                    j.uses.insert("phone".into(), None);
+                }
+            }
+            let guesses = q.starts(0, u64::MAX, FULL, &things, &BTreeMap::new(), &times);
+            let mut actual = BTreeMap::new();
+            for t in 0..=6 * n {
+                q.jobs.retain(|e| {
+                    !e.running
+                        || e.job.since + times[&(e.job.project.clone(), e.job.what.clone())] > t
+                });
+                while let Some(&j) = q.waiting(FULL, &things).first() {
+                    if q.blocked(j, FULL, &things).is_some() {
+                        break;
+                    }
+                    actual.insert(j.id.clone(), t);
+                    q.start(q.jobs.iter().position(|e| e.job.id == j.id).unwrap(), t);
+                }
+                if q.jobs.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(actual.len(), n as usize);
+            assert_eq!(guesses, actual);
+        }
     }
     #[test]
     fn memory_and_exclusivity() {
