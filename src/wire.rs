@@ -433,10 +433,15 @@ impl Session<'_> {
             if self.sent.is_none() {
                 return Some(Outcome::new(2, "not reached in time, nothing ran"));
             }
-            return Some(Outcome::new(75, "not finished"));
+            return Some(Outcome::retry(75, "not finished", &self.req.id));
         }
         if clock() - self.heard >= self.time.lease && self.sent.is_some() {
-            return Some(Outcome::new(76, "lost connection; job may still be there"));
+            let reason = "lost connection; job may still be there";
+            return Some(if self.req.status.is_some() || self.req.cancel {
+                Outcome::new(76, reason)
+            } else {
+                Outcome::retry(76, reason, &self.req.id)
+            });
         }
         None
     }
@@ -596,10 +601,10 @@ impl Session<'_> {
                                 {
                                     return Ok(end); // invoke reports the output error.
                                 }
-                                let mut msg =
+                                let msg =
                                     format!("{} ({}); results not brought", end.reason, end.code);
                                 if !list.is_empty() && end.delivery.is_none() {
-                                    msg.push_str(&format!("; bock wait {}", self.req.id));
+                                    return Ok(Outcome::retry(143, &msg, &self.req.id));
                                 }
                                 return Ok(Outcome::new(143, &msg));
                             }
@@ -704,8 +709,7 @@ mv -f "$t" bock"#,
     let log = String::from_utf8_lossy(&probe.stderr);
     let id = log
         .split_whitespace()
-        .rev()
-        .nth(1)
+        .next_back()
         .filter(|id| store::valid(id) && probe.status.code() == Some(75))
         .ok_or_else(|| format!("probe failed: {log}"))?;
     if !Command::new(exe).args(["wait", id]).status()?.success() {
@@ -775,9 +779,10 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
                 return Ok(end);
             }
             if p::CANCEL.load(Ordering::Relaxed) {
-                return Ok(Outcome::new(
+                return Ok(Outcome::retry(
                     76,
                     "disconnected; job will stop when lease expires",
+                    &session.req.id,
                 ));
             }
             sleep(session.time.tick().min(until.saturating_sub(clock())))

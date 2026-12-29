@@ -946,7 +946,16 @@ fn repeated_wait_budget() {
     let id = number(&o).to_owned();
     elapsed(1600);
     write(&p.far.root.join("mid"), "");
-    let w = call(&mut p.cmd(&["wait", "--for", "1s", &id]), 75);
+    let log = std::str::from_utf8(&o.stderr).unwrap();
+    let line = log.lines().last().unwrap();
+    assert_eq!(
+        line,
+        format!("bock: not finished (75); bock wait --for 1s {id}")
+    );
+    let (_, command) = line.split_once("; ").unwrap();
+    let mut words = command.split_whitespace();
+    assert_eq!(words.next(), Some("bock"));
+    let w = call(&mut p.cmd(&words.collect::<Vec<_>>()), 75);
     assert_eq!(number(&w), id);
     o.stdout.extend(w.stdout);
     elapsed(1600);

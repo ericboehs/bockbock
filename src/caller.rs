@@ -334,14 +334,11 @@ fn invoke(
             let warning = format!("cannot save call {id}: {e}; wait may show output again");
             let _ = writeln!(io::stderr(), "bock: {warning}");
         }
-        if end.reason == "not finished"
-            || end.reason.starts_with("lost connection")
-            || end.reason.starts_with("disconnected")
+        // A cancelled results transfer suggests a plain wait, without a budget.
+        if end.code != 143
+            && let (Some(d), Some(args)) = (budget, &mut end.wait)
         {
-            let flag = budget
-                .map(|d| format!("--for {}s ", d.as_secs()))
-                .unwrap_or_default();
-            end.reason.push_str(&format!("; bock wait {flag}{id}"));
+            *args = format!("--for {}s {id}", d.as_secs());
         }
     }
     Ok(end)
@@ -620,7 +617,7 @@ fn follow(
             && (result.is_none() || !link.empty())
         {
             lease.set_modified(SystemTime::now())?;
-            return Ok(Outcome::new(75, "not finished"));
+            return Ok(Outcome::retry(75, "not finished", &r.id));
         }
         if clock() >= next {
             next = clock() + time.beat();

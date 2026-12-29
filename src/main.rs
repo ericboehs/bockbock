@@ -186,7 +186,11 @@ fn main() {
         || process::writable(2, Duration::from_millis(100))
     {
         let reason = end.reason.replace(char::is_control, " ");
-        let _ = writeln!(io::stderr(), "bock: {reason} ({})", end.code);
+        let wait = end
+            .wait
+            .map(|a| format!("; bock wait {a}"))
+            .unwrap_or_default();
+        let _ = writeln!(io::stderr(), "bock: {reason} ({}){wait}", end.code);
     }
     std::process::exit(end.code.into());
 }

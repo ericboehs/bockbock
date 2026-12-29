@@ -1320,7 +1320,7 @@ while (<$peer>) {
     let msg = String::from_utf8_lossy(&o.stderr);
     assert!(
         msg.contains(&format!(
-            "command exited (0); results not brought; bock wait {id}"
+            "command exited (0); results not brought (143); bock wait {id}"
         )),
         "{msg}"
     );
