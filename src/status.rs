@@ -21,6 +21,7 @@ pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
 pub enum Query {
     Status(bool),
+    History(bool),
     Pause(u64),
     Resume,
 }
@@ -41,6 +42,10 @@ impl Query {
         let path = s.0.join("pause.json");
         let l = s.look()?;
         let msg = match self {
+            Self::History(json) => {
+                drop(l);
+                return crate::history::show(s, json, out);
+            }
             Self::Status(json) => return show(l, s, json, out),
             Self::Pause(d @ 1..=86400) => {
                 let end = store::now() + d;
@@ -128,11 +133,7 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
         row.what = row.what.replace(char::is_control, " ");
         let mut value = json!(row);
         let seconds = store::now().saturating_sub(j.since);
-        let age = if seconds < 60 {
-            format!("{seconds}s")
-        } else {
-            format!("{}m {}s", seconds / 60, seconds % 60)
-        };
+        let age = crate::history::age(seconds);
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
             let busy = q.busy(j, room, &things).is_some();
             let why = if !busy && pause != Ok(None) {

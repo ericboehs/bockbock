@@ -481,6 +481,20 @@ fn things_replay_identity() {
     assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
 }
 #[test]
+fn history_remote() {
+    let p = Pair::new();
+    call(&mut p.run("true"), 0);
+    for flag in [vec![], vec!["--json"]] {
+        let mut args = vec!["history"];
+        args.extend(flag);
+        let expected = p.far.call(&args, 0);
+        args.extend(["--on", "studio"]);
+        let out = call(&mut p.cmd(&args), 0);
+        assert_eq!(out.stdout, expected.stdout);
+        assert!(String::from_utf8(out.stdout).unwrap().contains("sh"));
+    }
+}
+#[test]
 fn pause_remote() {
     let p = Pair::new();
     call(&mut p.cmd(&["pause", "--on", "studio", "2h"]), 0);

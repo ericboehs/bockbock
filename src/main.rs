@@ -1,6 +1,7 @@
 mod caller;
 mod files;
 mod folders;
+mod history;
 mod hours;
 mod keeper;
 mod process;
@@ -99,7 +100,7 @@ cancel ID
             }
         }
         ("far", []) => wire::far(mask)?,
-        ("status" | "pause" | "resume", _) => {
+        ("status" | "history" | "pause" | "resume", _) => {
             use status::Query::*;
             let flags: Vec<_> = rest.iter().map(String::as_str).collect();
             let (args, on) = match flags.as_slice() {
@@ -107,6 +108,8 @@ cancel ID
                 args => (args, None),
             };
             let query = match (action.as_str(), args) {
+                ("history", []) => History(false),
+                ("history", ["--json"]) => History(true),
                 ("status", []) => Status(false),
                 ("status", ["--json"]) => Status(true),
                 ("pause", [d]) => Pause(caller::duration(d)?.as_secs()),

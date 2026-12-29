@@ -87,7 +87,7 @@ fn local(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open(path: &Path, create: bool) -> Result<Option<File>> {
+pub fn open(path: &Path, create: bool) -> Result<Option<File>> {
     let parent = path.parent().unwrap();
     if let Some(jobs) = parent.parent().filter(|p| p.ends_with("jobs")) {
         directory(jobs)?;

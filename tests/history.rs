@@ -15,6 +15,46 @@ fn result(h: &Home) -> Value {
     end
 }
 #[test]
+fn history_summary() {
+    let h = Home::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let old = json!({"job":{"project":"shop\n","what":"unit\u{1b}tests","cpu":1,"mem_gb":2,"since":now-300},"waited":130,"ran":60,"result":{"code":0,"reason":"command exited"}});
+    let mut failed = old.clone();
+    failed["waited"] = json!(3);
+    failed["ran"] = json!(120);
+    failed["result"] =
+        json!({"code":143,"reason":"command exited","used_cpu":3.42,"used_mem_gb":1.0});
+    let mut stop = old.clone();
+    stop["waited"] = json!(1);
+    stop["ran"] = json!(4);
+    stop["job"]["cpu"] = json!(6);
+    stop["job"]["mem_gb"] = json!(10);
+    stop["result"] = json!({"code":143,"reason":"cancelled","used_mem_gb":4.09});
+    let mut expired = old.clone();
+    expired["job"]["since"] = json!(now - 15 * 86400);
+    let mut other = old.clone();
+    other["job"]["project"] = json!("tools");
+    let path = h.state.join("history.jsonl");
+    let mut data = format!("{old}\n").into_bytes();
+    data.resize(8 * 1024 * 1024 + 1024, b'x');
+    data.extend(b"\n\xff\n");
+    data.extend(format!("{expired}\n{old}\n{{}}\n{failed}\n{stop}\n{other}\n{{").as_bytes());
+    fs::write(path, data).unwrap();
+    let out = h.call(&["history"], 0);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "shop     unit tests    3 runs, 1 failed, 1 stopped   waits 3s, at most 2m 10s   runs 1m 30s   asked 6 cpu 10 GB   used 3.4 cpu 4.1 GB\ntools    unit tests    1 runs, 0 failed   waits 2m 10s, at most 2m 10s   runs 1m 0s   asked 1 cpu 2 GB   used - cpu - GB\n"
+    );
+    let expected = json!({"version":1,"jobs":[{"project":"shop ","what":"unit tests","runs":3,"failed":1,"stopped":1,"waited_s":3,"waited_max_s":130,"ran_s":90,"cpu":6,"mem_gb":10,"used_cpu":3.4,"used_mem_gb":4.1},{"project":"tools","what":"unit tests","runs":1,"failed":0,"stopped":0,"waited_s":130,"waited_max_s":130,"ran_s":60,"cpu":1,"mem_gb":2}]});
+    assert_eq!(
+        h.call(&["history", "--json"], 0).stdout,
+        format!("{expected}\n").as_bytes()
+    );
+}
+#[test]
 fn processor_time() {
     let h = Home::new();
     h.call(
