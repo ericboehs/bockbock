@@ -61,6 +61,16 @@ case ${MODE:-} in
         sleep "$DELAY"
         { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
     ';;
+  forgotten)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        perl "$FAR/peer" "$BIN" far | {
+            read -r hello; echo "$hello"
+            read -r beat; echo "$beat"
+            cat >/dev/null
+            mv "$BOCK_HOME/jobs" "$FAR/forgotten"
+        }
+        exit
+    fi;;
   long|unconfirmed)
     echo '{"bock":5}'
     read -r hello; read -r request
@@ -556,12 +566,27 @@ fn long_wait_retry() {
         }
         let requests = fs::read_to_string(p.far.root.join("requests")).unwrap();
         assert_eq!(requests.lines().count(), count);
-        assert!(
-            requests
-                .lines()
-                .all(|line| Some(line) == requests.lines().next())
-        );
+        let mut lines = requests
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap());
+        let mut first = lines.next().unwrap();
+        assert!(first["run"].is_object());
+        if mode == "long" {
+            first["run"] = Value::Null;
+            assert_eq!(lines.next().unwrap(), first);
+        }
     }
+}
+#[test]
+fn forgotten_after_confirmation() {
+    let p = Pair::new();
+    let out = call(p.run("echo ran >> count").env("MODE", "forgotten"), 76);
+    says(&out, "not known there");
+    assert_eq!(
+        fs::read_to_string(p.far.root.join("count")).unwrap(),
+        "ran\n"
+    );
+    assert_eq!(p.connections().len(), 2);
 }
 #[test]
 fn lost_pause_answer() {
