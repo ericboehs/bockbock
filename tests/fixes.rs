@@ -162,6 +162,13 @@ fn full_nonblocking_output_is_no_cancel() {
 fn wrong_start_is_not_signalled() {
     let h = Home::new();
     let (other, mut run, mut q) = shadow(&h);
+    write(
+        &other.state.join("room.toml"),
+        "cpu=6\nmem_gb=8\n[things]\nsimulator=1",
+    );
+    q["version"] = json!(2);
+    q["jobs"][0]["uses"] = json!({"simulator":1});
+    q["jobs"][0]["warm"] = json!("shop-12345678");
     let group = q["jobs"][0]["guard"]["pid"].clone();
     for who in ["command", "guard"] {
         q["jobs"][0][who]["start"] = json!(0);
@@ -169,13 +176,26 @@ fn wrong_start_is_not_signalled() {
     write(&other.state.join("queue.json"), &q.to_string());
     let status = other.status();
     assert_eq!(status["running"][0]["held"], true);
-    assert_eq!(status["running"][0]["group"], group);
+    let entry = &q["jobs"][0];
+    assert_eq!(
+        status["running"][0],
+        json!({"id":entry["id"],"project":entry["project"],"what":"anchor","since":entry["since"],"cpu":3,"mem_gb":4,"priority":"normal","alone":false,"held":true,"group":group,"warm":"shop-12345678","uses":{"simulator":1}})
+    );
+    let mut next = other.spawn("next", &["--use", "simulator"], "test $BOCK_SIMULATOR = 1");
+    other.find("next");
+    assert!(
+        other.status()["waiting"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("simulator")
+    );
     let o = other.call(&["status"], 0);
     let text = String::from_utf8(o.stdout).unwrap();
     assert!(text.contains("HELD") && text.contains(&format!("group {group}")));
     assert!(live(h.pid("ready")));
     signal(run.child.id() as i32, libc::SIGTERM);
     run.end(143);
+    next.end(0);
     until(|| other.empty());
 }
 #[test]

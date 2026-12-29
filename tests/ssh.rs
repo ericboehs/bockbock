@@ -222,6 +222,10 @@ fn stream_and_codes() {
 fn cut_waiting_running_and_finished() {
     for stage in ["waiting", "running", "finished"] {
         let p = Pair::new();
+        write(
+            &p.far.state.join("room.toml"),
+            "cpu=10\nmem_gb=12\n[things]\nsimulator=1",
+        );
         let mut blocker = (stage == "waiting").then(|| {
             p.far
                 .spawn("blocker", &["--alone"], "echo $$ > held; exec sleep 60")
@@ -229,7 +233,17 @@ fn cut_waiting_running_and_finished() {
         if blocker.is_some() {
             p.far.pid("held");
         }
-        let mut run = Running::start(&mut p.run(&format!("echo once >> count; {GATE}")));
+        let mut run = Running::start(&mut p.cmd(&[
+            "run",
+            "--on",
+            "studio",
+            "--use",
+            "simulator",
+            "--",
+            "sh",
+            "-c",
+            &format!("echo $BOCK_SIMULATOR >> count; {GATE}"),
+        ]));
         let dir = p.dir();
         let mut prefix = vec![];
         if stage != "waiting" {
@@ -255,7 +269,7 @@ fn cut_waiting_running_and_finished() {
         prefix.extend(run.end(0).stdout);
         assert!(p.connections().len() >= 2);
         assert_eq!(prefix, b"firstlast");
-        assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+        assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
     }
 }
 #[test]
@@ -393,6 +407,48 @@ fn answer(mut r: Running, code: i32) {
     r.end(0);
     let end: Value = serde_json::from_str(data.lines().last().unwrap()).unwrap();
     assert_eq!(end["end"]["code"], code, "{data}");
+}
+#[test]
+fn things_replay_identity() {
+    let p = Pair::new();
+    write(
+        &p.far.state.join("room.toml"),
+        "cpu=10\nmem_gb=12\n[things]\nsimulator=1\nphone=1",
+    );
+    for (name, code) in [("simulator", 0), ("simulator", 0), ("phone", 76)] {
+        let mut r = far_request(&p);
+        let request = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","args":["sh","-c","echo $BOCK_SIMULATOR >> count"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"use":name}});
+        writeln!(r.child().stdin.as_mut().unwrap(), "{request}").unwrap();
+        answer(r, code);
+    }
+    assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
+}
+#[test]
+fn things_wire_mismatch() {
+    let p = Pair::new();
+    let message = "different versions of bock";
+    says(&call(p.run("touch bad").env("MODE", "version"), 2), message);
+    let mut r = Running::start(
+        p.far
+            .cmd()
+            .env("HOME", &p.far.root)
+            .arg("far")
+            .stdin(Stdio::piped()),
+    );
+    let mut hello = String::new();
+    BufReader::new(r.child().stdout.as_mut().unwrap())
+        .read_line(&mut hello)
+        .unwrap();
+    assert_eq!(hello, "{\"bock\":4}\n");
+    let payload = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
+    writeln!(
+        r.child().stdin.as_mut().unwrap(),
+        "{{\"bock\":3}}\n{payload}"
+    )
+    .unwrap();
+    says(&r.end(2), message);
+    assert!(!p.far.root.join("bad").exists());
+    assert!(!p.far.state.join("jobs/abcd1234").exists());
 }
 #[test]
 fn concurrent_replay() {
