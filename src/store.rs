@@ -476,7 +476,7 @@ impl Locked<'_> {
             save(&path, &record)?;
             let end = now();
             let start = if e.running { e.job.since } else { end };
-            let line = serde_json::json!({"end":end,"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":result});
+            let line = serde_json::json!({"end":end,"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":record});
             writeln!(file(&self.store.0.join("history.jsonl"))?, "{line}")?;
         }
         let e = self.q.jobs.remove(i);
