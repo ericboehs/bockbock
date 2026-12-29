@@ -222,6 +222,12 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     invoke(&s, call, req, mask, start, budget)
 }
 
+// The note itself is replaced on each return, possibly by another waiter.
+fn pin(s: &Store, id: &str) -> Result<fs::File> {
+    let f = store::file(&s.0.join(format!("calls/{id}.pin")))?;
+    f.try_lock_shared()?;
+    Ok(f)
+}
 pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Outcome> {
     let start = clock();
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -269,6 +275,7 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
         _ => return Err(format!("ambiguous job number: {}", found.join(", ")).into()),
     };
     let call = load(&id)?;
+    let _pin = pin(&s, &id)?;
     drop(l);
     if cancel && call.on.is_none() {
         return crate::status::cancel(&s, &id);
@@ -299,11 +306,13 @@ fn invoke(
     req.long = budget.is_some();
     let deadline = budget.and_then(|d| start.checked_add(d));
     let path = s.0.join(format!("calls/{}.json", req.id));
+    let _pin;
     if req.run.is_some() {
         let _lock = s.lock()?;
         if path.try_exists()? || s.dir(&req.id).try_exists()? {
             return Err("job number collision".into());
         }
+        _pin = pin(s, &req.id)?;
         store::save(&path, &call)?;
     }
     let mut end = if let Some(host) = &call.on {

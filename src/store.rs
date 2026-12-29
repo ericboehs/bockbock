@@ -261,10 +261,14 @@ impl Store {
     fn clean(&self, q: &Queue) -> Result<()> {
         for e in fs::read_dir(self.0.join("calls"))?.flatten() {
             let path = e.path();
-            if path.extension().is_some_and(|s| s == "json" || s == "tmp")
+            if path
+                .extension()
+                .is_some_and(|s| matches!(s.to_str(), Some("json" | "tmp" | "pin")))
                 && path.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
                 && let Ok(Some(_)) = open(&path, false)
                 && old(&path, 172800)
+                && open(&path.with_extension("pin"), false)
+                    .is_ok_and(|pin| pin.is_none_or(|f| f.try_lock().is_ok()))
             {
                 let _ = fs::remove_file(path);
             }

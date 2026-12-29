@@ -510,6 +510,38 @@ fn history_remote() {
     }
 }
 #[test]
+fn active_call_survives_cleanup() {
+    for remote in [true, false] {
+        let p = Pair::new();
+        let target = if remote { &p.far } else { &p.local };
+        target.call(&["pause", "2h"], 0);
+        let mut cmd = if remote {
+            p.run("true")
+        } else {
+            p.cmd(&["run", "--", "sh", "-c", "true"])
+        };
+        let run = Running::start(&mut cmd);
+        let job = target.find("sh");
+        let id = job["id"].as_str().unwrap();
+        let path = p.local.state.join(format!("calls/{id}.json"));
+        for ext in ["json", "pin"] {
+            fs::File::open(path.with_extension(ext))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(180000))
+                .unwrap();
+        }
+        p.local.call(&["status"], 0);
+        let retained = path.exists();
+        if retained {
+            call(&mut p.cmd(&["cancel", id]), 0);
+        } else {
+            target.call(&["cancel", id], 0);
+        }
+        run.end(143);
+        assert!(retained, "remote={remote}");
+    }
+}
+#[test]
 fn long_wait_retry() {
     for (mode, code, count) in [("unconfirmed", 76, 1), ("long", 0, 2)] {
         let p = Pair::new();
