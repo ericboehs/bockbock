@@ -522,7 +522,7 @@ impl Session<'_> {
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
                         raw = n
                     }
-                    Frame::Refused(end) if retry => {
+                    Frame::Refused(end) if retry && !self.copying => {
                         return Ok(Outcome::new(
                             76,
                             &format!("earlier request may still run; {}", end.reason),

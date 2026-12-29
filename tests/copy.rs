@@ -62,6 +62,17 @@ for arg do test "$arg" != other-host || exit 255; done
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
  count) tee "$FAR/bytes" | perl "$FAR/peer" "$BIN" far;;
+ lose-refusal)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        perl "$FAR/peer" "$BIN" far | {
+            IFS= read -r hello
+            printf '%s\n' "$hello"
+            IFS= read -r refusal
+            printf '%s\n' "$refusal" > "$FAR/refusal"
+        }
+    else
+        exec perl "$FAR/peer" "$BIN" far
+    fi;;
  cutin)
     if mkdir "$FAR/once" 2>/dev/null; then
         {
@@ -1009,6 +1020,20 @@ fn cancel_inventory() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("cancelled while copying"));
     assert!(!p.far.root.join("connections").exists());
 }
+#[test]
+fn retry_refusal_before_copy_confirmation() {
+    let p = Pair::new();
+    let out = check(
+        p.run(&["--use", "simulator"], "exit 1")
+            .env("MODE", "lose-refusal"),
+        2,
+    );
+    let first: Value = serde_json::from_str(&read(p.far.root.join("refusal"))).unwrap();
+    assert_eq!(first["refused"]["code"], 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown thing simulator"));
+    assert_eq!(read(p.far.root.join("connections")).lines().count(), 2);
+}
+
 #[test]
 fn failed_keeper_skips_cleaner() {
     let p = Pair::new();
