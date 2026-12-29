@@ -38,6 +38,7 @@ bock run --use simulator ...                           (step 4)
 bock pause [--on studio] 2h
 bock resume [--on studio]
 bock history [--json] [--on studio]
+bock output [--json] [--tail BYTES] [--on studio] ID
 bock run --on any ...                                  (step 5)
 ```
 
@@ -356,7 +357,21 @@ Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`no
 | `warm` | the name of its warm folder |
 | `label` | its label |
 | `place`, `why` | waiting: place in the line, from 1, and what it waits for, in words for people |
+| `starts_in_s` | waiting: about how many seconds until it starts, as far as that can be guessed |
 | `held`, `group` | running: the job is over, but its process group still exists |
+
+**`starts_in_s`** is a guess. `bock` plays the queue forward by its own rule and lets every job take the median time of its kind (the same project and `what`) from the history, if at least three of that kind ended by themselves in the last 14 days. A job without such a median, one that already runs longer than it, or one that is held is taken as never ending. What can't start under these assumptions gets no guess; nor does anything during a pause, or after the next change of the room by the hour. New jobs, `--now` and whatever else delays a job aren't foreseen.
+
+**`bock output [--json] [--tail BYTES] [--on NAME] ID`** gives the last bytes of what a job printed, 65536 if nothing else is said and at most 262144, also while it runs. ID is the whole number. It only reads: it changes nothing about the job, nor what `bock wait` shows. `--json` prints one line:
+
+| Key | What |
+|---|---|
+| `version`, `id` | 1, the job's number |
+| `state` | `waiting` (also while it is copied), `running`, `finished`, or `gone`: this computer doesn't know the number, or no longer has the output |
+| `output` | the text, from the start of a line, unless a single line is longer than what was asked for. Bytes that aren't UTF-8 are replaced |
+| `cut` | whether something before it was left out |
+
+All four end with 0. Without `--json` it prints the text alone.
 
 ## Measured use
 
@@ -390,6 +405,7 @@ Beside `jobs` stands `recent`: the finished jobs themselves, newest first, at mo
 | `id`, `project`, `what` | as in `bock status --json` |
 | `end` | when it ended, in seconds since 1970. Jobs from before `bock` noted this are left out |
 | `ran_s` | how long it ran; 0 if it never started |
+| `cpu`, `mem_gb` | what it asked for |
 | `outcome` | `passed`: the command ended with 0. `failed`: it ended with another code, or couldn't be started. `stopped`: cancelled, over its time limit, or its caller was gone. `lost`: the computer lost it |
 | `label` | only if it had one |
 
@@ -402,7 +418,7 @@ Beside `jobs` stands `recent`: the finished jobs themselves, newest first, at mo
 
 - **Who may run what:** ssh and the user account decide, nothing else. Whoever can log in as you can already run anything.
 - **Jobs aren't protected from each other.** They run as the same user. Code from strangers belongs in a virtual machine.
-- **Private:** commands and output can be read only by the user and are deleted after a day. Status and history show project and words, never the command.
+- **Private:** commands and output can be read only by the user and are deleted after a day. Status and history show project and words, never the command. `bock output` shows what a job printed to whoever can log in as that user, so a job shouldn't print secrets.
 - **What `bock` deletes:** only folders it made itself, inside its own state folder, with a name it could have made, never through a link.
 
 ## What it doesn't do
