@@ -128,7 +128,9 @@ fn reject_invalid_state_and_options() {
     ] {
         h.call(args, 2);
     }
-    h.call(&["--help"], 0);
+    let help = h.call(&["--help"], 0);
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--use NAME") && text.contains(".bock.toml"));
     h.call(&["--version"], 0);
     let q = h.state.join("queue.json");
     h.call(&["status"], 0);
