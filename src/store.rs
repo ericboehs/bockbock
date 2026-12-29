@@ -371,7 +371,9 @@ impl Store {
         crate::hours::Week::new(base, c.things, c.hours)
     }
     pub fn lock(&self) -> Result<Locked<'_>> {
-        let lock = required(&self.0.join("lock"))?;
+        self.lock_with(file(&self.0.join("lock"))?)
+    }
+    fn lock_with(&self, lock: File) -> Result<Locked<'_>> {
         lock.lock()?;
         directory(&self.0)?;
         directory(&self.0.join("jobs"))?;
@@ -406,14 +408,19 @@ impl Store {
         })
     }
     pub fn look(&self) -> Result<Locked<'_>> {
-        let mut l = self.lock()?;
-        for i in (0..l.q.jobs.len()).rev() {
-            let _ = l.recover(i);
-        }
-        Ok(l)
+        Ok(self.lock()?.look())
+    }
+    pub fn look_existing(&self) -> Result<Locked<'_>> {
+        Ok(self.lock_with(required(&self.0.join("lock"))?)?.look())
     }
 }
 impl Locked<'_> {
+    fn look(mut self) -> Self {
+        for i in (0..self.q.jobs.len()).rev() {
+            let _ = self.recover(i);
+        }
+        self
+    }
     fn recover(&mut self, i: usize) -> Result<()> {
         let e = &self.q.jobs[i];
         if e.boot == self.store.1 {

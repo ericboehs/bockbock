@@ -91,7 +91,7 @@ fn peek(id: &str, n: usize) -> Result<(&'static str, String, bool)> {
         return Ok(gone);
     };
     let dir = s.dir(id);
-    let l = s.look()?;
+    let l = s.look_existing()?;
     if dir
         .symlink_metadata()
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
