@@ -283,6 +283,8 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 
 **`bock add NAME`** puts the program into `~/.local/bin` there, writes a first `room.toml` if there is none, and runs a small job: start, cut the connection, come back, see that it went on. If the other computer has another system or processor, `--binary FILE` names the right program.
 
+**Updating.** Two computers must have versions of `bock` that speak the same protocol; otherwise a call ends before anything is sent, and says so. Replace the program while the queue of that computer is empty: a job that was started or waits with the old version may be reported as lost (76) once the new one writes something the old one can't read.
+
 No rsync: macOS ships its own, which lacks options this needs, and comparing by content instead of time avoids stale builds.
 
 ## Status for programs
