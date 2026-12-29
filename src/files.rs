@@ -566,7 +566,7 @@ pub fn publish(
     }
     let mut exchanged = false;
     let mut installed = false;
-    let commit = (|| -> Result<()> {
+    let commit = (|| -> Result<io::Result<()>> {
         if old.is_some() {
             match exchange() {
                 Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => renameat(d, n, tmp, "old")?,
@@ -585,8 +585,15 @@ pub fn publish(
             return Err("result changed during publication".into());
         }
         map.insert(target, (new, dest.called));
-        store::save(&db, &map)
+        store::replace(&db, &map)
     })();
+    if let Ok(Err(e)) = &commit {
+        let _ = writeln!(
+            io::stderr(),
+            "bock: warning: brought.json installed but directory sync failed: {e}"
+        );
+        return Ok(());
+    }
     if let Err(e) = &commit
         && (installed || *keep)
     {
@@ -613,7 +620,7 @@ pub fn publish(
         }
     }
     *keep = false;
-    commit
+    commit.map(|_| ())
 }
 pub fn checkout(path: &Path) -> Result<(File, (u64, u64))> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
