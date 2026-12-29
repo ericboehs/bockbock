@@ -559,6 +559,9 @@ impl Session<'_> {
                         return Ok(end);
                     }
                     Frame::Heartbeat(true) => {
+                        // Only follow sends this: even on a retry that skipped the upload,
+                        // we now know the far end still has the job.
+                        self.sent = Some(crate::store::now());
                         uploading = false;
                         self.copying = false
                     }

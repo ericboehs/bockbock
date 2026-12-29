@@ -61,6 +61,18 @@ case ${MODE:-} in
         sleep "$DELAY"
         { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
     ';;
+  long|unconfirmed)
+    echo '{"bock":5}'
+    read -r hello; read -r request
+    echo "$request" >> "$FAR/requests"
+    read -r beat
+    if mkdir "$FAR/once" 2>/dev/null; then
+        echo 1700050400000000000 > "$BOCK_TEST_CLOCK"
+        test "$MODE" != long || echo '{"heartbeat":true}'
+        exit
+    fi
+    echo '{"end":{"code":0,"reason":"command exited"}}'
+    exit;;
   lost)
     perl "$FAR/peer" "$BIN" far | { read -r hello; echo "$hello"; cat >/dev/null; }
     exit;;
@@ -495,6 +507,28 @@ fn history_remote() {
         let out = call(&mut p.cmd(&args), 0);
         assert_eq!(out.stdout, expected.stdout);
         assert!(String::from_utf8(out.stdout).unwrap().contains("sh"));
+    }
+}
+#[test]
+fn long_wait_retry() {
+    for (mode, code, count) in [("unconfirmed", 76, 1), ("long", 0, 2)] {
+        let p = Pair::new();
+        let path = p.local.root.join("clock");
+        write(&path, "1700000000000000000");
+        let out = call(
+            p.run("true").env("MODE", mode).env("BOCK_TEST_CLOCK", path),
+            code,
+        );
+        if code == 76 {
+            says(&out, "may no longer know this job");
+        }
+        let requests = fs::read_to_string(p.far.root.join("requests")).unwrap();
+        assert_eq!(requests.lines().count(), count);
+        assert!(
+            requests
+                .lines()
+                .all(|line| Some(line) == requests.lines().next())
+        );
     }
 }
 #[test]
