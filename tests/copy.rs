@@ -1177,7 +1177,7 @@ fn bring_and_wait() {
         75,
     );
     let err = String::from_utf8(o.stderr).unwrap();
-    let id = err.split_whitespace().rev().nth(1).unwrap();
+    let id = err.split_whitespace().next_back().unwrap();
     check(p.cmd().args(["wait", id]), 0);
     assert_eq!(read(p.repo.join("report")), "done\n");
 }
