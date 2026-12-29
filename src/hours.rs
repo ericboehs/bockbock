@@ -76,6 +76,27 @@ impl Week {
     pub fn fits(&self, needs: Room) -> bool {
         self.rooms.iter().any(|r| needs.fits(*r))
     }
+    pub fn change(&self, now: u64, room: Room) -> u64 {
+        if self.rooms.iter().all(|r| *r == room) {
+            return u64::MAX;
+        }
+        // Check elapsed minutes, including skipped or repeated local hours.
+        let fixed = env::var_os("BOCK_TEST_MINUTE")
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let mut t = now - now % 60;
+        for i in 1..=14 * DAY {
+            t = t.saturating_add(60);
+            let next = fixed.map_or_else(
+                || self.at_time(t).ok(),
+                |m| Some(self.at(m % self.rooms.len() + i)),
+            );
+            if next != Some(room) {
+                break;
+            }
+        }
+        t
+    }
     pub fn at_time(&self, now: u64) -> Result<Room> {
         if let Some(path) = env::var_os("BOCK_TEST_MINUTE") {
             return Ok(self.at(fs::read_to_string(path)?.trim().parse()?));

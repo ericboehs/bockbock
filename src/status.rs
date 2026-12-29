@@ -22,9 +22,105 @@ pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
 pub enum Query {
     Status(bool),
     History(bool),
+    Output(String, usize, bool),
     Pause(u64),
     Resume,
     Forget(String),
+}
+const MAX: usize = 262144;
+pub fn output(args: &[&str]) -> Result<Query> {
+    let (mut json, mut tail, mut id) = (false, None, "");
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--json" if !json => json = true,
+            "--tail" if tail.is_none() => {
+                let n = args.next().ok_or("missing byte count")?.parse::<usize>()?;
+                if n > MAX {
+                    return Err("tail exceeds 262144 bytes".into());
+                }
+                tail = Some(n);
+            }
+            _ if id.is_empty() && store::valid(arg) => id = arg,
+            _ => return Err("invalid output option or job number".into()),
+        }
+    }
+    if id.is_empty() {
+        return Err("missing job number".into());
+    }
+    Ok(Query::Output(id.into(), tail.unwrap_or(65536), json))
+}
+
+fn tail(mut f: std::fs::File, n: usize) -> Result<(String, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let size = f.metadata()?.len();
+    let offset = size.saturating_sub(n as u64 + 1);
+    let mut bytes = vec![0; (size - offset) as usize];
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(&mut bytes)?;
+    let cut = bytes.len() > n;
+    let mut text = bytes.as_slice();
+    if cut {
+        let prev = text[0];
+        text = &text[1..];
+        if prev != b'\n' {
+            if let Some(i) = text.iter().position(|b| *b == b'\n')
+                && i + 1 < text.len()
+            {
+                text = &text[i + 1..];
+            } else if prev >= 0x80 {
+                // Skip only a possible fragment of the first character.
+                let skip = text
+                    .iter()
+                    .take(3)
+                    .take_while(|b| **b & 0xc0 == 0x80)
+                    .count();
+                text = &text[skip..];
+            }
+        }
+    }
+    Ok((String::from_utf8_lossy(text).into_owned(), cut))
+}
+
+fn peek(id: &str, n: usize) -> Result<(&'static str, String, bool)> {
+    let gone = ("gone", String::new(), false);
+    if !store::valid(id) || n > MAX {
+        return Err("invalid output request".into());
+    }
+    let Some(s) = Store::existing()? else {
+        return Ok(gone);
+    };
+    let dir = s.dir(id);
+    let l = s.look_existing()?;
+    if dir
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(gone);
+    }
+    let result = store::open(&dir.join("result.json"), false)?;
+    let state = if result.is_some() {
+        "finished"
+    } else if l.q.running().any(|j| j.id == id) {
+        "running"
+    } else {
+        "waiting"
+    };
+    drop(l);
+    let file = store::open(&dir.join("output"), false);
+    if !dir.try_exists()? {
+        return Ok(gone);
+    }
+    if let Some(f) = file? {
+        let (text, cut) = tail(f, n)?;
+        return Ok((state, text, cut));
+    }
+    if let Some(r) = result
+        && serde_json::from_reader::<_, serde_json::Value>(r)?["printed"] == true
+    {
+        return Ok(gone);
+    }
+    Ok((state, String::new(), false))
 }
 const BAD: &str = "unreadable pause.json";
 type Pause = std::result::Result<Option<Duration>, &'static str>;
@@ -47,11 +143,26 @@ impl Store {
     }
 }
 impl Query {
-    pub fn show(self, s: &Store, out: &mut impl Write) -> Result<Option<Outcome>> {
+    pub fn show(self, out: &mut impl Write) -> Result<Option<Outcome>> {
+        if let Self::Output(id, n, json) = self {
+            let (state, output, cut) = peek(&id, n)?;
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"version":1,"id":id,"state":state,"output":output,"cut":cut})
+                )?;
+            } else {
+                out.write_all(output.as_bytes())?;
+            }
+            return Ok(None);
+        }
+        let s = &Store::open()?;
         let path = s.0.join("pause.json");
         let l = s.look()?;
         let mut sync = Ok(());
         let msg = match self {
+            Self::Output(..) => unreachable!(),
             Self::Forget(_) => return Err("forget requires --on".into()),
             Self::History(json) => {
                 drop(l);
@@ -92,15 +203,26 @@ impl Query {
     }
 }
 fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
-    let (q, held, now, room, things, pause) = {
+    let (q, held, now, room, week, pause) = {
         let locked = l;
         let week = s.room()?;
         let (now, room, pause) = s.snapshot(&week, store::wall())?;
-        (locked.q, locked.held, now, room, week.things, pause)
+        (locked.q, locked.held, now, room, week, pause)
     };
-    let line = q.waiting(room, &things);
+    let things = &week.things;
+    let line = q.waiting(room, things);
+    let guesses = if json
+        && !line.is_empty()
+        && pause == Ok(None)
+        && let Ok(times) = crate::history::medians(s, now.as_secs())
+    {
+        let t = now.as_secs();
+        q.starts(t, week.change(t, room), room, things, &held, &times)
+    } else {
+        Default::default()
+    };
     let mut totals = json!({});
-    for (n, count) in &things {
+    for (n, count) in things {
         totals[n] = json!({"gives":count,"used":0});
     }
     for n in q.running().flat_map(|j| j.uses.keys()) {
@@ -153,16 +275,18 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
         let seconds = now.as_secs().saturating_sub(j.since);
         let age = crate::history::age(seconds);
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
-            let busy = q.busy(j, room, &things).is_some();
+            let busy = q.busy(j, room, things).is_some();
             let why = if !busy && pause != Ok(None) {
                 "paused".into()
             } else if i == 0 || busy {
-                q.blocked(j, room, &things)
-                    .unwrap_or_else(|| "ready".into())
+                q.blocked(j, room, things).unwrap_or_else(|| "ready".into())
             } else {
                 format!("waits for {}: {}", line[0].project, line[0].what)
             };
             let why = why.replace(char::is_control, " ");
+            if let Some(t) = guesses.get(&j.id) {
+                value["starts_in_s"] = json!(t);
+            }
             value["place"] = json!(i + 1);
             value["why"] = json!(why);
             waiting.push(value);

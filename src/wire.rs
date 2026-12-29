@@ -31,6 +31,7 @@ pub enum Frame {
     Cancel(bool),
     Output(usize),
     Status(Vec<String>),
+    Text(String),
     Need(BTreeMap<String, u64>),
     Results(files::List),
     Refused(Outcome),
@@ -304,7 +305,7 @@ const MISMATCH: &str = "the two computers have different versions of bock";
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(6))?;
+    link.send(Frame::Bock(7))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
@@ -317,7 +318,7 @@ pub fn far(mask: u32) -> Result<()> {
             link.read(tick)?;
         }
     };
-    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(6))) {
+    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(7))) {
         return Err(MISMATCH.into());
     }
     let mut req: Request = serde_json::from_slice(&receive()?).map_err(|_| "invalid request")?;
@@ -325,10 +326,11 @@ pub fn far(mask: u32) -> Result<()> {
     let mut sweep = None;
     let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
-        let store = Store::open()?;
         if let Some(query) = req.status.take() {
+            let output = matches!(query, status::Query::Output(..));
             let mut data = vec![];
             if let status::Query::Forget(key) = query {
+                let store = Store::open()?;
                 let n = folders::forget(&store, &key)?;
                 if n == 0 {
                     writeln!(data, "No warm folder")?;
@@ -336,13 +338,18 @@ pub fn far(mask: u32) -> Result<()> {
                     writeln!(data, "Warm folders forgotten: {n}")?;
                     sweep = Some(store);
                 }
-            } else if let Some(end) = query.show(&store, &mut data)? {
+            } else if let Some(end) = query.show(&mut data)? {
                 return Ok(end);
             }
             let status = String::from_utf8(data)?;
-            link.send(Frame::Status(status.lines().map(str::to_owned).collect()))?;
+            link.send(if output {
+                Frame::Text(status)
+            } else {
+                Frame::Status(status.lines().map(str::to_owned).collect())
+            })?;
             return Ok(Outcome::new(0, "status"));
         }
+        let store = Store::open()?;
         if req.cancel {
             if !crate::store::valid(&req.id) {
                 return Err("invalid number".into());
@@ -525,8 +532,8 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(6)) => {
-                            link.send(Frame::Bock(6))?;
+                        Ok(Frame::Bock(7)) => {
+                            link.send(Frame::Bock(7))?;
                             link.send(&self.req)?;
                         }
                         Ok(_) => {
@@ -635,6 +642,11 @@ impl Session<'_> {
                         self.req.run = None;
                         uploading = false;
                         self.copying = false
+                    }
+                    Frame::Text(text)
+                        if matches!(self.req.status, Some(status::Query::Output(..))) =>
+                    {
+                        io::stdout().write_all(text.as_bytes())?
                     }
                     Frame::Status(lines) if self.req.status.is_some() => {
                         for s in lines {

@@ -78,7 +78,7 @@ fn recent_outcomes() {
         let id = format!("{i:08x}");
         let ran = if i >= 4 { 0 } else { i + 1 };
         let mut line = json!({"job":{"project":"shop\t","what":"unit\ntests","since":now-20,"id":id,"cpu":2,"mem_gb":3,"warm":"hidden"},"result":{"code":code,"reason":reason},"waited":2,"ran":ran,"end":now-ago,"other":42});
-        let mut row = json!({"id":id,"project":"shop ","what":"unit tests","end":now-ago,"ran_s":ran,"outcome":outcome});
+        let mut row = json!({"id":id,"project":"shop ","what":"unit tests","end":now-ago,"ran_s":ran,"outcome":outcome,"cpu":2,"mem_gb":3});
         if i == 0 {
             line["job"]["label"] = json!("a\u{7f}b");
             row["label"] = json!("a b");
@@ -132,7 +132,7 @@ fn recent_limit() {
         let line = json!({"job":job,"result":{"code":0,"reason":"command exited"},"end":end,"waited":0,"ran":0});
         data.push_str(&format!("{line}\n"));
         expected.push(
-            json!({"id":id,"project":"shop","what":"build","end":end,"ran_s":0,"outcome":"passed"}),
+            json!({"id":id,"project":"shop","what":"build","end":end,"ran_s":0,"outcome":"passed","cpu":1,"mem_gb":2}),
         );
     }
     write(&h.state.join("history.jsonl"), &data);

@@ -48,6 +48,8 @@ struct Recent {
     what: String,
     end: u64,
     ran_s: u64,
+    cpu: u64,
+    mem_gb: u64,
     outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
@@ -79,53 +81,73 @@ fn tail(s: &Store) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+fn lines(data: &[u8], now: u64) -> impl Iterator<Item = Line> {
+    data.split(|b| *b == b'\n')
+        .filter_map(|b| serde_json::from_slice::<Line>(b).ok())
+        .filter(move |l| {
+            let time = l.end.unwrap_or_else(|| l.job.since.saturating_add(l.ran));
+            time <= now && now - time <= 14 * 86400
+        })
+}
+pub fn medians(s: &Store, now: u64) -> Result<crate::queue::Times> {
+    let mut groups = BTreeMap::new();
+    for l in lines(&tail(s)?, now) {
+        if l.result.reason == "command exited" {
+            groups
+                .entry((l.job.project, l.job.what))
+                .or_insert_with(Vec::new)
+                .push(l.ran);
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .filter(|(_, v)| v.len() >= 3)
+        .map(|(k, mut v)| (k, median(&mut v)))
+        .collect())
+}
 pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
     let mut groups = BTreeMap::new();
     let mut recent = Vec::<Recent>::new();
     let now = store::now();
-    for bytes in tail(s)?.split(|b| *b == b'\n') {
-        let Ok(Line {
-            job,
-            waited,
-            ran,
-            result,
-            end,
-        }) = serde_json::from_slice(bytes)
-        else {
-            continue;
-        };
-        let time = end.unwrap_or_else(|| job.since.saturating_add(ran));
-        if time <= now && now - time <= 14 * 86400 {
-            let clean = |s: &str| s.replace(char::is_control, " ");
-            let project = clean(&job.project);
-            let what = clean(&job.what);
-            if json
-                && let Some(end) = end
-                && let Some(id) = job.id.as_str().filter(|id| store::valid(id))
-            {
-                // Insert before ties: the later line wins.
-                let i = recent.partition_point(|r| r.end > end);
-                if i < 50 {
-                    recent.insert(
-                        i,
-                        Recent {
-                            id: id.to_owned(),
-                            project: project.clone(),
-                            what: what.clone(),
-                            end,
-                            ran_s: ran,
-                            outcome: outcome(&result),
-                            label: job.label.as_str().filter(|s| !s.is_empty()).map(clean),
-                        },
-                    );
-                    recent.truncate(50);
-                }
+    for Line {
+        job,
+        waited,
+        ran,
+        result,
+        end,
+    } in lines(&tail(s)?, now)
+    {
+        let clean = |s: &str| s.replace(char::is_control, " ");
+        let project = clean(&job.project);
+        let what = clean(&job.what);
+        if json
+            && let Some(end) = end
+            && let Some(id) = job.id.as_str().filter(|id| store::valid(id))
+        {
+            // Insert before ties: the later line wins.
+            let i = recent.partition_point(|r| r.end > end);
+            if i < 50 {
+                recent.insert(
+                    i,
+                    Recent {
+                        id: id.to_owned(),
+                        project: project.clone(),
+                        what: what.clone(),
+                        end,
+                        ran_s: ran,
+                        cpu: job.cpu,
+                        mem_gb: job.mem_gb,
+                        outcome: outcome(&result),
+                        label: job.label.as_str().filter(|s| !s.is_empty()).map(clean),
+                    },
+                );
+                recent.truncate(50);
             }
-            groups
-                .entry((project, what))
-                .or_insert_with(Vec::new)
-                .push((job.cpu, job.mem_gb, waited, ran, result));
         }
+        groups
+            .entry((project, what))
+            .or_insert_with(Vec::new)
+            .push((job.cpu, job.mem_gb, waited, ran, result));
     }
     let mut jobs = vec![];
     let mut rows = vec![];

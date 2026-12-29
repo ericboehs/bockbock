@@ -138,6 +138,7 @@ bock run --use simulator -- sh -c 'echo "$BOCK_SIMULATOR"'
 `bock resume` ends the pause early. Use `bock history` to compare requests with
 measured use over the last 14 days and adjust your estimates. Processes that leave the job's
 group, such as simulators and build daemons, aren't measured.
+`bock output ID` shows the last 64 KiB of a job’s output without changing what `bock wait` prints.
 
 For your own scripts, `bock status --json` and `bock history --json` print the same as JSON,
 and the history also lists the latest finished jobs. `--label TEXT` or the variable `BOCK_LABEL`

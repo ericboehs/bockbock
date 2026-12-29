@@ -147,6 +147,58 @@ fn things_order_status_and_version() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(!text.contains("session-b"));
     assert!(text.contains(why) && text.contains("simulator #1"));
+    let history = h.state.join("history.jsonl");
+    let clock = h.root.join("clock");
+    let since = status["running"][1]["since"].as_u64().unwrap();
+    write(&clock, &format!("{since}000000000"));
+    let show = |args: &[&str]| {
+        let out = h
+            .cmd()
+            .env("BOCK_TEST_CLOCK", &clock)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&show(&["status", "--json"])).unwrap();
+    let before = show(&["status"]);
+    let mut data = String::new();
+    for (i, ran) in [66, 120, 90, 3, 4, 7].into_iter().enumerate() {
+        let job = &status[if i < 3 { "running" } else { "waiting" }][if i < 3 { 1 } else { 0 }];
+        let reason = if i == 5 {
+            "cancelled"
+        } else {
+            "command exited"
+        };
+        let line = json!({"job":job,"result":{"code":143,"reason":reason},"waited":0,"ran":ran,"end":since});
+        data.push_str(&format!("{line}\n"));
+        if i == 1 {
+            write(&history, &data);
+            assert_eq!(read(), status);
+        }
+    }
+    write(&history, &data);
+    let mut guessed = status.clone();
+    guessed["waiting"][0]["starts_in_s"] = json!(90);
+    assert_eq!(read(), guessed);
+    assert_eq!(show(&["status"]), before);
+    h.call(&["pause", "1h"], 0);
+    assert_eq!(read()["waiting"], status["waiting"]);
+    h.call(&["resume"], 0);
+    // The room changes briefly, then changes back before the estimated start.
+    write(&h.root.join("minute"), "0");
+    write(
+        &h.state.join("room.toml"),
+        "cpu=10\nmem_gb=10\n[things]\nsimulator=1\nphone=1\n[[hours]]\nfrom='00:01'\nto='00:02'\ncpu=9",
+    );
+    assert_eq!(read(), status);
+    room(&h, 1);
+    fs::remove_file(&history).unwrap();
+    std::os::unix::fs::symlink(&clock, &history).unwrap();
+    assert_eq!(read(), status);
+    fs::remove_file(&history).unwrap();
     release(&h, "a", a);
     b.end(0);
     c.end(0);

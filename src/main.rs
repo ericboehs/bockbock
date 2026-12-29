@@ -75,6 +75,8 @@ run NAME [OPTIONS] [-- WORDS ...]   append words to a job from .bock.toml at the
 status [--json] [--on NAME]       show the current room (including [[hours]] in room.toml)
 pause [--on NAME] Ns|Nm|Nh         stop new starts for up to 24h; running jobs continue
 resume [--on NAME]                 end a pause early
+output [--json] [--tail BYTES] [--on NAME] ID
+                                  read the last 65536 bytes by default (maximum 262144)
 history [--json] [--on NAME]      compare requests with measured use over the last 14 days
 files
 forget --on NAME [PATH]           discard warm folders for this worktree
@@ -105,7 +107,7 @@ cancel ID
             }
         }
         ("far", []) => wire::far(mask)?,
-        ("status" | "history" | "pause" | "resume" | "forget", _) => {
+        ("status" | "output" | "history" | "pause" | "resume" | "forget", _) => {
             use status::Query::*;
             let flags: Vec<_> = rest.iter().map(String::as_str).collect();
             let (args, on) = match flags.as_slice() {
@@ -113,6 +115,7 @@ cancel ID
                 args => (args, None),
             };
             let query = match (action.as_str(), args) {
+                ("output", _) => status::output(args)?,
                 ("history", []) => History(false),
                 ("history", ["--json"]) => History(true),
                 ("status", []) => Status(false),
@@ -142,7 +145,7 @@ cancel ID
                 let end = wire::remote(host, &mut req, None)?;
                 return Ok((end.code != 0).then_some(end));
             } else {
-                return query.show(&Store::open()?, &mut io::stdout().lock());
+                return query.show(&mut io::stdout().lock());
             }
         }
         ("wait", args) => {

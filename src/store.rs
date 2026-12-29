@@ -211,7 +211,7 @@ pub struct Locked<'a> {
     pub held: std::collections::BTreeMap<String, i32>,
 }
 impl Store {
-    pub fn open() -> Result<Self> {
+    fn home() -> Result<PathBuf> {
         let home = if let Some(p) = env::var_os("BOCK_HOME") {
             PathBuf::from(p)
         } else {
@@ -228,6 +228,22 @@ impl Store {
         if !home.is_absolute() {
             return Err("state directory must be absolute".into());
         }
+        Ok(home)
+    }
+    pub fn existing() -> Result<Option<Self>> {
+        let home = Self::home()?;
+        if !home.try_exists()? {
+            return Ok(None);
+        }
+        directory(&home)?;
+        local(&home)?;
+        if !home.join("jobs").try_exists()? {
+            return Ok(None);
+        }
+        Ok(Some(Self(home, process::boot()?)))
+    }
+    pub fn open() -> Result<Self> {
+        let home = Self::home()?;
         fs::create_dir_all(&home)?;
         directory(&home)?;
         local(&home)?;
@@ -355,7 +371,9 @@ impl Store {
         crate::hours::Week::new(base, c.things, c.hours)
     }
     pub fn lock(&self) -> Result<Locked<'_>> {
-        let lock = file(&self.0.join("lock"))?;
+        self.lock_with(file(&self.0.join("lock"))?)
+    }
+    fn lock_with(&self, lock: File) -> Result<Locked<'_>> {
         lock.lock()?;
         directory(&self.0)?;
         directory(&self.0.join("jobs"))?;
@@ -390,14 +408,19 @@ impl Store {
         })
     }
     pub fn look(&self) -> Result<Locked<'_>> {
-        let mut l = self.lock()?;
-        for i in (0..l.q.jobs.len()).rev() {
-            let _ = l.recover(i);
-        }
-        Ok(l)
+        Ok(self.lock()?.look())
+    }
+    pub fn look_existing(&self) -> Result<Locked<'_>> {
+        Ok(self.lock_with(required(&self.0.join("lock"))?)?.look())
     }
 }
 impl Locked<'_> {
+    fn look(mut self) -> Self {
+        for i in (0..self.q.jobs.len()).rev() {
+            let _ = self.recover(i);
+        }
+        self
+    }
     fn recover(&mut self, i: usize) -> Result<()> {
         let e = &self.q.jobs[i];
         if e.boot == self.store.1 {
@@ -442,10 +465,18 @@ impl Locked<'_> {
         let dir = self.store.dir(&e.job.id);
         let path = dir.join("result.json");
         if dir.try_exists()? && open(&path, false)?.is_none() {
-            save(&path, &result)?;
+            let mut record = serde_json::json!(result);
+            if dir
+                .join("output")
+                .symlink_metadata()
+                .is_ok_and(|m| m.len() > 0)
+            {
+                record["printed"] = true.into();
+            }
+            save(&path, &record)?;
             let end = now();
             let start = if e.running { e.job.since } else { end };
-            let line = serde_json::json!({"end":end,"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":result});
+            let line = serde_json::json!({"end":end,"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":record});
             writeln!(file(&self.store.0.join("history.jsonl"))?, "{line}")?;
         }
         let e = self.q.jobs.remove(i);
