@@ -312,6 +312,41 @@ fn cut_before_answer() {
     }
 }
 #[test]
+fn retry_gets_waiting_job_error() {
+    let p = Pair::new();
+    write(
+        &p.far.state.join("room.toml"),
+        "cpu=10\nmem_gb=12\n[things]\nsimulator=1",
+    );
+    let mut blocker = p
+        .far
+        .spawn("blocker", &["--alone"], "echo $$ > held; exec sleep 60");
+    p.far.pid("held");
+    let run = Running::start(
+        p.cmd(&[
+            "run",
+            "--on",
+            "studio",
+            "--use",
+            "simulator",
+            "--",
+            "sh",
+            "-c",
+            "touch bad",
+        ])
+        .env("MODE", "follow"),
+    );
+    let dir = p.dir();
+    Stopped::new(p.peer()).kill();
+    p.reattached();
+    p.far.room(10, 12);
+    says(&run.end(2), "unknown thing simulator");
+    assert!(dir.join("result.json").exists());
+    assert!(!p.far.root.join("bad").exists());
+    signal(blocker.child.id() as i32, libc::SIGTERM);
+    blocker.end(143);
+}
+#[test]
 fn retry_refusal_is_uncertain() {
     let p = Pair::new();
     let mut first = far_request(&p);

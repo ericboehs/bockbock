@@ -33,6 +33,7 @@ pub enum Frame {
     Status(Vec<String>),
     Need(BTreeMap<String, u64>),
     Results(files::List),
+    Refused(Outcome),
     End(Outcome),
 }
 const LARGE: usize = files::MAX + 4 * 1024 * 1024;
@@ -331,7 +332,11 @@ pub fn far(mask: u32) -> Result<()> {
         Ok(end)
     })()
     .unwrap_or_else(|e| Outcome::new(error, &e.to_string()));
-    link.send(Frame::End(end))?;
+    link.send(if !query && !req.followed && end.code == 2 {
+        Frame::Refused(end)
+    } else {
+        Frame::End(end)
+    })?;
     while !link.empty() {
         link.flush(tick)?;
     }
@@ -517,12 +522,13 @@ impl Session<'_> {
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
                         raw = n
                     }
-                    Frame::End(end) if retry && end.code == 2 && end.reason != "command exited" => {
+                    Frame::Refused(end) if retry => {
                         return Ok(Outcome::new(
                             76,
                             &format!("earlier request may still run; {}", end.reason),
                         ));
                     }
+                    Frame::Refused(end) => return Ok(end),
                     Frame::End(mut end) => {
                         if let Some(list) = results {
                             if p::CANCEL.load(Ordering::Relaxed) {
