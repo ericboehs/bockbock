@@ -150,10 +150,7 @@ impl Plan {
         }
         files::check(&self.list, None)?;
         for (i, b) in self.bring.iter().enumerate() {
-            let lower = b.to_lowercase();
-            let overlaps = |p: &str| {
-                files::below(&lower, &p.to_lowercase()) || files::below(&p.to_lowercase(), &lower)
-            };
+            let overlaps = |p: &str| files::overlaps(b, p);
             if !files::valid(b)
                 || self.bring[..i].iter().any(|p| overlaps(p))
                 || self.list.iter().any(|(p, _)| overlaps(p))

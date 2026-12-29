@@ -32,6 +32,10 @@ pub fn valid(s: &str) -> bool {
 pub fn below(path: &str, root: &str) -> bool {
     Path::new(path).starts_with(root)
 }
+pub fn overlaps(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    below(&a, &b) || below(&b, &a)
+}
 pub fn check(list: &List, roots: Option<&[String]>) -> Result<BTreeMap<String, u64>> {
     if list.len() > 200000 || serde_json::to_vec(list)?.len() > MAX {
         return Err("list too large".into());
@@ -526,7 +530,7 @@ pub fn publish(
     map.retain(|p, _| !matches!(p.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound));
     let target = dest.root.join(path);
     if map.iter().any(|(p, (_, time))| {
-        *time > dest.called && (target.starts_with(p) || p.starts_with(&target))
+        *time > dest.called && overlaps(&target.to_string_lossy(), &p.to_string_lossy())
     }) {
         return Err(format!("{path}: newer results already brought").into());
     }

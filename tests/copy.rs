@@ -616,6 +616,23 @@ fn rollback_database() {
     assert_eq!(read(p.repo.join("out/file")), "old\n");
 }
 #[test]
+fn review3_newer_case_variant() {
+    let p = Pair::new();
+    p.put(".gitignore", "out\nOUT\n");
+    check(&mut p.run(&["--bring", "out"], "mkdir out"), 0);
+    let id = completed(&p);
+    check(
+        &mut p.run(
+            &["--bring", "OUT/report"],
+            "mkdir -p OUT; echo newer >OUT/report",
+        ),
+        0,
+    );
+    let o = check(p.cmd().args(["wait", &id]), 76);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("newer results"));
+    assert_eq!(read(p.repo.join("OUT/report")), "newer\n");
+}
+#[test]
 fn newer_nested_result() {
     let p = Pair::new();
     p.put(".gitignore", "out\n");
