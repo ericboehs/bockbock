@@ -48,6 +48,8 @@ struct Recent {
     what: String,
     end: u64,
     ran_s: u64,
+    cpu: u64,
+    mem_gb: u64,
     outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
@@ -114,6 +116,8 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
                             what: what.clone(),
                             end,
                             ran_s: ran,
+                            cpu: job.cpu,
+                            mem_gb: job.mem_gb,
                             outcome: outcome(&result),
                             label: job.label.as_str().filter(|s| !s.is_empty()).map(clean),
                         },
