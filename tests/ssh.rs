@@ -46,6 +46,11 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+  follow)
+    if ! mkdir "$FAR/once" 2>/dev/null; then
+        perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
+        exit
+    fi;;
   ignored) export BOCK_TEST_FAR_HELPER=1; exec perl "$FAR/peer" "$TEST_EXE" --nocapture --exact far_reaps_with_ignored_sigchld;;
   late)
     # Accept the request before delaying startup. Otherwise a busy host can
@@ -129,6 +134,13 @@ exec perl "$FAR/peer" "$BIN" far
             .state
             .join("jobs")
             .join(self.far.find("sh")["id"].as_str().unwrap())
+    }
+    fn reattached(&self) {
+        // Only follow sends heartbeats. A new ssh pid or greeting isn't enough.
+        until_named("retry heartbeat", || {
+            fs::read_to_string(self.far.root.join("retry"))
+                .is_ok_and(|s| s.lines().any(|line| line == r#"{"heartbeat":true}"#))
+        });
     }
     fn release(&self) {
         write(&self.far.root.join("go"), "")
@@ -233,17 +245,21 @@ fn cut_waiting_running_and_finished() {
         if blocker.is_some() {
             p.far.pid("held");
         }
-        let mut run = Running::start(&mut p.cmd(&[
-            "run",
-            "--on",
-            "studio",
-            "--use",
-            "simulator",
-            "--",
-            "sh",
-            "-c",
-            &format!("echo $BOCK_SIMULATOR >> count; {GATE}"),
-        ]));
+        let mut run = Running::start(
+            &mut p
+                .cmd(&[
+                    "run",
+                    "--on",
+                    "studio",
+                    "--use",
+                    "simulator",
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("echo $BOCK_SIMULATOR >> count; {GATE}"),
+                ])
+                .env("MODE", "follow"),
+        );
         let dir = p.dir();
         let mut prefix = vec![];
         if stage != "waiting" {
@@ -261,6 +277,10 @@ fn cut_waiting_running_and_finished() {
             until(|| dir.join("result.json").exists());
         }
         stopped.kill();
+        if stage != "finished" {
+            p.reattached();
+            assert_eq!(p.far.find("sh")["running"], stage == "running");
+        }
         if let Some(ref mut b) = blocker {
             signal(b.child.id() as i32, libc::SIGTERM);
             b.end(143);
