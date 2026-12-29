@@ -109,11 +109,13 @@ cancel ID
         ("far", []) => wire::far(mask)?,
         ("status" | "output" | "history" | "pause" | "resume" | "forget", _) => {
             use status::Query::*;
-            let flags: Vec<_> = rest.iter().map(String::as_str).collect();
-            let (args, on) = match flags.as_slice() {
-                ["--on", host, args @ ..] | [args @ .., "--on", host] => (args, Some(*host)),
-                args => (args, None),
-            };
+            let mut args: Vec<_> = rest.iter().map(String::as_str).collect();
+            let on = args
+                .iter()
+                .position(|a| *a == "--on")
+                .filter(|i| i + 1 < args.len())
+                .map(|i| args.drain(i..i + 2).nth(1).unwrap());
+            let args = args.as_slice();
             let query = match (action.as_str(), args) {
                 ("output", _) => status::output(args)?,
                 ("history", []) => History(false),
