@@ -19,10 +19,8 @@ const BIG: &[&str] = &["--now", "--cpu", "6", "--mem", "4"];
 #[test]
 fn day_night_day() {
     let h = day();
-    h.call(
-        &["run", "--cpu", "6", "--mem", "8", "--", "touch", "bad"],
-        2,
-    );
+    h.spawn("impossible", &["--cpu", "6", "--mem", "8"], "touch bad")
+        .end(2);
     let mut big = h.spawn(
         "big",
         BIG,
@@ -93,6 +91,7 @@ fn pause_race() {
     let h = Home::new();
     h.room(4, 4);
     let mut runs = vec![];
+    let mut already_running = None;
     for i in 0..20 {
         runs.push(h.spawn(
             &format!("load-{i}"),
@@ -107,14 +106,11 @@ fn pause_race() {
                     .unwrap()
                     .contains(&format!("; {n} still running"))
             );
-            write(&h.root.join("expected"), &n.to_string());
+            already_running = Some(n);
         }
     }
     until(|| h.queue()["jobs"].as_array().is_some_and(|a| a.len() == 20));
-    let n = fs::read_to_string(h.root.join("expected"))
-        .unwrap()
-        .parse::<usize>()
-        .unwrap();
+    let n = already_running.unwrap();
     write(&h.root.join("go"), "");
     until(|| h.status()["running"].as_array().unwrap().is_empty());
     assert_eq!(h.status()["waiting"].as_array().unwrap().len(), 20 - n);
