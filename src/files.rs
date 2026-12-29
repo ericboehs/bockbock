@@ -32,6 +32,10 @@ pub fn valid(s: &str) -> bool {
 pub fn below(path: &str, root: &str) -> bool {
     Path::new(path).starts_with(root)
 }
+pub fn overlaps(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    below(&a, &b) || below(&b, &a)
+}
 pub fn check(list: &List, roots: Option<&[String]>) -> Result<BTreeMap<String, u64>> {
     if list.len() > 200000 || serde_json::to_vec(list)?.len() > MAX {
         return Err("list too large".into());
@@ -410,12 +414,22 @@ pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
     }
     Err("files keep changing".into())
 }
+// Return true for a directory. Never upgrade an unlink to recursive removal.
+fn unlink_leaf(d: &File, n: &str, seen: rustix::io::Result<FileType>) -> Result<bool> {
+    match seen {
+        Ok(FileType::Directory) => return Ok(true),
+        Err(Errno::NOENT) => (),
+        Err(e) => return Err(e.into()),
+        Ok(_) => unlinkat(d, n, AtFlags::empty())?,
+    }
+    Ok(false)
+}
 pub fn clear(root: &File, path: &str) -> Result<()> {
     let mut d = root.try_clone()?;
     for part in split(path).0.split('/').filter(|p| !p.is_empty()) {
         writable(&d)?;
-        if !matches!(kind(&d, part), Ok(FileType::Directory)) {
-            return remove(&d, part);
+        if !unlink_leaf(&d, part, kind(&d, part))? {
+            return Ok(());
         }
         d = open(&d, part, OFlags::DIRECTORY)?;
     }
@@ -425,12 +439,18 @@ pub fn clear(root: &File, path: &str) -> Result<()> {
 pub fn delete<'a>(root: &File, path: &'a str, dirty: &mut HashSet<&'a str>) -> Result<()> {
     let (mut parent, n) = split(path);
     let Some(d) = walk(root, parent, None, true)? else {
+        while !parent.is_empty() {
+            parent = split(parent).0;
+            if walk(root, parent, None, true)?.is_some() {
+                break;
+            }
+        }
+        dirty.insert(parent);
         return Ok(());
     };
-    if matches!(kind(&d, n), Ok(FileType::Directory)) {
+    if unlink_leaf(&d, n, kind(&d, n))? {
         return Ok(());
     }
-    remove(&d, n)?;
     dirty.insert(parent);
     while !parent.is_empty() {
         let (up, name) = split(parent);
@@ -444,6 +464,34 @@ pub fn delete<'a>(root: &File, path: &'a str, dirty: &mut HashSet<&'a str>) -> R
         parent = up;
     }
     Ok(())
+}
+#[test]
+fn refuses_leaf_replaced_by_directory() {
+    let path = std::env::temp_dir().join(random().unwrap());
+    fs::create_dir(&path).unwrap();
+    let d = File::open(&path).unwrap();
+    let cache = path.join("cache");
+    let missing = kind(&d, "cache");
+    fs::write(&cache, "").unwrap();
+    let blocker = kind(&d, "cache");
+    fs::remove_file(&cache).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("product"), "").unwrap();
+    assert!(!unlink_leaf(&d, "cache", missing).unwrap());
+    assert!(unlink_leaf(&d, "cache", blocker).is_err());
+    assert!(cache.join("product").exists());
+    fs::remove_dir_all(path).unwrap();
+}
+#[test]
+fn syncs_nearest_surviving_ancestor() {
+    let path = std::env::temp_dir().join(random().unwrap());
+    fs::create_dir_all(path.join("keep")).unwrap();
+    let d = File::open(&path).unwrap();
+    let mut dirty = HashSet::new();
+    delete(&d, "keep/src/lib/a", &mut dirty).unwrap();
+    delete(&d, "src/a", &mut dirty).unwrap();
+    assert_eq!(dirty, ["keep", ""].into());
+    fs::remove_dir_all(path).unwrap();
 }
 #[test]
 fn sync_once() {
@@ -529,7 +577,7 @@ pub fn publish(
     map.retain(|p, _| !matches!(p.symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound));
     let target = dest.root.join(path);
     if map.iter().any(|(p, (_, time))| {
-        *time > dest.called && (target.starts_with(p) || p.starts_with(&target))
+        *time > dest.called && overlaps(&target.to_string_lossy(), &p.to_string_lossy())
     }) {
         return Err(format!("{path}: newer results already brought").into());
     }
@@ -565,7 +613,7 @@ pub fn publish(
     }
     let mut exchanged = false;
     let mut installed = false;
-    let commit = (|| -> Result<()> {
+    let commit = (|| -> Result<io::Result<()>> {
         if old.is_some() {
             match exchange() {
                 Err(Errno::INVAL | Errno::NOTSUP | Errno::NOSYS) => renameat(d, n, tmp, "old")?,
@@ -584,8 +632,14 @@ pub fn publish(
             return Err("result changed during publication".into());
         }
         map.insert(target, (new, dest.called));
-        store::save(&db, &map)
+        store::replace(&db, &map)
     })();
+    if let Ok(Err(e)) = &commit {
+        let _ = writeln!(
+            io::stderr(),
+            "bock: warning: brought.json installed but directory sync failed: {e}"
+        );
+    }
     if let Err(e) = &commit
         && (installed || *keep)
     {
@@ -612,7 +666,7 @@ pub fn publish(
         }
     }
     *keep = false;
-    commit
+    commit.map(|_| ())
 }
 pub fn checkout(path: &Path) -> Result<(File, (u64, u64))> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;

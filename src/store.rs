@@ -122,6 +122,11 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    replace(path, value)??;
+    Ok(())
+}
+// The inner result concerns durability only: the replacement is already visible.
+pub fn replace(path: &Path, value: &impl Serialize) -> Result<std::io::Result<()>> {
     open(path, false)?;
     let temp = path.with_extension("tmp");
     let mut f = file(&temp)?;
@@ -129,8 +134,7 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     f.write_all(&serde_json::to_vec(value)?)?;
     f.sync_all()?;
     fs::rename(temp, path)?;
-    File::open(path.parent().unwrap())?.sync_all()?;
-    Ok(())
+    Ok(File::open(path.parent().unwrap()).and_then(|d| d.sync_all()))
 }
 
 #[derive(Serialize, Deserialize)]

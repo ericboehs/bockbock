@@ -809,6 +809,23 @@ fn rollback_database() {
     assert_eq!(read(p.repo.join("out/file")), "old\n");
 }
 #[test]
+fn rejects_older_result_overlapping_case_variant() {
+    let p = Pair::new();
+    p.put(".gitignore", "out\nOUT\n");
+    check(&mut p.run(&["--bring", "out"], "mkdir out"), 0);
+    let id = completed(&p);
+    check(
+        &mut p.run(
+            &["--bring", "OUT/report"],
+            "mkdir -p OUT; echo newer >OUT/report",
+        ),
+        0,
+    );
+    let o = check(p.cmd().args(["wait", &id]), 76);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("newer results"));
+    assert_eq!(read(p.repo.join("OUT/report")), "newer\n");
+}
+#[test]
 fn newer_nested_result() {
     let p = Pair::new();
     p.put(".gitignore", "out\n");
@@ -1150,6 +1167,58 @@ fn disk_error() {
         "{o:?}"
     );
     assert_eq!(read(p.far.root.join("connections")).lines().count(), 1);
+}
+#[test]
+fn interrupted_return_allows_later_wait() {
+    let p = Pair::new();
+    let ssh = p.local.root.join("pause-results");
+    write(
+        &ssh,
+        r#"#!/usr/bin/perl
+$| = 1;
+$ENV{BOCK_HOME} = "$ENV{FAR}/state";
+$ENV{HOME} = $ENV{FAR};
+open my $peer, "-|", "perl", "$ENV{FAR}/peer", $ENV{BIN}, "far" or die;
+while (<$peer>) {
+    print;
+    if (/^\{"results":/) {
+        for (1..200) {
+            last if -e "$ENV{FAR}/resume";
+            select undef, undef, undef, .01;
+        }
+    }
+}
+"#,
+    );
+    private(&ssh, 0o700);
+    let job = p
+        .run(&["--bring", "out"], "printf result >out")
+        .env("BOCK_SSH", ssh)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let part = format!(".part-{}", job.id());
+    until(|| {
+        fs::read_dir(&p.local.state)
+            .unwrap()
+            .flatten()
+            .any(|d| d.path().join(&part).exists())
+    });
+    signal(job.id() as i32, libc::SIGINT);
+    write(&p.far.root.join("resume"), "");
+    let o = job.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(143), "{o:?}");
+    let id = completed(&p);
+    let msg = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        msg.contains(&format!(
+            "command exited (0); results not brought; bock wait {id}"
+        )),
+        "{msg}"
+    );
+    assert!(!p.repo.join("out").exists());
+    check(p.cmd().args(["wait", &id]), 0);
+    assert_eq!(read(p.repo.join("out")), "result");
 }
 #[test]
 fn drain_after_cancel() {

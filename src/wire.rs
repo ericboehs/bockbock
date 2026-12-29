@@ -524,15 +524,26 @@ impl Session<'_> {
                         ));
                     }
                     Frame::End(mut end) => {
-                        if !p::CANCEL.load(Ordering::Relaxed)
-                            && let Some(list) = results
-                            && let Err(e) = files::install(
+                        if let Some(list) = results {
+                            if p::CANCEL.load(Ordering::Relaxed) {
+                                if self.req.write_error.is_some() && end.reason == "command exited"
+                                {
+                                    return Ok(end); // invoke reports the output error.
+                                }
+                                let mut msg =
+                                    format!("{} ({}); results not brought", end.reason, end.code);
+                                if !list.is_empty() && end.delivery.is_none() {
+                                    msg.push_str(&format!("; bock wait {}", self.req.id));
+                                }
+                                return Ok(Outcome::new(143, &msg));
+                            }
+                            if let Err(e) = files::install(
                                 self.req.dest.as_ref().unwrap(),
                                 &list,
                                 &self.req.scratch.as_ref().unwrap().path,
-                            )
-                        {
-                            end.delivery = Some(format!("cannot bring results: {e}"));
+                            ) {
+                                end.delivery = Some(format!("cannot bring results: {e}"));
+                            }
                         }
                         if let Some(reason) = end.delivery {
                             let msg =

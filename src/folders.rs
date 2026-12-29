@@ -150,10 +150,7 @@ impl Plan {
         }
         files::check(&self.list, None)?;
         for (i, b) in self.bring.iter().enumerate() {
-            let lower = b.to_lowercase();
-            let overlaps = |p: &str| {
-                files::below(&lower, &p.to_lowercase()) || files::below(&p.to_lowercase(), &lower)
-            };
+            let overlaps = |p: &str| files::overlaps(b, p);
             if !files::valid(b)
                 || self.bring[..i].iter().any(|p| overlaps(p))
                 || self.list.iter().any(|(p, _)| overlaps(p))
@@ -238,6 +235,8 @@ fn hashes(list: List) -> HashSet<String> {
 }
 
 pub fn clean(s: &Store) -> Result<()> {
+    let cleaner = store::file(&s.0.join("cleaner"))?;
+    cleaner.lock()?;
     let cfg = s.config()?;
     let base = s.0.join("folders");
     directory(&base)?;
@@ -302,6 +301,9 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
             idle.push((e.metadata()?.modified()?, p.clone()))
         }
         let blobs = p.join("blobs");
+        if matches!(blobs.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
         store::directory(&blobs)?;
         for b in fs::read_dir(blobs)? {
             let b = b?;
@@ -335,4 +337,52 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
         return Ok(Some(dest));
     }
     Ok(None)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn fixture() -> Store {
+        let s = Store(
+            std::env::temp_dir().join(files::random().unwrap()),
+            String::new(),
+        );
+        for name in ["", "jobs", "folders", "trash", "folders/shop-12345678"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(s.0.join(name))
+                .unwrap();
+        }
+        store::save(&s.0.join("queue.json"), &crate::queue::Queue::empty()).unwrap();
+        fs::write(s.0.join("room.toml"), "keep_days = 0").unwrap();
+        s
+    }
+    #[test]
+    fn retires_folder_without_blobs() {
+        let s = fixture();
+        clean(&s).unwrap();
+        assert!(!s.0.join("folders/shop-12345678").exists());
+        fs::remove_dir_all(s.0).unwrap();
+    }
+    #[test]
+    fn retirement_waits_for_other_cleaner() {
+        let s = fixture();
+        let folder = s.0.join("folders/shop-12345678");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(folder.join("blobs"))
+            .unwrap();
+        let lock = store::file(&s.0.join("cleaner")).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| clean(&s).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let waiting = !worker.is_finished() && folder.exists();
+            drop(lock);
+            assert!(waiting);
+        });
+        assert!(!folder.exists());
+        fs::remove_dir_all(s.0).unwrap();
+    }
 }
