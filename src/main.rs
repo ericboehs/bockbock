@@ -76,6 +76,7 @@ pause [--on NAME] Ns|Nm|Nh         stop new starts for up to 24h; running jobs c
 resume [--on NAME]                 end a pause early
 history [--json] [--on NAME]      compare requests with measured use over the last 14 days
 files
+forget --on NAME [PATH]           discard warm folders for this worktree
 add NAME [--binary FILE]
 wait [--for DURATION] ID
 cancel ID
@@ -103,7 +104,7 @@ cancel ID
             }
         }
         ("far", []) => wire::far(mask)?,
-        ("status" | "history" | "pause" | "resume", _) => {
+        ("status" | "history" | "pause" | "resume" | "forget", _) => {
             use status::Query::*;
             let flags: Vec<_> = rest.iter().map(String::as_str).collect();
             let (args, on) = match flags.as_slice() {
@@ -117,6 +118,19 @@ cancel ID
                 ("status", ["--json"]) => Status(true),
                 ("pause", [d]) => Pause(caller::duration(d)?.as_secs()),
                 ("resume", []) => Resume,
+                ("forget", [] | [_]) if on.is_some() => {
+                    let path = args.first().copied();
+                    if path.is_some_and(|p| p.is_empty() || p.starts_with('-'))
+                        || on.is_some_and(|h| h.is_empty() || h.starts_with('-'))
+                    {
+                        return Err("expected forget --on NAME [PATH]".into());
+                    }
+                    let Some(key) = folders::identity(path)? else {
+                        writeln!(io::stdout(), "No warm folder; nothing copied yet")?;
+                        return Ok(None);
+                    };
+                    Forget(key)
+                }
                 _ => return Err(format!("invalid {action} option").into()),
             };
             if let Some(host) = on {

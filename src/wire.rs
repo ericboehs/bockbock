@@ -304,7 +304,7 @@ const MISMATCH: &str = "the two computers have different versions of bock";
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(5))?;
+    link.send(Frame::Bock(6))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
@@ -317,17 +317,30 @@ pub fn far(mask: u32) -> Result<()> {
             link.read(tick)?;
         }
     };
-    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(5))) {
+    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(6))) {
         return Err(MISMATCH.into());
     }
     let mut req: Request = serde_json::from_slice(&receive()?).map_err(|_| "invalid request")?;
     let query = req.status.is_some() || req.cancel;
+    let mut sweep = None;
     let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
         let store = Store::open()?;
-        if let Some(query) = req.status {
+        if let Some(query) = req.status.take() {
             let mut data = vec![];
-            if let Some(end) = query.show(&store, &mut data)? {
+            if let status::Query::Forget(key) = query {
+                let n = folders::forget(&store, &key)?;
+                if n == 0 {
+                    writeln!(data, "No warm folder")?;
+                } else {
+                    writeln!(
+                        data,
+                        "Forgot {n} warm folder{}",
+                        if n == 1 { "" } else { "s" }
+                    )?;
+                    sweep = Some(store);
+                }
+            } else if let Some(end) = query.show(&store, &mut data)? {
                 return Ok(end);
             }
             let status = String::from_utf8(data)?;
@@ -380,6 +393,14 @@ pub fn far(mask: u32) -> Result<()> {
     })?;
     while !link.empty() {
         link.flush(tick)?;
+    }
+    if let Some(store) = sweep
+        && p::fork()? == 0
+    {
+        if p::detach().is_ok() {
+            let _ = folders::sweep(&store);
+        }
+        std::process::exit(0);
     }
     Ok(())
 }
@@ -500,8 +521,8 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(5)) => {
-                            link.send(Frame::Bock(5))?;
+                        Ok(Frame::Bock(6)) => {
+                            link.send(Frame::Bock(6))?;
                             link.send(&self.req)?;
                         }
                         Ok(_) => {
@@ -698,7 +719,7 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
     let req_once = req.status.is_some() || req.cancel;
     let mutation = matches!(
         req.status,
-        Some(status::Query::Pause(_) | status::Query::Resume)
+        Some(status::Query::Pause(_) | status::Query::Resume | status::Query::Forget(_))
     );
     let sent = (req.run.is_none() && !mutation).then(crate::store::now);
     let mut session = Session {
@@ -728,6 +749,12 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
             Err(e) => Err(e.into()),
         };
         if mutation && session.sent.is_some() && !matches!(&result,Ok(end) if end.code!=76) {
+            if matches!(session.req.status, Some(status::Query::Forget(_))) {
+                return Ok(Outcome::new(
+                    76,
+                    "forget may have taken effect; safe to ask again",
+                ));
+            }
             return Ok(Outcome::new(
                 76,
                 &format!("may have taken effect; look at bock status --on {host}"),
