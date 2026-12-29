@@ -260,6 +260,15 @@ pub fn results(root: &File, roots: &[String], cache: &Path) -> Result<List> {
     check(&list, Some(roots))?;
     Ok(list)
 }
+pub fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
 fn git(
     root: &Path,
     prefix: &str,
@@ -269,13 +278,7 @@ fn git(
     let base = root.join(prefix);
     let dir = File::open(&base)?;
     let output = |args: &[&str]| -> Result<Vec<String>> {
-        let mut cmd = Command::new("git");
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_") {
-                cmd.env_remove(key);
-            }
-        }
-        let out = cmd
+        let out = git_command()
             .current_dir(&base)
             .args(["ls-files", "-z"])
             .args(args)

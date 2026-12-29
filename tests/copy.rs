@@ -58,6 +58,7 @@ case "$command" in
  'exec $SHELL -lc '*) ;;
  *) exec sh -c "$command";;
 esac
+for arg do test "$arg" != other-host || exit 255; done
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
  count) tee "$FAR/bytes" | perl "$FAR/peer" "$BIN" far;;
@@ -139,6 +140,190 @@ fn offer(p: &Pair, id: &str, list: Value) -> std::process::Child {
     let request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["touch","ran"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"plan":{"name":"shop-01234567","mask":18,"sub":"","bring":[],"list":list}}});
     writeln!(child.stdin.as_mut().unwrap(), "{{\"bock\":4}}\n{request}").unwrap();
     child
+}
+#[test]
+fn named_copy_and_overrides() {
+    let p = Pair::new();
+    let settings = "cpu=10\nmem_gb=10\n[things]\nsimulator=1\nphone=1";
+    for h in [&p.local, &p.far] {
+        write(&h.state.join("room.toml"), settings);
+    }
+    p.put(".gitignore", "report\nother\n");
+    let file = r#"[jobs."ios-Tests.v2"]
+run=['sh','-ec','echo "$BOCK_CPU:$BOCK_MEM_GB:$BOCK_SIMULATOR:$BOCK_PHONE:$*" | tee report other','test']
+cpu=2
+mem_gb=3
+use="simulator"
+what="suite"
+on="studio"
+bring=["report"]
+night=true
+alone=true
+limit="30m""#;
+    p.put(".bock.toml", file);
+    let sub = p.repo.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let name = "ios-Tests.v2";
+    let args = ["run", name, "--", "two words", "--night"];
+    let o = check(p.cmd().current_dir(&sub).args(args), 0);
+    assert_eq!(o.stdout, b"2:3:1::two words --night\n");
+    assert_eq!(read(p.repo.join("report")), "2:3:1::two words --night\n");
+    assert!(!p.repo.join("other").exists());
+    let request = |h: &Home| -> Value {
+        assert!(h.empty());
+        let history = read(h.state.join("history.jsonl"));
+        let row: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+        serde_json::from_str(&read(
+            h.state
+                .join("jobs")
+                .join(row["job"]["id"].as_str().unwrap())
+                .join("request.json"),
+        ))
+        .unwrap()
+    };
+    let first = request(&p.far);
+    assert_eq!(first["what"], "suite");
+    assert_eq!(first["priority"], "night");
+    assert_eq!(first["alone"], true);
+    assert_eq!(first["limit"]["secs"], 1800);
+    p.put(".bock.toml", &file.replace("studio", "other-host"));
+    let o = check(
+        p.cmd().current_dir(&sub).args([
+            "run", "--what", "mine", name, "--on", "studio", "--cpu", "4", "--mem", "5", "--use",
+            "phone", "--limit", "3h", "--now", "--bring", "other", "--for", "5m", "--", "tail",
+        ]),
+        0,
+    );
+    assert_eq!(o.stdout, b"4:5::1:tail\n");
+    let last = request(&p.far);
+    assert_eq!(last["priority"], "now");
+    assert_eq!(last["what"], "mine");
+    assert_eq!(last["limit"]["secs"], 10800);
+    assert_eq!(read(p.repo.join("other")), "4:5::1:tail\n");
+    assert_eq!(read(p.repo.join("report")), "2:3:1::two words --night\n");
+    p.put(".bock.toml", file);
+    check(p.cmd().args(["run", name, "--here"]), 0);
+    assert_eq!(read(p.repo.join("report")), "2:3:1::\n");
+    check(p.cmd().args(["run", name, "--no-copy"]), 0);
+    assert_eq!(read(p.far.root.join("report")), "2:3:1::\n");
+    for flag in ["--here", "--no-copy"] {
+        check(p.cmd().args(["run", name, flag, "--bring", "report"]), 2);
+    }
+}
+#[test]
+fn unknown_thing_before_upload() {
+    let p = Pair::new();
+    p.put("file", "payload");
+    let o = check(&mut p.run(&["--use", "simulator"], "touch ran"), 2);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("simulator"));
+    assert!(!p.far.state.join("folders").exists());
+}
+#[test]
+fn named_worktree() {
+    let p = Pair::new();
+    p.put("anchor", "root");
+    git(&p.repo, &["add", "anchor"]);
+    git(&p.repo, &["commit", "-qm", "base"]);
+    git(&p.repo, &["worktree", "add", "-q", "--detach", "../tree"]);
+    let tree = p.local.root.join("tree");
+    let sub = tree.join("sub");
+    fs::create_dir(&sub).unwrap();
+    write(
+        &tree.join(".bock.toml"),
+        "[jobs.check]\nrun=['cat','anchor']",
+    );
+    let out = check(
+        p.cmd()
+            .current_dir(&sub)
+            .args(["run", "--project", "not-the-name", "check", "--night"]),
+        0,
+    );
+    assert_eq!(out.stdout, b"root");
+    assert!(p.local.empty());
+    let history = read(p.local.state.join("history.jsonl"));
+    let row: Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(row["job"]["what"], "check");
+    assert_eq!(row["job"]["priority"], "night");
+}
+#[test]
+fn named_errors() {
+    let p = Pair::new();
+    let call = || check(p.cmd().args(["run", "task"]), 2);
+    let outside = p.local.call(&["run", "task"], 2);
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("git"));
+    call();
+    let path = p.repo.join(".bock.toml");
+    fs::create_dir(&path).unwrap();
+    call();
+    fs::remove_dir(&path).unwrap();
+    p.put("link", "[jobs.task]\nrun=['true']");
+    symlink("link", &path).unwrap();
+    call();
+    fs::remove_file(&path).unwrap();
+    p.put(
+        ".bock.toml",
+        &format!("[jobs.task]\nrun=['true']\n#{}", "x".repeat(1_000_000)),
+    );
+    call();
+    for (body, key) in [
+        ("oops=true", "oops"),
+        ("run=[]", "run"),
+        ("run=['']", "run"),
+        ("run='x'", "run"),
+        ("run=[4]", "run"),
+        ("cpu=-1", "cpu"),
+        ("cpu=0", "cpu"),
+        ("mem_gb=0", "mem_gb"),
+        ("limit='0h'", "limit"),
+        ("limit=5", "limit"),
+        ("use='cpu'", "use"),
+        ("alone='true'", "alone"),
+        ("night=2", "night"),
+        ("env=[]", "env"),
+        ("now=true", "now"),
+        ("for='1h'", "for"),
+        ("bring=[1]", "bring"),
+        ("on=false", "on"),
+        ("what=[]", "what"),
+        ("", "run"),
+    ] {
+        let run = if body.starts_with("run") || body.is_empty() {
+            ""
+        } else {
+            "run=['true']"
+        };
+        p.put(".bock.toml", &format!("[jobs.task]\n{run}\n{body}"));
+        let out = call();
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            msg.contains(".bock.toml") && msg.contains("task") && msg.contains(key),
+            "{body}: {msg}"
+        );
+    }
+    p.put(
+        ".bock.toml",
+        "[jobs.task]\nrun=['true']\n[jobs.bad]\nrun=['true']\nmem_gb='wrong'",
+    );
+    let out = call();
+    let msg = String::from_utf8_lossy(&out.stderr);
+    assert!(msg.contains("bad") && msg.contains("mem_gb"), "{msg}");
+    for name in ["-bad", ".bad", "a b", "ab!", ""] {
+        p.put(".bock.toml", &format!("[jobs.'{name}']\nrun=['true']"));
+        let o = call();
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("invalid job name"),
+            "{o:?}"
+        );
+    }
+    p.put(
+        ".bock.toml",
+        "[jobs.one]\nrun=['true']\n[jobs.two]\nrun=['false']",
+    );
+    let o = call();
+    let msg = String::from_utf8_lossy(&o.stderr);
+    assert!(msg.contains("one") && msg.contains("two"));
+    p.put(".bock.toml", "broken");
+    check(p.cmd().args(["run", "--what", "task", "--", "true"]), 0);
 }
 #[test]
 fn duplicate_results() {

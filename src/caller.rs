@@ -45,19 +45,18 @@ pub struct Options {
     args: Vec<String>,
 }
 
+mod named;
 pub fn parse(mut rest: Vec<String>) -> Result<Options> {
-    let sep = rest
-        .iter()
-        .position(|s| s == "--")
-        .ok_or("expected -- PROGRAM")?;
-    let args = rest.split_off(sep + 1);
-    if args.is_empty() || args[0].is_empty() {
-        return Err("missing program".into());
-    }
-    rest.pop();
+    let mut name = None;
+    let args = if let Some(sep) = rest.iter().position(|s| s == "--") {
+        let args = rest.split_off(sep + 1);
+        rest.pop();
+        args
+    } else {
+        vec![]
+    };
     let mut o = Options {
         parent: env::var("BOCK_JOB").ok().filter(|id| store::valid(id)),
-        limit: Duration::from_secs(3600),
         args,
         ..Default::default()
     };
@@ -65,6 +64,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     let mut parser = lexopt::Parser::from_args(rest);
     while let Some(arg) = parser.next()? {
         match arg {
+            Value(v) if name.is_none() => name = Some(v.string()?),
             Long("here") if o.on.is_none() => here = true,
             Long("on") if !here && o.on.is_none() => o.on = Some(parser.value()?.string()?),
             Long("no-copy") => o.no_copy = true,
@@ -91,6 +91,14 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("for") => o.budget = Some(duration(&parser.value()?.string()?)?),
             _ => return Err(arg.unexpected().into()),
         }
+    }
+    if let Some(name) = name {
+        named::apply(&mut o, name, here)?;
+    } else if o.args.first().is_none_or(String::is_empty) {
+        return Err("expected -- PROGRAM".into());
+    }
+    if o.limit.is_zero() {
+        o.limit = Duration::from_secs(3600);
     }
     if o.thing.as_deref().is_some_and(|n| !thing(n)) {
         return Err("invalid thing name".into());
