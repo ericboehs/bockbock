@@ -9,14 +9,22 @@ use std::{
         io::AsRawFd,
     },
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub fn now() -> u64 {
+    wall().as_secs()
+}
+pub fn wall() -> Duration {
+    if let Some(t) = env::var_os("BOCK_TEST_CLOCK")
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse().ok())
+    {
+        return Duration::from_nanos(t);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
 }
 pub fn old(path: &Path, secs: u64) -> bool {
     path.symlink_metadata()
@@ -87,7 +95,7 @@ fn local(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open(path: &Path, create: bool) -> Result<Option<File>> {
+pub fn open(path: &Path, create: bool) -> Result<Option<File>> {
     let parent = path.parent().unwrap();
     if let Some(jobs) = parent.parent().filter(|p| p.ends_with("jobs")) {
         directory(jobs)?;
@@ -143,6 +151,10 @@ pub struct Outcome {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_cpu: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_mem_gb: Option<f64>,
 }
 impl Outcome {
     pub fn new(code: u8, reason: &str) -> Self {
@@ -150,6 +162,8 @@ impl Outcome {
             code,
             reason: reason.into(),
             delivery: None,
+            used_cpu: None,
+            used_mem_gb: None,
         }
     }
     pub fn failed(name: &str, e: std::io::Error) -> Self {
@@ -172,6 +186,8 @@ impl Outcome {
 pub struct Config {
     #[serde(default)]
     pub things: Things,
+    #[serde(default)]
+    hours: Vec<toml::Value>,
     cpu: Option<u64>,
     mem_gb: Option<u64>,
     #[serde(default)]
@@ -245,10 +261,14 @@ impl Store {
     fn clean(&self, q: &Queue) -> Result<()> {
         for e in fs::read_dir(self.0.join("calls"))?.flatten() {
             let path = e.path();
-            if path.extension().is_some_and(|s| s == "json" || s == "tmp")
+            if path
+                .extension()
+                .is_some_and(|s| matches!(s.to_str(), Some("json" | "tmp" | "pin")))
                 && path.file_stem().and_then(|s| s.to_str()).is_some_and(valid)
                 && let Ok(Some(_)) = open(&path, false)
                 && old(&path, 172800)
+                && open(&path.with_extension("pin"), false)
+                    .is_ok_and(|pin| pin.is_none_or(|f| f.try_lock().is_ok()))
             {
                 let _ = fs::remove_file(path);
             }
@@ -317,16 +337,14 @@ impl Store {
         }
         Ok(Config::default())
     }
-    pub fn room(&self) -> Result<(Room, Things)> {
+    pub fn room(&self) -> Result<crate::hours::Week> {
         let c = self.config()?;
         let r = process::capacity();
-        Ok((
-            Room {
-                cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
-                mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
-            },
-            c.things,
-        ))
+        let base = Room {
+            cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
+            mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
+        };
+        crate::hours::Week::new(base, c.things, c.hours)
     }
     pub fn lock(&self) -> Result<Locked<'_>> {
         let lock = file(&self.0.join("lock"))?;
@@ -419,7 +437,7 @@ impl Locked<'_> {
             save(&path, &result)?;
             let end = now();
             let start = if e.running { e.job.since } else { end };
-            let line = serde_json::json!({"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":result});
+            let line = serde_json::json!({"end":end,"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":result});
             writeln!(file(&self.store.0.join("history.jsonl"))?, "{line}")?;
         }
         let e = self.q.jobs.remove(i);

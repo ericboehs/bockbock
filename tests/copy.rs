@@ -94,10 +94,10 @@ case ${MODE:-} in
         perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
     fi;;
  cutout) if mkdir "$FAR/once" 2>/dev/null; then perl "$FAR/peer" "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec perl "$FAR/peer" "$BIN" far; fi;;
- pause) echo '{"bock":4}'; read -r hello; read -r request; touch "$FAR/paused"; cat >/dev/null;;
- slow) echo '{"bock":4}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; sleep 2.5; test "$(head -c 3000001 | tail -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
- disk) echo '{"bock":4}'; read -r hello; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
- fake) echo '{"bock":4}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}'; cat >/dev/null;;
+ pause) echo '{"bock":5}'; read -r hello; read -r request; touch "$FAR/paused"; cat >/dev/null;;
+ slow) echo '{"bock":5}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; sleep 2.5; test "$(head -c 3000001 | tail -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
+ disk) echo '{"bock":5}'; read -r hello; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
+ fake) echo '{"bock":5}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}'; cat >/dev/null;;
  *) exec perl "$FAR/peer" "$BIN" far;;
 esac
 "##,
@@ -149,7 +149,7 @@ fn offer(p: &Pair, id: &str, list: Value) -> std::process::Child {
         .spawn()
         .unwrap();
     let request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["touch","ran"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"plan":{"name":"shop-01234567","mask":18,"sub":"","bring":[],"list":list}}});
-    writeln!(child.stdin.as_mut().unwrap(), "{{\"bock\":4}}\n{request}").unwrap();
+    writeln!(child.stdin.as_mut().unwrap(), "{{\"bock\":5}}\n{request}").unwrap();
     child
 }
 #[test]
@@ -973,6 +973,26 @@ fn cancel_pending() {
     c.wait().unwrap();
     assert!(frames.contains("cancelled"), "{frames}");
     assert!(!p.work().join("ran").exists());
+}
+#[test]
+fn wait_without_results() {
+    let p = Pair::new();
+    check(&mut p.run(&["--bring", "out"], "echo x >out"), 0);
+    // The far end retained the exit code but cleanup took the results during output.
+    let o = check(
+        p.cmd()
+            .args(["wait", &completed(&p)])
+            .env("MODE", "fake")
+            .env("REPLY", r#"{"output":4}"#)
+            .env("RAW", "tail"),
+        76,
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.stdout, b"tail");
+    assert!(
+        err.contains("results are gone") && err.contains("(0)"),
+        "{err}"
+    );
 }
 #[test]
 fn damaged_results() {

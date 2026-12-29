@@ -1,6 +1,8 @@
 mod caller;
 mod files;
 mod folders;
+mod history;
+mod hours;
 mod keeper;
 mod process;
 mod queue;
@@ -69,7 +71,10 @@ run NAME [OPTIONS] [-- WORDS ...]   append words to a job from .bock.toml at the
   [--here | --on NAME] [--no-copy | --bring PATH ...] [--for DURATION] [--env NAME]
   [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night]
   [--limit Ns|Nm|Nh] [--use NAME]   reserve one numbered thing from [things] in room.toml
-status [--json] [--on NAME]
+status [--json] [--on NAME]       show the current room (including [[hours]] in room.toml)
+pause [--on NAME] Ns|Nm|Nh         stop new starts for up to 24h; running jobs continue
+resume [--on NAME]                 end a pause early
+history [--json] [--on NAME]      compare requests with measured use over the last 14 days
 files
 add NAME [--binary FILE]
 wait [--for DURATION] ID
@@ -87,7 +92,7 @@ cancel ID
         ("init-room", []) => {
             let s = Store::open()?;
             let path = s.0.join("room.toml");
-            let (room, _) = s.room()?;
+            let room = s.room()?.at_time(store::now())?;
             if !path.try_exists()? {
                 writeln!(
                     std::fs::File::create_new(path)?,
@@ -98,24 +103,31 @@ cancel ID
             }
         }
         ("far", []) => wire::far(mask)?,
-        ("status", _) => {
+        ("status" | "history" | "pause" | "resume", _) => {
+            use status::Query::*;
             let flags: Vec<_> = rest.iter().map(String::as_str).collect();
-            let (json, on) = match flags.as_slice() {
-                [] => (false, None),
-                ["--json"] => (true, None),
-                ["--on", host] => (false, Some(*host)),
-                ["--json", "--on", host] | ["--on", host, "--json"] => (true, Some(*host)),
-                _ => return Err("invalid status option".into()),
+            let (args, on) = match flags.as_slice() {
+                ["--on", host, args @ ..] | [args @ .., "--on", host] => (args, Some(*host)),
+                args => (args, None),
+            };
+            let query = match (action.as_str(), args) {
+                ("history", []) => History(false),
+                ("history", ["--json"]) => History(true),
+                ("status", []) => Status(false),
+                ("status", ["--json"]) => Status(true),
+                ("pause", [d]) => Pause(caller::duration(d)?.as_secs()),
+                ("resume", []) => Resume,
+                _ => return Err(format!("invalid {action} option").into()),
             };
             if let Some(host) = on {
                 let mut req = caller::Request {
-                    status: Some(json),
+                    status: Some(query),
                     ..Default::default()
                 };
                 let end = wire::remote(host, &mut req, None)?;
                 return Ok((end.code != 0).then_some(end));
             } else {
-                status::show(&Store::open()?, json, &mut io::stdout().lock())?
+                return query.show(&Store::open()?, &mut io::stdout().lock());
             }
         }
         ("wait", args) => {

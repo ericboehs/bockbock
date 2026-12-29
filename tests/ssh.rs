@@ -46,6 +46,22 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+  admit)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        export BOCK_TEST_ADMIT_GATE="$FAR/gate"
+        {
+            while IFS= read -r line; do
+                printf '%s\n' "$line"
+                if test -f "$BOCK_HOME"/jobs/*/admitting; then
+                    # Give the peer a round trip to send any premature confirmation.
+                    IFS= read -r beat
+                    touch "$FAR/cut"
+                    break
+                fi
+            done
+        } | perl "$FAR/peer" "$BIN" far
+        exit
+    fi;;
   follow)
     if ! mkdir "$FAR/once" 2>/dev/null; then
         perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
@@ -56,18 +72,43 @@ case ${MODE:-} in
     # Accept the request before delaying startup. Otherwise a busy host can
     # time out during login, before there is even a submission to resume.
     exec perl "$FAR/peer" sh -ec '
-        echo "{\"bock\":4}"
+        echo "{\"bock\":5}"
         read -r hello; IFS= read -r request
         sleep "$DELAY"
         { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
     ';;
+  forgotten)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        perl "$FAR/peer" "$BIN" far | {
+            read -r hello; echo "$hello"
+            read -r beat; echo "$beat"
+            cat >/dev/null
+            mv "$BOCK_HOME/jobs" "$FAR/forgotten"
+        }
+        exit
+    fi;;
+  long|unconfirmed)
+    echo '{"bock":5}'
+    read -r hello; read -r request
+    echo "$request" >> "$FAR/requests"
+    read -r beat
+    if mkdir "$FAR/once" 2>/dev/null; then
+        echo 1700050400000000000 > "$BOCK_TEST_CLOCK"
+        test "$MODE" != long || echo '{"heartbeat":true}'
+        exit
+    fi
+    echo '{"end":{"code":0,"reason":"command exited"}}'
+    exit;;
+  lost)
+    perl "$FAR/peer" "$BIN" far | { read -r hello; echo "$hello"; cat >/dev/null; }
+    exit;;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
-  version) echo '{"bock":2}'; exit 0;;
+  version) echo '{"bock":4}'; exit 0;;
   fail) echo 'no route' >&2; exit 255;;
   pending)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":4}'
+        echo '{"bock":5}'
         read -r hello; read -r request
         printf '%s\n' "$request" > "$FAR/request"
         touch "$FAR/sent"
@@ -76,7 +117,7 @@ case ${MODE:-} in
     fi;;
   first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":4}'
+        echo '{"bock":5}'
         read -r hello; read -r request
         if test "$MODE" = blind; then
             printf '%s\n' "$hello" "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
@@ -91,7 +132,7 @@ case ${MODE:-} in
         exit 0
     fi
     test "$MODE" != down || exit 255;;
-  controls) echo '{"bock":4}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
+  controls) echo '{"bock":5}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
 esac
 exec perl "$FAR/peer" "$BIN" far
 "##,
@@ -292,6 +333,21 @@ fn cut_waiting_running_and_finished() {
     }
 }
 #[test]
+fn cut_before_admission() {
+    let p = Pair::new();
+    let gate = p.far.root.join("gate");
+    let lock = fs::File::create(&gate).unwrap();
+    lock.lock().unwrap();
+    let mut run = Running::start(p.run("echo once >> count; printf ok").env("MODE", "admit"));
+    let count = p.far.root.join("count");
+    until(|| count.exists() || run.child().try_wait().unwrap().is_some());
+    drop(lock);
+    assert_eq!(run.end(0).stdout, b"ok");
+    assert!(p.connections().len() >= 2);
+    assert!(p.far.root.join("cut").exists());
+    assert_eq!(fs::read(count).unwrap(), b"once\n");
+}
+#[test]
 fn cut_before_answer() {
     for mode in ["first", "blind"] {
         let p = Pair::new();
@@ -440,7 +496,7 @@ fn far_request(p: &Pair) -> Running {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":4}\n");
+    assert_eq!(hello, "{\"bock\":5}\n");
     r.child()
         .stdin
         .as_mut()
@@ -481,6 +537,116 @@ fn things_replay_identity() {
     assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
 }
 #[test]
+fn history_remote() {
+    let p = Pair::new();
+    call(&mut p.run("true"), 0);
+    for flag in [vec![], vec!["--json"]] {
+        let mut args = vec!["history"];
+        args.extend(flag);
+        let expected = p.far.call(&args, 0);
+        args.extend(["--on", "studio"]);
+        let out = call(&mut p.cmd(&args), 0);
+        assert_eq!(out.stdout, expected.stdout);
+        assert!(String::from_utf8(out.stdout).unwrap().contains("sh"));
+    }
+}
+#[test]
+fn active_call_survives_cleanup() {
+    for remote in [true, false] {
+        let p = Pair::new();
+        let target = if remote { &p.far } else { &p.local };
+        target.call(&["pause", "2h"], 0);
+        let mut cmd = if remote {
+            p.run("true")
+        } else {
+            p.cmd(&["run", "--", "sh", "-c", "true"])
+        };
+        let run = Running::start(&mut cmd);
+        let job = target.find("sh");
+        let id = job["id"].as_str().unwrap();
+        let path = p.local.state.join(format!("calls/{id}.json"));
+        for ext in ["json", "pin"] {
+            fs::File::open(path.with_extension(ext))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(180000))
+                .unwrap();
+        }
+        p.local.call(&["status"], 0);
+        let retained = path.exists();
+        if retained {
+            call(&mut p.cmd(&["cancel", id]), 0);
+        } else {
+            target.call(&["cancel", id], 0);
+        }
+        run.end(143);
+        assert!(retained, "remote={remote}");
+    }
+}
+#[test]
+fn long_wait_retry() {
+    for (mode, code, count) in [("unconfirmed", 76, 1), ("long", 0, 2)] {
+        let p = Pair::new();
+        let path = p.local.root.join("clock");
+        write(&path, "1700000000000000000");
+        let out = call(
+            p.run("true").env("MODE", mode).env("BOCK_TEST_CLOCK", path),
+            code,
+        );
+        if code == 76 {
+            says(&out, "may no longer know this job");
+        }
+        let requests = fs::read_to_string(p.far.root.join("requests")).unwrap();
+        assert_eq!(requests.lines().count(), count);
+        let mut lines = requests
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap());
+        let mut first = lines.next().unwrap();
+        assert!(first["run"].is_object());
+        if mode == "long" {
+            first["run"] = Value::Null;
+            assert_eq!(lines.next().unwrap(), first);
+        }
+    }
+}
+#[test]
+fn forgotten_after_confirmation() {
+    let p = Pair::new();
+    let out = call(p.run("echo ran >> count").env("MODE", "forgotten"), 76);
+    says(&out, "not known there");
+    assert_eq!(
+        fs::read_to_string(p.far.root.join("count")).unwrap(),
+        "ran\n"
+    );
+    assert_eq!(p.connections().len(), 2);
+}
+#[test]
+fn lost_pause_answer() {
+    let p = Pair::new();
+    for (args, paused) in [
+        (&["pause", "--on", "studio", "2h"][..], true),
+        (&["resume", "--on", "studio"][..], false),
+    ] {
+        let n = p.connections().len();
+        call(p.cmd(args).env("MODE", "fail"), 2);
+        let out = call(p.cmd(args).env("MODE", "lost"), 76);
+        says(
+            &out,
+            "may have taken effect; look at bock status --on studio",
+        );
+        assert_eq!(p.connections().len(), n + 2);
+        assert_eq!(p.far.status().get("paused_until").is_some(), paused);
+    }
+}
+#[test]
+fn pause_remote() {
+    let p = Pair::new();
+    call(&mut p.cmd(&["pause", "--on", "studio", "2h"]), 0);
+    assert!(p.far.status()["paused_until"].is_u64());
+    assert!(p.local.status().get("paused_until").is_none());
+    call(&mut p.cmd(&["resume", "--on", "studio"]), 0);
+    assert!(p.far.status().get("paused_until").is_none());
+}
+#[test]
 fn things_wire_mismatch() {
     let p = Pair::new();
     let message = "different versions of bock";
@@ -496,11 +662,11 @@ fn things_wire_mismatch() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":4}\n");
+    assert_eq!(hello, "{\"bock\":5}\n");
     let payload = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
     writeln!(
         r.child().stdin.as_mut().unwrap(),
-        "{{\"bock\":3}}\n{payload}"
+        "{{\"bock\":4}}\n{payload}"
     )
     .unwrap();
     says(&r.end(2), message);
@@ -730,7 +896,7 @@ fn teardown_stopped_peer() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":4}\n");
+    assert_eq!(hello, "{\"bock\":5}\n");
     let pid = p.peer();
     let stopped = Stopped::new(pid);
     drop(p);

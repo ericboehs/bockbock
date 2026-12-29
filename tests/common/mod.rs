@@ -118,6 +118,10 @@ impl Home {
     }
     pub fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
+        let minute = self.root.join("minute");
+        if minute.exists() {
+            c.env("BOCK_TEST_MINUTE", minute);
+        }
         c.current_dir(&self.root)
             .env("BOCK_HOME", &self.state)
             .env_remove("BOCK_JOB")

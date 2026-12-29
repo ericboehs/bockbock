@@ -103,6 +103,18 @@ fn things_order_status_and_version() {
     let status = h.status();
     let obj = status.as_object().unwrap();
     assert_eq!(obj.len(), 7);
+    h.call(&["pause", "2h"], 0);
+    let mut paused = h.status();
+    assert!(
+        paused
+            .as_object_mut()
+            .unwrap()
+            .remove("paused_until")
+            .unwrap()
+            .is_u64()
+    );
+    assert_eq!(paused, status);
+    h.call(&["resume"], 0);
     assert_eq!(status["version"], 1);
     for key in ["has", "gives", "used"] {
         let r = &status[key];

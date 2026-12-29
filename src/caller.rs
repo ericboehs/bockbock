@@ -166,7 +166,7 @@ pub struct Request {
     #[serde(skip)]
     pub followed: bool,
     pub run: Option<Options>,
-    pub status: Option<bool>,
+    pub status: Option<crate::status::Query>,
     #[serde(default)]
     pub cancel: bool,
     #[serde(default)]
@@ -222,6 +222,12 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     invoke(&s, call, req, mask, start, budget)
 }
 
+// The note itself is replaced on each return, possibly by another waiter.
+fn pin(s: &Store, id: &str) -> Result<fs::File> {
+    let f = store::file(&s.0.join(format!("calls/{id}.pin")))?;
+    f.try_lock_shared()?;
+    Ok(f)
+}
 pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Outcome> {
     let start = clock();
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -269,6 +275,7 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
         _ => return Err(format!("ambiguous job number: {}", found.join(", ")).into()),
     };
     let call = load(&id)?;
+    let _pin = pin(&s, &id)?;
     drop(l);
     if cancel && call.on.is_none() {
         return crate::status::cancel(&s, &id);
@@ -299,11 +306,13 @@ fn invoke(
     req.long = budget.is_some();
     let deadline = budget.and_then(|d| start.checked_add(d));
     let path = s.0.join(format!("calls/{}.json", req.id));
+    let _pin;
     if req.run.is_some() {
         let _lock = s.lock()?;
         if path.try_exists()? || s.dir(&req.id).try_exists()? {
             return Err("job number collision".into());
         }
+        _pin = pin(s, &req.id)?;
         store::save(&path, &call)?;
     }
     let mut end = if let Some(host) = &call.on {
@@ -432,9 +441,10 @@ pub fn serve(
                 if started.is_some_and(|t| wire::expired(t, store::now())) {
                     return Ok(Outcome::new(76, "connection too old to start a job"));
                 }
-                let (room, things) = store.room()?;
+                let week = store.room()?;
+                let room = week.at_time(store::now())?;
                 if let Some(n) = &o.thing
-                    && !things.contains_key(n)
+                    && !week.things.contains_key(n)
                 {
                     return Err(format!("unknown thing {n}").into());
                 }
@@ -442,7 +452,7 @@ pub fn serve(
                     cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
                     mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
                 };
-                if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
+                if !week.fits(needs) || needs.cpu == 0 || needs.mem_gb == 0 {
                     return Err("job exceeds room".into());
                 }
                 let job = Job {
@@ -490,7 +500,7 @@ pub fn serve(
                         limit: o.limit,
                         time: Timing::new(),
                         mask,
-                        room: (room, things),
+                        room: week,
                     });
                 }
             }
@@ -545,6 +555,7 @@ fn follow(
     let time = Timing::new();
     let mut next = clock();
     let mut look = next;
+    let mut admitted = false;
     let mut dead = None;
     let mut cancelled = false;
     let mut result = None;
@@ -573,7 +584,7 @@ fn follow(
             link.clear();
         }
         if let Some(child) = pid
-            && p::wait(child, false)?.is_some()
+            && p::wait(child, false, false)?.is_some()
         {
             pid = None;
             look = clock();
@@ -586,6 +597,7 @@ fn follow(
                 None
             };
             if let Some(data) = store::read(&dir.join("result.json"))? {
+                admitted = true;
                 result = Some(serde_json::from_slice(&data)?);
             } else if let Some(l) = l {
                 match store::file(&dir.join("alive"))?.try_lock() {
@@ -609,12 +621,20 @@ fn follow(
             return Ok(Outcome::new(75, "not finished"));
         }
         if clock() >= next {
+            next = clock() + time.beat();
             if !link.far() {
                 lease.set_modified(SystemTime::now())?
             } else if link.empty() {
-                link.send(Frame::Heartbeat(true))?
+                // The first beat tells the caller it can discard the request.
+                if !admitted && result.is_none() {
+                    admitted = store.lock()?.q.jobs.iter().any(|e| e.job.id == r.id);
+                }
+                if admitted {
+                    link.send(Frame::Heartbeat(true))?
+                } else {
+                    next = clock() + time.tick();
+                }
             }
-            next = clock() + time.beat();
         }
         if link.empty() {
             let n = if cancelled { 0 } else { output.read(&mut buf)? };

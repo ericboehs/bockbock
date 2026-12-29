@@ -46,6 +46,7 @@ pub struct Link {
     sent: usize,
     scanned: usize,
     interrupted: bool,
+    drain_until: Option<Duration>,
 }
 impl Link {
     pub fn stdio(far: bool) -> Result<Self> {
@@ -66,6 +67,7 @@ impl Link {
             sent: 0,
             scanned: 0,
             interrupted: false,
+            drain_until: None,
         }
     }
     pub fn far(&self) -> bool {
@@ -107,6 +109,23 @@ impl Link {
             Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => Ok(0),
             Err(e) => Err(e.into()),
         }
+    }
+    // Only control frames may be discarded, never a request or copy confirmation.
+    fn flush_control(&mut self, timeout: Duration) -> Result<()> {
+        if let Err(e) = self.flush(timeout) {
+            if !e
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::BrokenPipe)
+            {
+                return Err(e);
+            }
+            self.clear();
+            self.drain_until = Some(clock() + Duration::from_secs(5));
+        }
+        Ok(())
+    }
+    fn drained(&self) -> bool {
+        self.drain_until.is_some_and(|end| clock() >= end)
     }
     fn read(&mut self, timeout: Duration) -> Result<bool> {
         let src = self.input.as_mut().unwrap();
@@ -201,8 +220,9 @@ impl Link {
             };
             let mut left = size;
             let result = (|| -> Result<()> {
-                while left > 0 || !self.empty() {
-                    if clock() - last > time.silence
+                while left > 0 || (send && !self.empty()) {
+                    if self.drained()
+                        || clock() - last > time.silence
                         || if cancelled() {
                             send
                         } else {
@@ -261,11 +281,30 @@ impl Link {
     }
 }
 
+#[test]
+fn closed_control_pipe() {
+    let (input, mut peer) = io::pipe().unwrap();
+    let (reader, output) = io::pipe().unwrap();
+    drop(reader);
+    peer.write_all(b"{\"end\":{\"code\":3,\"reason\":\"done\"}}\n")
+        .unwrap();
+    let mut link = Link::new(
+        Some(OwnedFd::from(input).into()),
+        OwnedFd::from(output).into(),
+    );
+    link.send(Frame::Heartbeat(true)).unwrap();
+    link.flush_control(Duration::ZERO).unwrap();
+    assert!(link.empty() && !link.drained());
+    assert!(matches!(link.receive().unwrap(), Some(Frame::End(end)) if end.code == 3));
+    link.drain_until = Some(clock());
+    assert!(link.drained());
+}
+
 const MISMATCH: &str = "the two computers have different versions of bock";
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(4))?;
+    link.send(Frame::Bock(5))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
@@ -278,7 +317,7 @@ pub fn far(mask: u32) -> Result<()> {
             link.read(tick)?;
         }
     };
-    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(4))) {
+    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(5))) {
         return Err(MISMATCH.into());
     }
     let mut req: Request = serde_json::from_slice(&receive()?).map_err(|_| "invalid request")?;
@@ -286,9 +325,11 @@ pub fn far(mask: u32) -> Result<()> {
     let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
         let store = Store::open()?;
-        if let Some(json) = req.status {
+        if let Some(query) = req.status {
             let mut data = vec![];
-            status::show(&store, json, &mut data)?;
+            if let Some(end) = query.show(&store, &mut data)? {
+                return Ok(end);
+            }
             let status = String::from_utf8(data)?;
             link.send(Frame::Status(status.lines().map(str::to_owned).collect()))?;
             return Ok(Outcome::new(0, "status"));
@@ -406,7 +447,7 @@ impl Session<'_> {
             if let Some(end) = self.stop() {
                 return Ok(end);
             }
-            if clock() - last >= self.time.silence {
+            if link.drained() || clock() - last >= self.time.silence {
                 return Err("silent connection".into());
             }
             if !ready && !link.empty() {
@@ -425,20 +466,19 @@ impl Session<'_> {
                 if !ready {
                     return Err("interrupted".into());
                 }
-                link.send(Frame::Cancel(true))?;
+                if link.drain_until.is_none() {
+                    link.send(Frame::Cancel(true))?;
+                }
                 cancel = true;
                 stdout.clear();
             }
-            if ready && !uploading && clock() >= next && link.empty() {
+            if ready && !uploading && link.drain_until.is_none() && clock() >= next && link.empty()
+            {
                 link.send(Frame::Heartbeat(true))?;
                 next = clock() + self.time.beat()
             }
-            // A finished peer can close stdin before we drain its final frame.
-            if let Err(e) = link.flush(Duration::ZERO) {
-                if !cancel {
-                    return Err(e);
-                }
-                link.clear();
+            if ready && !uploading {
+                link.flush_control(Duration::ZERO)?;
             }
             if !stdout.empty() {
                 stdout.deliver(self.req, tick)?;
@@ -460,8 +500,8 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(4)) => {
-                            link.send(Frame::Bock(4))?;
+                        Ok(Frame::Bock(5)) => {
+                            link.send(Frame::Bock(5))?;
                             link.send(&self.req)?;
                         }
                         Ok(_) => {
@@ -550,6 +590,12 @@ impl Session<'_> {
                             ) {
                                 end.delivery = Some(format!("cannot bring results: {e}"));
                             }
+                        } else if end.reason == "command exited"
+                            && end.delivery.is_none()
+                            && !p::CANCEL.load(Ordering::Relaxed)
+                            && self.req.dest.as_ref().is_some_and(|d| !d.bring.is_empty())
+                        {
+                            end.delivery = Some("results are gone".into());
                         }
                         if let Some(reason) = end.delivery {
                             let msg =
@@ -559,6 +605,9 @@ impl Session<'_> {
                         return Ok(end);
                     }
                     Frame::Heartbeat(true) => {
+                        // Only follow sends this. Even a buffered beat proves the job
+                        // existed; after a long sleep it may already be forgotten.
+                        self.req.run = None;
                         uploading = false;
                         self.copying = false
                     }
@@ -578,7 +627,11 @@ impl Session<'_> {
                     self.heard = last
                 }
             } else if !link.empty() {
-                link.flush(tick)?;
+                if ready && !uploading {
+                    link.flush_control(tick)?;
+                } else {
+                    link.flush(tick)?;
+                }
             }
         }
     }
@@ -643,7 +696,11 @@ mv -f "$t" bock"#,
 
 pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Result<Outcome> {
     let req_once = req.status.is_some() || req.cancel;
-    let sent = req.run.is_none().then(crate::store::now);
+    let mutation = matches!(
+        req.status,
+        Some(status::Query::Pause(_) | status::Query::Resume)
+    );
+    let sent = (req.run.is_none() && !mutation).then(crate::store::now);
     let mut session = Session {
         copying: req.run.as_ref().is_some_and(|o| o.plan.is_some()),
         req,
@@ -666,11 +723,16 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
                 let end = session.talk(Link::new(Some(input.into()), output.into()), host);
                 // The unreaped child pins the process group, even on silence or a stopped ssh.
                 p::send(c.id() as i32, libc::SIGKILL);
-                c.wait()?;
-                end
+                c.wait().map_err(Into::into).and(end)
             }
             Err(e) => Err(e.into()),
         };
+        if mutation && session.sent.is_some() && !matches!(&result,Ok(end) if end.code!=76) {
+            return Ok(Outcome::new(
+                76,
+                &format!("may have taken effect; look at bock status --on {host}"),
+            ));
+        }
         if result.is_err()
             && let Some(end) = session.stop()
         {

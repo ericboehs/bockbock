@@ -100,19 +100,39 @@ pub fn send(group: i32, sig: i32) {
     }
 }
 
-pub fn wait(pid: i32, block: bool) -> io::Result<Option<u8>> {
+pub fn wait(pid: i32, block: bool, mut measure: bool) -> io::Result<Option<(u8, Option<f64>)>> {
     let mut status = 0;
+    let options = if block { 0 } else { libc::WNOHANG };
+    // SAFETY: zeros are valid for all rusage fields, including unused counters.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     loop {
-        // SAFETY: status is writable and pid is our child.
-        match unsafe { libc::waitpid(pid, &mut status, if block { 0 } else { libc::WNOHANG }) } {
+        // SAFETY: pid is our child, and both output buffers are writable.
+        let reaped = unsafe {
+            if measure {
+                libc::wait4(pid, &mut status, options, &mut usage)
+            } else {
+                libc::waitpid(pid, &mut status, options)
+            }
+        };
+        match reaped {
             0 => return Ok(None),
             -1 => {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::Interrupted {
-                    return Err(e);
+                    if !measure {
+                        return Err(e);
+                    }
+                    // A failed usage request must not cost us the exit code.
+                    measure = false;
                 }
             }
-            _ => return Ok(Some(code(ExitStatus::from_raw(status)))),
+            _ => {
+                let time = measure.then(|| {
+                    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+                    seconds(usage.ru_utime) + seconds(usage.ru_stime)
+                });
+                return Ok(Some((code(ExitStatus::from_raw(status)), time)));
+            }
         }
     }
 }
@@ -261,8 +281,46 @@ fn unreadable_stat_membership() {
     assert!(possible_member(42, -1, None));
 }
 
+#[cfg(target_os = "linux")]
+fn resident(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let pages: u64 = stat.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf takes an integer selector.
+    pages.checked_mul(
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) }
+            .try_into()
+            .ok()?,
+    )
+}
+#[cfg(target_os = "macos")]
+fn resident(pid: i32) -> Option<u64> {
+    let mut data = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+    // SAFETY: the buffer matches the requested libproc version; only read on success.
+    unsafe {
+        (libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, data.as_mut_ptr().cast()) == 0)
+            .then(|| data.assume_init().ri_phys_footprint)
+    }
+}
+pub fn sample(group: i32) -> Option<u64> {
+    let mut sum = 0u64;
+    let failed = visit(group, |pid| {
+        // SAFETY: getpgid only queries membership; a process may exit during the read.
+        let member = || unsafe { libc::getpgid(pid) } == group;
+        if pid != group && member() {
+            match resident(pid).and_then(|n| sum.checked_add(n)) {
+                Some(n) if member() => sum = n,
+                Some(_) => (),
+                None => return member(),
+            }
+        }
+        false
+    })
+    .ok()?;
+    (!failed && sum > 0).then_some(sum)
+}
+
 pub fn members(group: i32) -> io::Result<bool> {
-    let live = |pid| {
+    visit(group, |pid| {
         pid != group
             && match info(pid) {
                 Ok(p) => p.is_some_and(|p| p.0 == group),
@@ -275,11 +333,19 @@ pub fn members(group: i32) -> io::Result<bool> {
                 #[cfg(target_os = "macos")]
                 Err(e) => !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
             }
-    };
+    })
+}
+
+fn visit(_group: i32, mut live: impl FnMut(i32) -> bool) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         for entry in fs::read_dir("/proc")? {
-            if entry?.file_name().to_string_lossy().parse().is_ok_and(live) {
+            if entry?
+                .file_name()
+                .to_string_lossy()
+                .parse()
+                .is_ok_and(&mut live)
+            {
                 return Ok(true);
             }
         }
@@ -291,12 +357,12 @@ pub fn members(group: i32) -> io::Result<bool> {
         // SAFETY: libproc receives a writable array and its size in bytes.
         let n = unsafe {
             *libc::__error() = 0;
-            libc::proc_listpgrppids(group, ids.as_mut_ptr().cast(), (ids.len() * 4) as i32)
+            libc::proc_listpgrppids(_group, ids.as_mut_ptr().cast(), (ids.len() * 4) as i32)
         };
         if n < 0 || n == 0 && io::Error::last_os_error().raw_os_error() != Some(0) {
             return Err(io::Error::last_os_error());
         }
-        Ok(ids.into_iter().take(n as usize).any(live))
+        Ok(ids.into_iter().take(n as usize).any(&mut live))
     }
 }
 

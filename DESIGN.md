@@ -34,7 +34,9 @@ bock add studio                                        (step 3)
 bock files                                             (step 3)
 bock run ios-tests          named jobs in .bock.toml   (step 4)
 bock run --use simulator ...                           (step 4)
-bock pause studio 2h                                   (later in step 4)
+bock pause [--on studio] 2h
+bock resume [--on studio]
+bock history [--json] [--on studio]
 bock run --on any ...                                  (step 5)
 ```
 
@@ -72,7 +74,8 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `jobs/ID/cancel` | exists when somebody wants the job stopped |
 | `jobs/ID/output` | written directly by the command |
 | `jobs/ID/result.json` | exit code or reason. When it exists, the job is over and `output` is complete |
-| `history.jsonl` | one line per finished job: project, words, needs, waited, ran, how it ended. Never the command |
+| `history.jsonl` | one line per finished job: project, words, needs, waited, ran, measured use, how it ended. Never the command |
+| `pause.json` | until when nothing new starts |
 | `calls/ID.json` | for `wait` and `cancel`: on which computer the job is, how much of its output was shown *(step 2)* |
 | `folders/` | warm build folders *(step 3)* |
 
@@ -105,6 +108,39 @@ A job starts when what it asks for fits in the room, minus what running jobs ask
 
 If `room.toml` becomes smaller while jobs run, they finish. If a waiting job no longer fits at all, it ends with an error instead of blocking the line for ever.
 
+### Hours
+
+A computer can give more at some hours than at others:
+
+```toml
+cpu = 12
+mem_gb = 24
+
+[[hours]]
+from = "22:00"
+to = "07:00"
+cpu = 16
+mem_gb = 40
+
+[[hours]]
+days = ["sat", "sun"]
+from = "00:00"
+to = "24:00"
+cpu = 14
+```
+
+- The first entry that applies counts; at all other times, and for a number an entry leaves out, the general one does. The times are the computer's local time. An entry that goes past midnight belongs to the day on which it begins.
+- When the room becomes smaller, running jobs finish, and nothing new starts until it fits again.
+- A job that asks for more than the room gives now, but not more than it gives at some other hour, waits for that hour. Until then it isn't in line, as with a used-up thing, so it doesn't hold up others. A job that fits at no hour is refused.
+- A job that doesn't say what it needs gets half of the room of the moment in which it asks.
+- `--night` has nothing to do with this: it only means "after everybody else".
+
+### Pause
+
+`bock pause 2h` starts nothing new on this computer for two hours, for a measurement or a call; `bock pause --on studio 2h` does it there. Running jobs finish, and so do jobs inside them; everything else waits, `--now` too. When `pause` returns, no further job starts, and it says how many still run. A pause lasts at most 24 hours and ends by itself, so nobody can forget it. A new one replaces the old one, and `bock resume [--on NAME]` ends it at once. It outlives a restart. If the connection to another computer is lost before the answer came, `pause` and `resume` end with 76, because they may have worked; `bock status --on NAME` tells.
+
+It is kept in `pause.json`, as the time when it ends. If that is more than 24 hours away, because somebody changed the clock, it doesn't count.
+
 ### Named things
 
 Some things can't be shared: a simulator, a test phone, a licence. `room.toml` says how many there are:
@@ -132,7 +168,7 @@ simulator = 3
 2. then the project whose last start is longest ago; one that never started comes first;
 3. then who came first.
 
-Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder is in use, or whose named thing is, isn't in line until it is free; see [Copying](#copying-step-3) and [Named things](#named-things).) So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
+Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder is in use, or whose named thing is, isn't in line until it is free, and one that is too big for the present hour isn't in line until it fits; see [Copying](#copying-step-3), [Named things](#named-things) and [Hours](#hours).) So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
 
 "Last start" and "came first" are counters in `queue.json`, not times, so changing the clock doesn't change the order.
 
@@ -234,7 +270,7 @@ The queue, the keeper and the guard are on the other computer. What runs here is
 
 - The caller sends a heartbeat every 15 seconds, and only a heartbeat makes the far end renew the lease. The far end sends one too. If the caller hears nothing for 45 seconds, it takes the connection for dead, even if nothing has reported that.
 - When a connection ends, the far end does nothing about the job. The caller connects again, asks for the same job number, and says how much output it already has.
-- If it hears nothing from the computer for 2 minutes in which it was awake itself, it ends with 76 and says so. The job may have finished; `bock wait ID` tells, once the computer can be reached again. The caller never tries another computer for a job that may exist, and never sends a request again that is older than 12 hours, because the far computer forgets a job after a day.
+- If it hears nothing from the computer for 2 minutes in which it was awake itself, it ends with 76 and says so. The job may have finished; `bock wait ID` tells, once the computer can be reached again. The caller never tries another computer for a job that may exist, and once it has heard that the job exists, it only asks for that job and never sends the request again. Before that, it sends the same request again for at most 12 hours, because the far computer forgets a job a day after its end.
 - Ctrl-C is passed on as a cancel, and the caller waits until the far end confirms the end of the job. Without a connection it says that the job will be stopped when its lease runs out.
 
 **One job number, one job.** The caller makes the number. If the same request arrives twice, the second finds the first one's job, whether it waits, runs or is over. A request for a number that exists with different contents is refused.
@@ -266,7 +302,7 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 - `.git` isn't copied. A command that asks git questions gets no answer there.
 - Contents no job needs any more are deleted when a job ends. Warm folders unused for a week are deleted, and when the disk has less than 20 GB free, the ones unused longest. Never one that a job uses or waits for. `room.toml` can change both numbers (`keep_days`, `keep_free_gb`).
 
-**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(later in step 4)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
+**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(later)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
 
 **Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole. Before the job starts, these paths are removed from the warm folder, so an old result can't come back as a new one.
 
@@ -283,7 +319,7 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 
 **`bock add NAME`** puts the program into `~/.local/bin` there, writes a first `room.toml` if there is none, and runs a small job: start, cut the connection, come back, see that it went on. If the other computer has another system or processor, `--binary FILE` names the right program.
 
-**Updating.** Two computers must have versions of `bock` that speak the same protocol; otherwise a call ends before anything is sent, and says so. Replace the program while the queue of that computer is empty: a job that was started or waits with the old version may be reported as lost (76) once the new one writes something the old one can't read.
+**Updating.** Two computers must have versions of `bock` that speak the same protocol; otherwise a call ends before anything is sent, and says so. Replace the program while the queue of that computer is empty and nobody is sending it a job (a call that is still copying isn't in the queue yet): a job that was started or waits with the old version may be reported as lost (76) once the new one writes something the old one can't read.
 
 No rsync: macOS ships its own, which lacks options this needs, and comparing by content instead of time avoids stale builds.
 
@@ -294,8 +330,9 @@ No rsync: macOS ships its own, which lacks options this needs, and comparing by 
 | Key | What |
 |---|---|
 | `version` | 1 |
-| `has`, `gives`, `used` | `cpu` and `mem_gb` of the computer, of its room, and of the running jobs together |
+| `has`, `gives`, `used` | `cpu` and `mem_gb` of the computer, of its room at this hour, and what the running jobs together asked for |
 | `things` | for each named thing: `gives` and `used` |
+| `paused_until` | only during a pause: when it ends, in seconds since 1970. `null` if `pause.json` can't be read, which counts as a pause until `bock resume`; `pause_error` then says why |
 | `running`, `waiting` | lists of jobs, the waiting ones in the order of the line |
 
 Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`now`, `normal`, `night`) and `since`: when it started or, if it waits, when it was put in line, in seconds since 1970. Only if they apply:
@@ -307,9 +344,34 @@ Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`no
 | `place`, `why` | waiting: place in the line, from 1, and what it waits for, in words for people |
 | `held`, `group` | running: the job is over, but its process group still exists |
 
+## Measured use
+
+What jobs ask for is a guess. So `bock` measures what they used and shows both. It never changes a number by itself, and the order and the room never depend on a measurement.
+
+- **Processors:** the processor time of the command and of everything it waited for, divided by the time it ran.
+- **Memory:** every two seconds the memory of all processes in the job's group is added up; the highest sum counts. Shorter peaks go unseen.
+- **Not seen:** whatever leaves the group, such as a build daemon or a simulator that the system starts. For such jobs the numbers are too low.
+
+`bock history [--json] [--on NAME]` sums up the jobs that ended on a computer in the last 14 days, one line for each project and `what`:
+
+```
+shop    unit tests    41 runs, 2 failed   waits 3s, at most 2m 10s   runs 1m 30s   asked 6 cpu 10 GB   used 3.4 cpu 4.1 GB
+```
+
+Waiting and running times are medians. "Used" is the highest of all runs, "asked" that of the last one. With `--json` it prints one line with `version` 1 and `jobs`, a list with these keys, under the same promise as in [Status for programs](#status-for-programs):
+
+| Key | What |
+|---|---|
+| `project`, `what` | as given by the callers |
+| `runs`, `failed`, `stopped` | all jobs; those whose command ended with another code than 0; those that didn't end by themselves (cancelled, over the limit, lost, not started) |
+| `waited_s`, `waited_max_s` | time in line: median and longest |
+| `ran_s` | median time of the commands that ended by themselves |
+| `cpu`, `mem_gb` | what the last job asked for |
+| `used_cpu`, `used_mem_gb` | the highest measured, with one decimal; missing if nothing was measured |
+
 ## Later
 
-- *(later in step 4)* Hours with a different room. `pause`. Measured use beside declared needs, as a hint only. In `.bock.toml`: ignored files to send, and files never to send.
+- In `.bock.toml`: ignored files to send, and files never to send.
 - *(step 5)* `--on any`: ask all candidates, drop those that are away or can't do the job, take one that can start now, best of all one with a warm folder, else the one with the least work ahead. The job then stays there. It never stands in two lines.
 
 ## Safety
