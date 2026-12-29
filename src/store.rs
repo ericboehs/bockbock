@@ -149,6 +149,8 @@ pub fn replace(path: &Path, value: &impl Serialize) -> Result<std::io::Result<()
 pub struct Outcome {
     pub code: u8,
     pub reason: String,
+    #[serde(skip)]
+    pub wait: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,10 +163,16 @@ impl Outcome {
         Self {
             code,
             reason: reason.into(),
+            wait: None,
             delivery: None,
             used_cpu: None,
             used_mem_gb: None,
         }
+    }
+    pub fn retry(code: u8, reason: &str, id: &str) -> Self {
+        let mut end = Self::new(code, reason);
+        end.wait = Some(id.into());
+        end
     }
     pub fn failed(name: &str, e: std::io::Error) -> Self {
         Self::new(

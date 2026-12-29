@@ -32,6 +32,7 @@ bock wait --for 9m 7f3a9c2e                            (step 2)
 bock run --on studio --bring build/report.xml ...      (step 2 and 3)
 bock add studio                                        (step 3)
 bock files                                             (step 3)
+bock forget --on studio [PATH]
 bock run ios-tests          named jobs in .bock.toml   (step 4)
 bock run --use simulator ...                           (step 4)
 bock pause [--on studio] 2h
@@ -43,6 +44,7 @@ bock run --on any ...                                  (step 5)
 - Without `--on`, a job runs on this computer. `--here` says so explicitly.
 - A job that doesn't say what it needs counts as half of the room, rounded down.
 - `--project` defaults to the name of the git repository's main folder, so all worktrees of a repository are one project. `--what` defaults to the name of the program.
+- `--label TEXT` puts a mark on a job for programs that look at the queue, such as which session started it; without it, the variable `BOCK_LABEL` of the caller counts. At most 128 characters, no control characters; an empty one is none. `bock` keeps it and shows it in JSON, and never decides anything by it. Don't put secrets in it.
 - The job's output goes to stdout, with stdout and stderr of the command in one stream, in the order they were written. What `bock` says about a job, and errors, go to stderr and start with `bock: `. The command's stdin is empty.
 - `bock status`, `--help` and `--version` print to stdout.
 
@@ -58,6 +60,8 @@ bock run --on any ...                                  (step 5)
 | 143 | `bock` stopped the job: cancelled, over its time limit, or its caller was gone |
 
 A command may use any of these numbers itself. The last line on stderr always says which it was.
+
+If a call can be continued, the command for it stands at the very end of that line, ready to copy: `bock: not finished (75); bock wait --for 540s 7f3a9c2e`.
 
 ## Files
 
@@ -302,6 +306,15 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 - `.git` isn't copied. A command that asks git questions gets no answer there.
 - Contents no job needs any more are deleted when a job ends. Warm folders unused for a week are deleted, and when the disk has less than 20 GB free, the ones unused longest. Never one that a job uses or waits for. `room.toml` can change both numbers (`keep_days`, `keep_free_gb`).
 
+**Forgetting.** `bock forget --on studio` deletes the warm folder of the working folder you are in, at once instead of after a week. `bock forget --on studio PATH` does it for the working folder at PATH, also when that no longer exists: say so after you removed a worktree. PATH is the top of the working folder, taken as it is, never a folder above it.
+
+- The folder is found by the part of its name that comes from this caller and that path, so it doesn't matter which `--project` the jobs named.
+- While a job uses it, waits for it or is still copying into it, nothing is deleted; the call ends with 2 and names the job. A copy that broke off no longer counts after 15 minutes.
+- If there is none, that's fine: it says so and ends with 0.
+- The folder is out of the way when the call returns; its space comes back shortly after. The next job from that path starts with a new folder.
+- Output and results of finished jobs aren't touched, so `bock wait` still brings them.
+- If the connection is lost before the answer came, it ends with 76. Asking again does no harm.
+
 **What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(later)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
 
 **Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole. Before the job starts, these paths are removed from the warm folder, so an old result can't come back as a new one.
@@ -341,6 +354,7 @@ Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`no
 |---|---|
 | `uses` | the named thing and its number, as in `{"simulator": 2}`; `null` instead of the number while it waits |
 | `warm` | the name of its warm folder |
+| `label` | its label |
 | `place`, `why` | waiting: place in the line, from 1, and what it waits for, in words for people |
 | `held`, `group` | running: the job is over, but its process group still exists |
 
@@ -368,6 +382,16 @@ Waiting and running times are medians. "Used" is the highest of all runs, "asked
 | `ran_s` | median time of the commands that ended by themselves |
 | `cpu`, `mem_gb` | what the last job asked for |
 | `used_cpu`, `used_mem_gb` | the highest measured, with one decimal; missing if nothing was measured |
+
+Beside `jobs` stands `recent`: the finished jobs themselves, newest first, at most 50, from the same 14 days. Never a command, output or folder.
+
+| Key | What |
+|---|---|
+| `id`, `project`, `what` | as in `bock status --json` |
+| `end` | when it ended, in seconds since 1970. Jobs from before `bock` noted this are left out |
+| `ran_s` | how long it ran; 0 if it never started |
+| `outcome` | `passed`: the command ended with 0. `failed`: it ended with another code, or couldn't be started. `stopped`: cancelled, over its time limit, or its caller was gone. `lost`: the computer lost it |
+| `label` | only if it had one |
 
 ## Later
 

@@ -304,7 +304,7 @@ const MISMATCH: &str = "the two computers have different versions of bock";
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(5))?;
+    link.send(Frame::Bock(6))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
@@ -317,17 +317,26 @@ pub fn far(mask: u32) -> Result<()> {
             link.read(tick)?;
         }
     };
-    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(5))) {
+    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(6))) {
         return Err(MISMATCH.into());
     }
     let mut req: Request = serde_json::from_slice(&receive()?).map_err(|_| "invalid request")?;
     let query = req.status.is_some() || req.cancel;
+    let mut sweep = None;
     let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
         let store = Store::open()?;
-        if let Some(query) = req.status {
+        if let Some(query) = req.status.take() {
             let mut data = vec![];
-            if let Some(end) = query.show(&store, &mut data)? {
+            if let status::Query::Forget(key) = query {
+                let n = folders::forget(&store, &key)?;
+                if n == 0 {
+                    writeln!(data, "No warm folder")?;
+                } else {
+                    writeln!(data, "Warm folders forgotten: {n}")?;
+                    sweep = Some(store);
+                }
+            } else if let Some(end) = query.show(&store, &mut data)? {
                 return Ok(end);
             }
             let status = String::from_utf8(data)?;
@@ -373,15 +382,26 @@ pub fn far(mask: u32) -> Result<()> {
         Ok(end)
     })()
     .unwrap_or_else(|e| Outcome::new(error, &e.to_string()));
-    link.send(if !query && !req.followed && end.code == 2 {
-        Frame::Refused(end)
-    } else {
-        Frame::End(end)
-    })?;
-    while !link.empty() {
-        link.flush(tick)?;
+    let answer = (|| -> Result<()> {
+        link.send(if !query && !req.followed && end.code == 2 {
+            Frame::Refused(end)
+        } else {
+            Frame::End(end)
+        })?;
+        while !link.empty() {
+            link.flush(tick)?;
+        }
+        Ok(())
+    })();
+    if let Some(store) = sweep
+        && p::fork()? == 0
+    {
+        if p::detach().is_ok() {
+            let _ = folders::sweep(&store);
+        }
+        std::process::exit(0);
     }
-    Ok(())
+    answer
 }
 
 pub fn expired(first: u64, now: u64) -> bool {
@@ -413,10 +433,15 @@ impl Session<'_> {
             if self.sent.is_none() {
                 return Some(Outcome::new(2, "not reached in time, nothing ran"));
             }
-            return Some(Outcome::new(75, "not finished"));
+            return Some(Outcome::retry(75, "not finished", &self.req.id));
         }
         if clock() - self.heard >= self.time.lease && self.sent.is_some() {
-            return Some(Outcome::new(76, "lost connection; job may still be there"));
+            let reason = "lost connection; job may still be there";
+            return Some(if self.req.status.is_some() || self.req.cancel {
+                Outcome::new(76, reason)
+            } else {
+                Outcome::retry(76, reason, &self.req.id)
+            });
         }
         None
     }
@@ -500,8 +525,8 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(5)) => {
-                            link.send(Frame::Bock(5))?;
+                        Ok(Frame::Bock(6)) => {
+                            link.send(Frame::Bock(6))?;
                             link.send(&self.req)?;
                         }
                         Ok(_) => {
@@ -576,10 +601,10 @@ impl Session<'_> {
                                 {
                                     return Ok(end); // invoke reports the output error.
                                 }
-                                let mut msg =
+                                let msg =
                                     format!("{} ({}); results not brought", end.reason, end.code);
                                 if !list.is_empty() && end.delivery.is_none() {
-                                    msg.push_str(&format!("; bock wait {}", self.req.id));
+                                    return Ok(Outcome::retry(143, &msg, &self.req.id));
                                 }
                                 return Ok(Outcome::new(143, &msg));
                             }
@@ -684,8 +709,7 @@ mv -f "$t" bock"#,
     let log = String::from_utf8_lossy(&probe.stderr);
     let id = log
         .split_whitespace()
-        .rev()
-        .nth(1)
+        .next_back()
         .filter(|id| store::valid(id) && probe.status.code() == Some(75))
         .ok_or_else(|| format!("probe failed: {log}"))?;
     if !Command::new(exe).args(["wait", id]).status()?.success() {
@@ -698,7 +722,7 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
     let req_once = req.status.is_some() || req.cancel;
     let mutation = matches!(
         req.status,
-        Some(status::Query::Pause(_) | status::Query::Resume)
+        Some(status::Query::Pause(_) | status::Query::Resume | status::Query::Forget(_))
     );
     let sent = (req.run.is_none() && !mutation).then(crate::store::now);
     let mut session = Session {
@@ -728,6 +752,12 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
             Err(e) => Err(e.into()),
         };
         if mutation && session.sent.is_some() && !matches!(&result,Ok(end) if end.code!=76) {
+            if matches!(session.req.status, Some(status::Query::Forget(_))) {
+                return Ok(Outcome::new(
+                    76,
+                    "forget may have taken effect; safe to ask again",
+                ));
+            }
             return Ok(Outcome::new(
                 76,
                 &format!("may have taken effect; look at bock status --on {host}"),
@@ -749,9 +779,10 @@ pub fn remote(host: &str, req: &mut Request, deadline: Option<Duration>) -> Resu
                 return Ok(end);
             }
             if p::CANCEL.load(Ordering::Relaxed) {
-                return Ok(Outcome::new(
+                return Ok(Outcome::retry(
                     76,
                     "disconnected; job will stop when lease expires",
+                    &session.req.id,
                 ));
             }
             sleep(session.time.tick().min(until.saturating_sub(clock())))

@@ -1,4 +1,6 @@
 mod common;
+#[path = "copy/forget.rs"]
+mod forget;
 use common::*;
 use serde_json::{Value, json};
 use std::{
@@ -61,7 +63,21 @@ esac
 for arg do test "$arg" != other-host || exit 255; done
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+ snapshot)
+    touch "$FAR/$MARK"
+    while test -d "$FAR" && ! test -f "$FAR/go"; do sleep .02; done
+    exec perl "$FAR/peer" "$BIN" far;;
  count) tee "$FAR/bytes" | perl "$FAR/peer" "$BIN" far;;
+ hold-upload)
+    perl "$FAR/peer" "$BIN" far | {
+        IFS= read -r hello
+        printf '%s\n' "$hello"
+        IFS= read -r need
+        touch "$FAR/held"
+        while test -d "$FAR" && ! test -f "$FAR/go"; do sleep .02; done
+        printf '%s\n' "$need"
+        cat
+    };;
  lose-refusal)
     if mkdir "$FAR/once" 2>/dev/null; then
         perl "$FAR/peer" "$BIN" far | {
@@ -94,10 +110,10 @@ case ${MODE:-} in
         perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
     fi;;
  cutout) if mkdir "$FAR/once" 2>/dev/null; then perl "$FAR/peer" "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec perl "$FAR/peer" "$BIN" far; fi;;
- pause) echo '{"bock":5}'; read -r hello; read -r request; touch "$FAR/paused"; cat >/dev/null;;
- slow) echo '{"bock":5}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; sleep 2.5; test "$(head -c 3000001 | tail -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
- disk) echo '{"bock":5}'; read -r hello; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
- fake) echo '{"bock":5}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}'; cat >/dev/null;;
+ pause) echo '{"bock":6}'; read -r hello; read -r request; touch "$FAR/paused"; cat >/dev/null;;
+ slow) echo '{"bock":6}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; sleep 2.5; test "$(head -c 3000001 | tail -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
+ disk) echo '{"bock":6}'; read -r hello; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
+ fake) echo '{"bock":6}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}'; cat >/dev/null;;
  *) exec perl "$FAR/peer" "$BIN" far;;
 esac
 "##,
@@ -139,17 +155,27 @@ esac
     }
 }
 fn offer(p: &Pair, id: &str, list: Value) -> std::process::Child {
-    let mut child = p
-        .far
-        .cmd()
+    offer_to(p, id, list, "shop-01234567")
+}
+fn offer_to(p: &Pair, id: &str, list: Value, name: &str) -> std::process::Child {
+    offer_with(p, id, list, name, &mut p.far.cmd())
+}
+fn offer_with(
+    p: &Pair,
+    id: &str,
+    list: Value,
+    name: &str,
+    cmd: &mut Command,
+) -> std::process::Child {
+    let mut child = cmd
         .env("HOME", &p.far.root)
         .arg("far")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["touch","ran"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"plan":{"name":"shop-01234567","mask":18,"sub":"","bring":[],"list":list}}});
-    writeln!(child.stdin.as_mut().unwrap(), "{{\"bock\":5}}\n{request}").unwrap();
+    let request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["touch","ran"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"plan":{"name":name,"mask":18,"sub":"","bring":[],"list":list}}});
+    writeln!(child.stdin.as_mut().unwrap(), "{{\"bock\":6}}\n{request}").unwrap();
     child
 }
 #[test]
@@ -175,7 +201,15 @@ limit="30m""#;
     let sub = p.repo.join("sub");
     fs::create_dir(&sub).unwrap();
     let name = "ios-Tests.v2";
-    let args = ["run", name, "--", "two words", "--night"];
+    let args = [
+        "run",
+        name,
+        "--label",
+        "suite-mark",
+        "--",
+        "two words",
+        "--night",
+    ];
     let o = check(p.cmd().current_dir(&sub).args(args), 0);
     assert_eq!(o.stdout, b"2:3:1::two words --night\n");
     assert_eq!(read(p.repo.join("report")), "2:3:1::two words --night\n");
@@ -193,6 +227,7 @@ limit="30m""#;
         .unwrap()
     };
     let first = request(&p.far);
+    assert_eq!(first["label"], "suite-mark");
     assert_eq!(first["what"], "suite");
     assert_eq!(first["priority"], "night");
     assert_eq!(first["alone"], true);
@@ -1151,7 +1186,7 @@ fn bring_and_wait() {
         75,
     );
     let err = String::from_utf8(o.stderr).unwrap();
-    let id = err.split_whitespace().rev().nth(1).unwrap();
+    let id = err.split_whitespace().next_back().unwrap();
     check(p.cmd().args(["wait", id]), 0);
     assert_eq!(read(p.repo.join("report")), "done\n");
 }
@@ -1294,7 +1329,7 @@ while (<$peer>) {
     let msg = String::from_utf8_lossy(&o.stderr);
     assert!(
         msg.contains(&format!(
-            "command exited (0); results not brought; bock wait {id}"
+            "command exited (0); results not brought (143); bock wait {id}"
         )),
         "{msg}"
     );

@@ -18,12 +18,13 @@ pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
     Err("unknown job".into())
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub enum Query {
     Status(bool),
     History(bool),
     Pause(u64),
     Resume,
+    Forget(String),
 }
 const BAD: &str = "unreadable pause.json";
 type Pause = std::result::Result<Option<Duration>, &'static str>;
@@ -51,6 +52,7 @@ impl Query {
         let l = s.look()?;
         let mut sync = Ok(());
         let msg = match self {
+            Self::Forget(_) => return Err("forget requires --on".into()),
             Self::History(json) => {
                 drop(l);
                 return crate::history::show(s, json, out).map(|_| None);

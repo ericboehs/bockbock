@@ -11,6 +11,11 @@ use std::{
 
 #[derive(Deserialize)]
 struct Job {
+    // Bad metadata must not change the existing aggregates.
+    #[serde(default)]
+    id: serde_json::Value,
+    #[serde(default)]
+    label: serde_json::Value,
     project: String,
     what: String,
     cpu: u64,
@@ -24,6 +29,28 @@ struct Line {
     ran: u64,
     result: Outcome,
     end: Option<u64>,
+}
+
+fn outcome(r: &Outcome) -> &'static str {
+    match (r.reason.as_str(), r.code) {
+        ("command exited", 0) => "passed",
+        ("command exited", _) => "failed",
+        (_, 143) => "stopped",
+        (_, 76) => "lost",
+        _ => "failed",
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Recent {
+    id: String,
+    project: String,
+    what: String,
+    end: u64,
+    ran_s: u64,
+    outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
 }
 
 fn median(v: &mut [u64]) -> u64 {
@@ -54,6 +81,7 @@ fn tail(s: &Store) -> Result<Vec<u8>> {
 }
 pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
     let mut groups = BTreeMap::new();
+    let mut recent = Vec::<Recent>::new();
     let now = store::now();
     for bytes in tail(s)?.split(|b| *b == b'\n') {
         let Ok(Line {
@@ -66,13 +94,35 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
         else {
             continue;
         };
-        let end = end.unwrap_or_else(|| job.since.saturating_add(ran));
-        if end <= now && now - end <= 14 * 86400 {
+        let time = end.unwrap_or_else(|| job.since.saturating_add(ran));
+        if time <= now && now - time <= 14 * 86400 {
+            let clean = |s: &str| s.replace(char::is_control, " ");
+            let project = clean(&job.project);
+            let what = clean(&job.what);
+            if json
+                && let Some(end) = end
+                && let Some(id) = job.id.as_str().filter(|id| store::valid(id))
+            {
+                // Insert before ties: the later line wins.
+                let i = recent.partition_point(|r| r.end > end);
+                if i < 50 {
+                    recent.insert(
+                        i,
+                        Recent {
+                            id: id.to_owned(),
+                            project: project.clone(),
+                            what: what.clone(),
+                            end,
+                            ran_s: ran,
+                            outcome: outcome(&result),
+                            label: job.label.as_str().filter(|s| !s.is_empty()).map(clean),
+                        },
+                    );
+                    recent.truncate(50);
+                }
+            }
             groups
-                .entry((
-                    job.project.replace(char::is_control, " "),
-                    job.what.replace(char::is_control, " "),
-                ))
+                .entry((project, what))
                 .or_insert_with(Vec::new)
                 .push((job.cpu, job.mem_gb, waited, ran, result));
         }
@@ -142,7 +192,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
         }
     }
     if json {
-        writeln!(out, "{}", json!({"version":1,"jobs":jobs}))?;
+        writeln!(out, "{}", json!({"version":1,"jobs":jobs,"recent":recent}))?;
     }
     for (cols, used) in rows {
         for (i, (col, width)) in cols.iter().zip(widths).enumerate() {
