@@ -547,6 +547,25 @@ fn follow(
     let mut result = None;
     let mut buf = [0; 16384];
     loop {
+        if link.far() {
+            match link.receive() {
+                Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
+                Ok(Some(Frame::Cancel(true))) if result.is_none() => {
+                    let _lock = store.lock();
+                    store::file(&dir.join("cancel"))?;
+                }
+                Ok(None | Some(Frame::Cancel(true))) => (),
+                // A dead peer may still hold the output pipe open. Don't flush into it.
+                _ => std::process::exit(0),
+            }
+        } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
+            if result.is_none() {
+                let _lock = store.lock();
+                store::file(&dir.join("cancel"))?;
+            }
+            cancelled = true;
+            link.clear();
+        }
         if let Some(child) = pid
             && p::wait(child, false)?.is_some()
         {
@@ -575,25 +594,6 @@ fn follow(
                     Err(e) => return Err(e.into()),
                 }
             }
-        }
-        if link.far() {
-            match link.receive() {
-                Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
-                Ok(Some(Frame::Cancel(true))) if result.is_none() => {
-                    let _lock = store.lock();
-                    store::file(&dir.join("cancel"))?;
-                }
-                Ok(None | Some(Frame::Cancel(true))) => (),
-                // A dead peer may still hold the output pipe open. Don't flush into it.
-                _ => std::process::exit(0),
-            }
-        } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
-            if result.is_none() {
-                let _lock = store.lock();
-                store::file(&dir.join("cancel"))?;
-            }
-            cancelled = true;
-            link.clear();
         }
         if !cancelled
             && deadline.is_some_and(|t| clock() >= t)
@@ -627,6 +627,33 @@ fn follow(
         }
         link.deliver(r, time.tick())?;
     }
+}
+#[test]
+fn cancel_before_failed_look() {
+    use std::os::unix::fs::DirBuilderExt;
+    let store = Store(
+        env::temp_dir().join(crate::files::random().unwrap()),
+        String::new(),
+    );
+    let mut r = Request {
+        id: "abcd1234".into(),
+        ..Request::default()
+    };
+    let dir = store.dir(&r.id);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    fs::write(store.0.join("queue.json"), "bad queue").unwrap();
+    let mut link = Link::stdio(false).unwrap();
+    p::CANCEL.store(true, Ordering::Relaxed);
+    let outcome = follow(&store, &mut r, None, &mut link, None);
+    p::CANCEL.store(false, Ordering::Relaxed);
+    assert!(outcome.is_err());
+    let marked = dir.join("cancel").is_file();
+    fs::remove_dir_all(store.0).unwrap();
+    assert!(marked);
 }
 impl Link {
     pub fn deliver(&mut self, r: &mut Request, tick: Duration) -> Result<()> {
