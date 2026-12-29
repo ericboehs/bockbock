@@ -235,8 +235,17 @@ fn hashes(list: List) -> HashSet<String> {
 }
 
 pub fn clean(s: &Store) -> Result<()> {
+    clean_with(s, || {})
+}
+fn clean_with(s: &Store, on_contention: impl FnOnce()) -> Result<()> {
     let cleaner = store::file(&s.0.join("cleaner"))?;
-    cleaner.lock()?;
+    match cleaner.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => {
+            on_contention();
+            cleaner.lock()?;
+        }
+        other => other?,
+    }
     let cfg = s.config()?;
     let base = s.0.join("folders");
     directory(&base)?;
@@ -376,10 +385,13 @@ mod tests {
         let lock = store::file(&s.0.join("cleaner")).unwrap();
         lock.lock().unwrap();
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| clean(&s).unwrap());
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let store = &s;
+            let worker = scope.spawn(move || clean_with(store, || tx.send(()).unwrap()).unwrap());
+            let contention = rx.recv_timeout(std::time::Duration::from_secs(60));
             let waiting = !worker.is_finished() && folder.exists();
             drop(lock);
+            contention.unwrap();
             assert!(waiting);
         });
         assert!(!folder.exists());

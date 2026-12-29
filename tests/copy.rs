@@ -1211,10 +1211,11 @@ open my $peer, "-|", "perl", "$ENV{FAR}/peer", $ENV{BIN}, "far" or die;
 while (<$peer>) {
     print;
     if (/^\{"results":/) {
-        for (1..200) {
-            last if -e "$ENV{FAR}/resume";
-            select undef, undef, undef, .01;
+        alarm 60;
+        until (-e "$ENV{FAR}/resume") {
+            select undef, undef, undef, .02;
         }
+        alarm 0;
     }
 }
 "#,
@@ -1223,6 +1224,8 @@ while (<$peer>) {
     let job = p
         .run(&["--bring", "out"], "printf result >out")
         .env("BOCK_SSH", ssh)
+        .env("BOCK_TEST_SILENCE_MS", "65000")
+        .env("BOCK_TEST_LEASE_MS", "70000")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
