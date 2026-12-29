@@ -132,8 +132,11 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
                 format!("runs {}", age(ran)),
                 format!("asked {cpu} cpu {mem_gb} GB"),
             ];
-            for (width, col) in widths.iter_mut().zip(&columns) {
-                *width = (*width).max(col.chars().count());
+            for (i, (width, col)) in widths.iter_mut().zip(&columns).enumerate() {
+                let n = col.chars().count();
+                if i >= 2 || n <= 40 {
+                    *width = (*width).max(n);
+                }
             }
             rows.push((columns, format!("used {c} cpu {m} GB")));
         }

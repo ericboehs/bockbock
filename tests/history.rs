@@ -58,6 +58,21 @@ fn history_summary() {
     );
 }
 #[test]
+fn history_long_names() {
+    let h = Home::new();
+    let long = "é".repeat(41);
+    for name in ["a", &long] {
+        h.call(&["run", "--project", name, "--what", name, "--", "true"], 0);
+    }
+    let out = String::from_utf8(h.call(&["history"], 0).stdout).unwrap();
+    for name in ["a", &long] {
+        assert!(
+            out.contains(&format!("{name}    {name}    1 runs,")),
+            "{out}"
+        );
+    }
+}
+#[test]
 fn processor_time() {
     let h = Home::new();
     let out = h.call(
