@@ -547,15 +547,18 @@ fn follow(
     let mut buf = [0; 16384];
     loop {
         if link.far() {
-            match link.receive() {
-                Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
-                Ok(Some(Frame::Cancel(true))) if result.is_none() => {
-                    let _lock = store.lock();
-                    store::file(&dir.join("cancel"))?;
+            loop {
+                match link.receive() {
+                    Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
+                    Ok(Some(Frame::Cancel(true))) if result.is_none() => {
+                        let _lock = store.lock();
+                        store::file(&dir.join("cancel"))?;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Frame::Cancel(true))) => (),
+                    // A dead peer may still hold the output pipe open. Don't flush into it.
+                    _ => std::process::exit(0),
                 }
-                Ok(None | Some(Frame::Cancel(true))) => (),
-                // A dead peer may still hold the output pipe open. Don't flush into it.
-                _ => std::process::exit(0),
             }
         } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
             if result.is_none() {
@@ -650,6 +653,15 @@ fn cancel_before_failed_look() {
     let outcome = follow(&store, &mut r, None, &mut link, None);
     p::CANCEL.store(false, Ordering::Relaxed);
     assert!(outcome.is_err());
+    fs::remove_file(dir.join("cancel")).unwrap();
+    let (input, mut peer) = io::pipe().unwrap();
+    let mut remote = Link::new(
+        Some(input.as_fd().try_clone_to_owned().unwrap().into()),
+        fs::File::create(store.0.join("reply")).unwrap(),
+    );
+    peer.write_all(b"{\"heartbeat\":true}\n{\"cancel\":true}\n")
+        .unwrap();
+    assert!(follow(&store, &mut r, None, &mut remote, None).is_err());
     let marked = dir.join("cancel").is_file();
     fs::remove_dir_all(store.0).unwrap();
     assert!(marked);
