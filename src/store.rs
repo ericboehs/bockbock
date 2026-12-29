@@ -172,6 +172,8 @@ impl Outcome {
 pub struct Config {
     #[serde(default)]
     pub things: Things,
+    #[serde(default)]
+    hours: Vec<toml::Value>,
     cpu: Option<u64>,
     mem_gb: Option<u64>,
     #[serde(default)]
@@ -317,16 +319,14 @@ impl Store {
         }
         Ok(Config::default())
     }
-    pub fn room(&self) -> Result<(Room, Things)> {
+    pub fn room(&self) -> Result<crate::hours::Week> {
         let c = self.config()?;
         let r = process::capacity();
-        Ok((
-            Room {
-                cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
-                mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
-            },
-            c.things,
-        ))
+        let base = Room {
+            cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
+            mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
+        };
+        crate::hours::Week::new(base, c.things, c.hours)
     }
     pub fn lock(&self) -> Result<Locked<'_>> {
         let lock = file(&self.0.join("lock"))?;

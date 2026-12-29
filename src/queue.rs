@@ -127,9 +127,22 @@ impl Queue {
         self.turns.insert(entry.job.project.clone(), self.counter);
     }
 
-    pub fn busy(&self, j: &Job, things: &Things) -> Option<String> {
+    pub fn busy(&self, j: &Job, room: Room, things: &Things) -> Option<String> {
         if self.dead_waiters.contains(&j.id) {
             return Some("keeper lost, cannot save result".into());
+        }
+        let Room { cpu, mem_gb } = j.needs;
+        if cpu > room.cpu {
+            return Some(format!(
+                "needs {cpu} processors, {} are given at this hour",
+                room.cpu
+            ));
+        }
+        if mem_gb > room.mem_gb {
+            return Some(format!(
+                "needs {mem_gb} GB, {} are given at this hour",
+                room.mem_gb
+            ));
         }
         if let Some(name) = j.uses.keys().next() {
             let count = things.get(name).copied().unwrap_or(0);
@@ -145,11 +158,11 @@ impl Queue {
             .then(|| "warm folder in use".into())
     }
 
-    pub fn waiting(&self, things: &Things) -> Vec<&Job> {
+    pub fn waiting(&self, room: Room, things: &Things) -> Vec<&Job> {
         let mut line: Vec<_> = self.jobs.iter().filter(|e| !e.running).collect();
         line.sort_by_key(|e| {
             (
-                self.busy(&e.job, things).is_some(),
+                self.busy(&e.job, room, things).is_some(),
                 e.job.priority,
                 self.turns.get(&e.job.project),
                 e.arrival,
@@ -170,7 +183,7 @@ impl Queue {
     }
 
     pub fn blocked(&self, first: &Job, room: Room, things: &Things) -> Option<String> {
-        if let Some(reason) = self.busy(first, things) {
+        if let Some(reason) = self.busy(first, room, things) {
             return Some(reason);
         }
         if first.alone && self.running().next().is_some() {
@@ -194,6 +207,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const FULL: Room = Room { cpu: 8, mem_gb: 8 };
     fn add(q: &mut Queue, project: &str, priority: Priority, cpu: u64) {
         q.counter += 1;
         q.jobs.push(Entry {
@@ -225,24 +239,24 @@ mod tests {
         q.start(0, 0);
         let mut room = Room { cpu: 4, mem_gb: 1 };
         assert_eq!(
-            q.blocked(q.waiting(&Things::new())[0], room, &Things::new())
+            q.blocked(q.waiting(FULL, &Things::new())[0], room, &Things::new())
                 .unwrap(),
             "needs 1 GB, 0 are free"
         );
         room.mem_gb = 2;
         assert!(
-            q.blocked(q.waiting(&Things::new())[0], room, &Things::new())
+            q.blocked(q.waiting(FULL, &Things::new())[0], room, &Things::new())
                 .is_none()
         );
         q.jobs[1].job.alone = true;
         assert!(
-            q.blocked(q.waiting(&Things::new())[0], room, &Things::new())
+            q.blocked(q.waiting(FULL, &Things::new())[0], room, &Things::new())
                 .is_some()
         );
         q.jobs[1].job.alone = false;
         q.jobs[0].job.alone = true;
         assert!(
-            q.blocked(q.waiting(&Things::new())[0], room, &Things::new())
+            q.blocked(q.waiting(FULL, &Things::new())[0], room, &Things::new())
                 .is_some()
         );
         assert_eq!(room.remaining(Room { cpu: 8, mem_gb: 4 }), Room::default());
@@ -259,11 +273,11 @@ mod tests {
         }
         q.jobs[1].job.priority = Priority::Now;
         q.start(0, 0);
-        assert_eq!(q.waiting(&Things::new())[0].id, "3");
+        assert_eq!(q.waiting(FULL, &Things::new())[0].id, "3");
         q.start(2, 0);
         assert!(
             q.blocked(
-                q.waiting(&Things::new())[0],
+                q.waiting(FULL, &Things::new())[0],
                 Room { cpu: 6, mem_gb: 6 },
                 &Things::new()
             )
@@ -271,7 +285,7 @@ mod tests {
         );
         q.jobs.remove(0);
         q.jobs[0].job.priority = Priority::Normal;
-        assert_eq!(q.waiting(&Things::new())[0].id, "2");
+        assert_eq!(q.waiting(FULL, &Things::new())[0].id, "2");
     }
     #[test]
     fn things_keep_turns_and_priority() {
@@ -294,11 +308,11 @@ mod tests {
         }
         q.start(0, 0);
         add(&mut q, "other", Night, 1);
-        assert_eq!(q.waiting(&things)[0].id, "6");
+        assert_eq!(q.waiting(FULL, &things)[0].id, "6");
         q.jobs.remove(0);
-        assert_eq!(q.waiting(&things)[0].id, "4");
+        assert_eq!(q.waiting(FULL, &things)[0].id, "4");
         q.jobs.remove(2);
-        assert_eq!(q.waiting(&things)[0].id, "3");
+        assert_eq!(q.waiting(FULL, &things)[0].id, "3");
     }
     #[test]
     fn turns_and_priority() {
@@ -309,16 +323,19 @@ mod tests {
         add(&mut q, "shop", Normal, 6);
         add(&mut q, "studio", Normal, 1);
         add(&mut q, "studio", Normal, 1);
-        assert_eq!(q.waiting(&Things::new())[0].id, "4");
+        assert_eq!(q.waiting(FULL, &Things::new())[0].id, "4");
         q.start(2, 0);
-        let line = q.waiting(&Things::new());
+        let line = q.waiting(FULL, &Things::new());
         assert_eq!(line[0].id, "3");
         let room = Room { cpu: 6, mem_gb: 8 };
         assert!(q.blocked(line[0], room, &Things::new()).is_some());
         assert!(q.blocked(line[1], room, &Things::new()).is_none());
         add(&mut q, "new", Night, 1);
         add(&mut q, "studio", Now, 1);
-        assert!(q.waiting(&Things::new())[0].priority == Now);
-        assert_eq!(q.waiting(&Things::new()).last().unwrap().project, "new");
+        assert!(q.waiting(FULL, &Things::new())[0].priority == Now);
+        assert_eq!(
+            q.waiting(FULL, &Things::new()).last().unwrap().project,
+            "new"
+        );
     }
 }

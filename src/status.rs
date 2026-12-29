@@ -19,12 +19,12 @@ pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
 }
 
 pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
-    let (room, things) = s.room()?;
-    let (q, held) = {
+    let (q, held, room, things) = {
         let l = s.look()?;
-        (l.q, l.held)
+        let week = s.room()?;
+        (l.q, l.held, week.current()?, week.things)
     };
-    let line = q.waiting(&things);
+    let line = q.waiting(room, &things);
     let mut totals = json!({});
     for (n, count) in &things {
         totals[n] = json!({"gives":count,"used":0});
@@ -74,7 +74,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             format!("{}m {}s", seconds / 60, seconds % 60)
         };
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
-            let busy = q.busy(j, &things).is_some();
+            let busy = q.busy(j, room, &things).is_some();
             let why = if i == 0 || busy {
                 q.blocked(j, room, &things)
                     .unwrap_or_else(|| "ready".into())

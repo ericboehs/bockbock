@@ -24,7 +24,7 @@ pub struct Task<'a> {
     pub limit: Duration,
     pub time: Timing,
     pub mask: u32,
-    pub room: (Room, Things),
+    pub room: crate::hours::Week,
 }
 
 struct Lease {
@@ -90,7 +90,7 @@ impl Task<'_> {
             l.save()?;
             drop(l);
         }
-        let (mut room, mut things) = self.room.clone();
+
         let mut last = clock();
         let mut cancelled = None;
         loop {
@@ -104,17 +104,21 @@ impl Task<'_> {
                     if let Some(reason) = cancelled {
                         return l.finish(i, Outcome::new(143, reason));
                     }
-                    (room, things) = self.store.room().unwrap_or((room, things));
+                    if let Ok(w) = self.store.room() {
+                        self.room = w;
+                    }
+                    let things = &self.room.things;
+                    let room = self.room.current()?;
                     if let Some(n) = self.job.uses.keys().next()
                         && !things.contains_key(n)
                     {
                         return l.finish(i, Outcome::new(2, &format!("unknown thing {n}")));
                     }
-                    if !self.job.needs.fits(room) {
+                    if !self.room.fits(self.job.needs) {
                         return l.finish(i, Outcome::new(2, "job exceeds room"));
                     }
-                    if l.q.waiting(&things)[0].id == self.job.id
-                        && l.q.blocked(&self.job, room, &things).is_none()
+                    if l.q.waiting(room, things)[0].id == self.job.id
+                        && l.q.blocked(&self.job, room, things).is_none()
                     {
                         l.q.start(i, store::now());
                         self.job = l.q.jobs[i].job.clone();

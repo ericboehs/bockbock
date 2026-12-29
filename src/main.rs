@@ -1,6 +1,7 @@
 mod caller;
 mod files;
 mod folders;
+mod hours;
 mod keeper;
 mod process;
 mod queue;
@@ -87,7 +88,7 @@ cancel ID
         ("init-room", []) => {
             let s = Store::open()?;
             let path = s.0.join("room.toml");
-            let (room, _) = s.room()?;
+            let room = s.room()?.current()?;
             if !path.try_exists()? {
                 writeln!(
                     std::fs::File::create_new(path)?,

@@ -432,9 +432,10 @@ pub fn serve(
                 if started.is_some_and(|t| wire::expired(t, store::now())) {
                     return Ok(Outcome::new(76, "connection too old to start a job"));
                 }
-                let (room, things) = store.room()?;
+                let week = store.room()?;
+                let room = week.current()?;
                 if let Some(n) = &o.thing
-                    && !things.contains_key(n)
+                    && !week.things.contains_key(n)
                 {
                     return Err(format!("unknown thing {n}").into());
                 }
@@ -442,7 +443,7 @@ pub fn serve(
                     cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
                     mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
                 };
-                if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
+                if !week.fits(needs) || needs.cpu == 0 || needs.mem_gb == 0 {
                     return Err("job exceeds room".into());
                 }
                 let job = Job {
@@ -490,7 +491,7 @@ pub fn serve(
                         limit: o.limit,
                         time: Timing::new(),
                         mask,
-                        room: (room, things),
+                        room: week,
                     });
                 }
             }
