@@ -463,7 +463,7 @@ pub fn delete<'a>(root: &File, path: &'a str, dirty: &mut HashSet<&'a str>) -> R
     Ok(())
 }
 #[test]
-fn review3_leaf_changed() {
+fn refuses_leaf_replaced_by_directory() {
     let path = std::env::temp_dir().join(random().unwrap());
     fs::create_dir(&path).unwrap();
     let d = File::open(&path).unwrap();
@@ -480,7 +480,7 @@ fn review3_leaf_changed() {
     fs::remove_dir_all(path).unwrap();
 }
 #[test]
-fn review3_sync_survivor() {
+fn syncs_nearest_surviving_ancestor() {
     let path = std::env::temp_dir().join(random().unwrap());
     fs::create_dir_all(path.join("keep")).unwrap();
     let d = File::open(&path).unwrap();

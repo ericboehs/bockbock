@@ -306,7 +306,7 @@ fn release_unless_cancelled(
     release(control, gate)
 }
 #[test]
-fn review3_cancel_before_release() {
+fn cancel_before_release_keeps_gate_closed() {
     let marker = std::env::temp_dir().join(crate::files::random().unwrap());
     File::create_new(&marker).unwrap();
     let (mut keeper, mut control) = UnixStream::pair().unwrap();

@@ -616,7 +616,7 @@ fn rollback_database() {
     assert_eq!(read(p.repo.join("out/file")), "old\n");
 }
 #[test]
-fn review3_newer_case_variant() {
+fn rejects_older_result_overlapping_case_variant() {
     let p = Pair::new();
     p.put(".gitignore", "out\nOUT\n");
     check(&mut p.run(&["--bring", "out"], "mkdir out"), 0);
@@ -976,7 +976,7 @@ fn disk_error() {
     assert_eq!(read(p.far.root.join("connections")).lines().count(), 1);
 }
 #[test]
-fn review3_interrupt_return() {
+fn interrupted_return_allows_later_wait() {
     let p = Pair::new();
     let ssh = p.local.root.join("pause-results");
     write(

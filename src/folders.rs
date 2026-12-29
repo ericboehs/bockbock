@@ -359,7 +359,7 @@ mod tests {
         s
     }
     #[test]
-    fn review3_missing_blobs() {
+    fn retires_folder_without_blobs() {
         let s = fixture();
         clean(&s).unwrap();
         assert!(!s.0.join("folders/shop-12345678").exists());
