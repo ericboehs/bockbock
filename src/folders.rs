@@ -235,9 +235,9 @@ fn hashes(list: List) -> HashSet<String> {
 }
 
 pub fn clean(s: &Store) -> Result<()> {
-    clean_with(s, || {})
+    clean_with(s, || {}, || {})
 }
-fn clean_with(s: &Store, on_contention: impl FnOnce()) -> Result<()> {
+fn clean_with(s: &Store, on_contention: impl FnOnce(), on_locked: impl FnOnce()) -> Result<()> {
     let cleaner = store::file(&s.0.join("cleaner"))?;
     match cleaner.try_lock() {
         Err(fs::TryLockError::WouldBlock) => {
@@ -252,6 +252,7 @@ fn clean_with(s: &Store, on_contention: impl FnOnce()) -> Result<()> {
     let trash = s.0.join("trash");
     directory(&trash)?;
     empty_trash(s)?;
+    on_locked();
     while let Some(p) = retire(s, &base, &trash, &cfg)? {
         files::remove(&File::open(&trash)?, p.file_name().unwrap())?;
     }
@@ -426,13 +427,31 @@ mod tests {
         lock.lock().unwrap();
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
             let store = &s;
-            let worker = scope.spawn(move || clean_with(store, || tx.send(()).unwrap()).unwrap());
-            let contention = rx.recv_timeout(std::time::Duration::from_secs(60));
-            let waiting = !worker.is_finished() && folder.exists();
+            let timeout = std::time::Duration::from_secs(60);
+            scope.spawn(move || {
+                clean_with(
+                    store,
+                    || tx.send(()).unwrap(),
+                    || {
+                        tx.send(()).unwrap();
+                        paused.recv_timeout(timeout).unwrap();
+                    },
+                )
+                .unwrap()
+            });
+            let contention = rx.recv_timeout(timeout);
             drop(lock);
             contention.unwrap();
-            assert!(waiting);
+            rx.recv_timeout(timeout).unwrap();
+            let probe = store::file(&s.0.join("cleaner")).unwrap();
+            assert!(matches!(
+                probe.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            assert!(folder.exists());
+            resume.send(()).unwrap();
         });
         assert!(!folder.exists());
         fs::remove_dir_all(s.0).unwrap();
