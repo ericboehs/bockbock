@@ -54,6 +54,15 @@ pub fn root() -> Result<PathBuf> {
         .ok_or("outside git; use --no-copy")?
         .to_owned())
 }
+fn suffix(id: &[u8], root: &Path) -> Result<String> {
+    let key = [id, root.as_os_str().as_encoded_bytes()].concat();
+    Ok(files::hash(&mut key.as_slice(), std::io::sink())?.0[..8].into())
+}
+#[test]
+fn forget_identity() {
+    let id = br#""0123456789abcdef0123456789abcdef""#;
+    assert_eq!(suffix(id, Path::new("/shop")).unwrap(), "81404cd8");
+}
 fn valid(n: &str) -> bool {
     n.rsplit_once('-').is_some_and(|(p, id)| {
         !n.bytes().any(|b| b.is_ascii_uppercase())
@@ -110,12 +119,7 @@ impl Plan {
         if prefix.is_empty() {
             prefix.push('_')
         }
-        let key = [id.as_slice(), root.as_os_str().as_encoded_bytes()].concat();
-        let name = format!(
-            "{}-{}",
-            prefix.to_ascii_lowercase(),
-            &files::hash(&mut key.as_slice(), std::io::sink())?.0[..8]
-        );
+        let name = format!("{}-{}", prefix.to_ascii_lowercase(), suffix(&id, &root)?);
         let plan = Self {
             name,
             sub: sub.into(),
