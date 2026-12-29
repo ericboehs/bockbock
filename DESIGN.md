@@ -34,7 +34,7 @@ bock add studio                                        (step 3)
 bock files                                             (step 3)
 bock run ios-tests          named jobs in .bock.toml   (step 4)
 bock run --use simulator ...                           (step 4)
-bock pause studio 2h                                   (step 4)
+bock pause studio 2h                                   (later in step 4)
 bock run --on any ...                                  (step 5)
 ```
 
@@ -76,7 +76,7 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `calls/ID.json` | for `wait` and `cancel`: on which computer the job is, how much of its output was shown *(step 2)* |
 | `folders/` | warm build folders *(step 3)* |
 
-`queue.json` and `result.json` are replaced whole (write a new file, sync, rename), so a reader never sees half of one. `queue.json` has a format number; a program that finds a newer one, or a file that is missing or that it can't read, stops with an error and never starts over with an empty queue.
+`queue.json` and `result.json` are replaced whole (write a new file, sync, rename), so a reader never sees half of one. `queue.json` has a format number, 2 while a job in it uses a named thing and otherwise 1, so an older program can't lose who has which. A program that finds a newer one, or a file that is missing or that it can't read, stops with an error and never starts over with an empty queue.
 
 An error about one job never harms the others: that job keeps its place until the matter is clear, and the look goes on. A mistake in `room.toml` is reported to whoever calls `bock`, and waiting jobs go on with the last room they could read.
 
@@ -105,6 +105,25 @@ A job starts when what it asks for fits in the room, minus what running jobs ask
 
 If `room.toml` becomes smaller while jobs run, they finish. If a waiting job no longer fits at all, it ends with an error instead of blocking the line for ever.
 
+### Named things
+
+Some things can't be shared: a simulator, a test phone, a licence. `room.toml` says how many there are:
+
+```toml
+[things]
+simulator = 3
+```
+
+`bock run --use simulator` gets one of them, with a number from 1 to 3 that no other job has at the same time. The job finds it in `BOCK_SIMULATOR` and makes of it what it wants, for example the third of its own simulators. `bock` knows nothing about what the thing is.
+
+- The number is given in the same step that marks the job as running, always the lowest free one, and it is free again only when the job's place is. A job that is held keeps its number.
+- If all are in use, the job isn't in line yet, as with a busy warm folder: it doesn't hold up jobs that need no simulator, and it takes its place by its old arrival when one is free.
+- A job can use one thing. (With two, a job could wait for ever, because others take now the one, now the other.)
+- A computer that has no such thing refuses the job. If `room.toml` takes the thing away while a job waits for it, the job ends with an error. If the count becomes smaller, running jobs keep their numbers.
+- What a job leaves behind in the thing, such as a simulator that still runs, is the business of the next job. `bock` stops processes, it doesn't clean up things.
+- Names consist of small letters, digits and `_`, begin with a letter, and have at most 30 characters. `job`, `cpu`, `mem_gb`, `home`, `ssh` and names that begin with `test_` are taken.
+- `bock` only knows its own jobs. A simulator started around it isn't seen.
+
 ## Order
 
 **Nobody overtakes the first in line.** First is:
@@ -113,7 +132,7 @@ If `room.toml` becomes smaller while jobs run, they finish. If a waiting job no 
 2. then the project whose last start is longest ago; one that never started comes first;
 3. then who came first.
 
-Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder another job is using isn't in line until that folder is free; see [Copying](#copying-step-3).) So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
+Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder is in use, or whose named thing is, isn't in line until it is free; see [Copying](#copying-step-3) and [Named things](#named-things).) So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
 
 "Last start" and "came first" are counters in `queue.json`, not times, so changing the clock doesn't change the order.
 
@@ -172,7 +191,38 @@ Ctrl-C, SIGTERM or SIGHUP to the caller cancels the job at once. The lease is fo
 
 ### A job inside a job
 
-A job finds its own number in `BOCK_JOB`, and everything it starts inherits it. `bock run` inside a running job of the same computer runs its command directly, in that job's place, so nothing waits for itself.
+A job finds its own number in `BOCK_JOB`, and everything it starts inherits it. `bock run` inside a running job of the same computer runs its command directly, in that job's place, so nothing waits for itself. With `--use` it gets the number its outer job has; if that one doesn't use the thing, it is refused, because nobody gave it one.
+
+## Named jobs
+
+A file `.bock.toml` at the top of the repository names jobs, so that nobody has to guess numbers or copy long commands:
+
+```toml
+[jobs.unit-tests]
+run = ["make", "test"]
+cpu = 6
+mem_gb = 8
+
+[jobs.ios-tests]
+run = ["make", "ios-test"]
+what = "iPhone tests"
+cpu = 6
+mem_gb = 10
+use = "simulator"
+bring = ["build/report.xml"]
+limit = "30m"
+```
+
+`bock run ios-tests` runs it. `bock run ios-tests --on studio --for 9m -- --only Login` says where, for how long to wait, and adds words to the end of the command.
+
+- **Keys:** `run` (needed: program and arguments, no shell), `what` (default: the job's name), `cpu`, `mem_gb`, `use`, `on`, `bring`, `limit`, `night`, `alone`. Anything else is an error that names it, so a typing mistake doesn't go unseen. `--now`, `--for` and `--env` are for the command line only: they depend on who asks, or could send away a secret without anybody typing its name.
+- The command line wins over the file: `--on` and `--here` over `on`, `--now` and `--night` over `night`, one or more `--bring` over the whole list.
+- A named job always runs at the top of the repository, wherever it was called, and `--bring` counts from there too.
+- The file's `bring` is for copies. When the job runs here, or with `--no-copy`, its results are already where they belong, or can't be fetched, and the list is ignored.
+- `bock` reads the file that is on disk now, not the committed one, and only when a job is called by name. A call without a name (`bock run ... -- make test`) works as if the file weren't there.
+- An unknown name ends with 2 and lists the names there are.
+- Names consist of letters, digits, `_`, `-` and `.`, and don't begin with `-` or `.`.
+- A computer's name in `on` is as public as the repository. Leave it out there and say `--on`.
 
 ## Over ssh *(step 2)*
 
@@ -216,7 +266,7 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 - `.git` isn't copied. A command that asks git questions gets no answer there.
 - Contents no job needs any more are deleted when a job ends. Warm folders unused for a week are deleted, and when the disk has less than 20 GB free, the ones unused longest. Never one that a job uses or waits for. `room.toml` can change both numbers (`keep_days`, `keep_free_gb`).
 
-**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(step 4)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
+**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(later in step 4)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
 
 **Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole. Before the job starts, these paths are removed from the warm folder, so an old result can't come back as a new one.
 
@@ -235,9 +285,29 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 
 No rsync: macOS ships its own, which lacks options this needs, and comparing by content instead of time avoids stale builds.
 
+## Status for programs
+
+`bock status --json` prints one line of JSON. Within `"version": 1` keys are only added, never renamed, removed or given another meaning. Programs should ignore keys they don't know.
+
+| Key | What |
+|---|---|
+| `version` | 1 |
+| `has`, `gives`, `used` | `cpu` and `mem_gb` of the computer, of its room, and of the running jobs together |
+| `things` | for each named thing: `gives` and `used` |
+| `running`, `waiting` | lists of jobs, the waiting ones in the order of the line |
+
+Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`now`, `normal`, `night`) and `since`: when it started or, if it waits, when it was put in line, in seconds since 1970. Only if they apply:
+
+| Key | What |
+|---|---|
+| `uses` | the named thing and its number, as in `{"simulator": 2}`; `null` instead of the number while it waits |
+| `warm` | the name of its warm folder |
+| `place`, `why` | waiting: place in the line, from 1, and what it waits for, in words for people |
+| `held`, `group` | running: the job is over, but its process group still exists |
+
 ## Later
 
-- *(step 4)* `.bock.toml` with named jobs, so callers don't guess numbers. Named things with a count (`simulator = 3`), handed out by number: the job gets `BOCK_SIMULATOR=2` and makes of it what it wants. Hours with a different room. `pause`. Measured use beside declared needs, as a hint only.
+- *(later in step 4)* Hours with a different room. `pause`. Measured use beside declared needs, as a hint only. In `.bock.toml`: ignored files to send, and files never to send.
 - *(step 5)* `--on any`: ask all candidates, drop those that are away or can't do the job, take one that can start now, best of all one with a warm folder, else the one with the least work ahead. The job then stays there. It never stands in two lines.
 
 ## Safety
