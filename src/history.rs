@@ -69,15 +69,18 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
         let end = end.unwrap_or_else(|| job.since.saturating_add(ran));
         if end <= now && now - end <= 14 * 86400 {
             groups
-                .entry((job.project, job.what))
+                .entry((
+                    job.project.replace(char::is_control, " "),
+                    job.what.replace(char::is_control, " "),
+                ))
                 .or_insert_with(Vec::new)
                 .push((job.cpu, job.mem_gb, waited, ran, result));
         }
     }
     let mut jobs = vec![];
+    let mut rows = vec![];
+    let mut widths = [0; 6];
     for ((project, what), group) in groups {
-        let project = project.replace(char::is_control, " ");
-        let what = what.replace(char::is_control, " ");
         let (mut waits, mut times) = (vec![], vec![]);
         let mut failed = 0;
         let mut peak = [None::<f64>; 2];
@@ -121,24 +124,37 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
                 format!(", {stopped} stopped")
             };
             let [c, m] = used;
-            writeln!(
-                out,
-                "{project}    {what}    {runs} runs, {failed} failed{reason}   waits {}, at most {}   runs {}   asked {cpu} cpu {mem_gb} GB   used {c} cpu {m} GB",
-                age(wait),
-                age(max),
-                age(ran)
-            )?;
+            let columns = [
+                project,
+                what,
+                format!("{runs} runs, {failed} failed{reason}"),
+                format!("waits {}, at most {}", age(wait), age(max)),
+                format!("runs {}", age(ran)),
+                format!("asked {cpu} cpu {mem_gb} GB"),
+            ];
+            for (width, col) in widths.iter_mut().zip(&columns) {
+                *width = (*width).max(col.chars().count());
+            }
+            rows.push((columns, format!("used {c} cpu {m} GB")));
         }
     }
     if json {
         writeln!(out, "{}", json!({"version":1,"jobs":jobs}))?;
+    }
+    for (cols, used) in rows {
+        for (i, (col, width)) in cols.iter().zip(widths).enumerate() {
+            write!(out, "{col:width$}   {}", if i < 2 { " " } else { "" })?;
+        }
+        writeln!(out, "{used}")?;
     }
     Ok(())
 }
 pub fn age(seconds: u64) -> String {
     if seconds < 60 {
         format!("{seconds}s")
-    } else {
+    } else if seconds < 3600 {
         format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {}m", seconds / 3600, seconds / 60 % 60)
     }
 }
