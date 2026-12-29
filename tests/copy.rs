@@ -43,6 +43,7 @@ impl Pair {
     fn new() -> Self {
         let local = Home::new();
         let far = Home::new();
+        ssh_peer(&far);
         let repo = local.root.join("shop");
         fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q"]);
@@ -59,14 +60,31 @@ case "$command" in
 esac
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
- count) tee "$FAR/bytes" | "$BIN" far;;
- cutin) if mkdir "$FAR/once" 2>/dev/null; then { IFS= read -r req; printf '%s\n' "$req"; head -c 200000; } | "$BIN" far | tee "$FAR/first"; else "$BIN" far | tee "$FAR/retry"; fi;;
- cutout) if mkdir "$FAR/once" 2>/dev/null; then "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec "$BIN" far; fi;;
+ count) tee "$FAR/bytes" | perl "$FAR/peer" "$BIN" far;;
+ cutin)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        {
+            IFS= read -r req
+            printf '%s\n' "$req"
+            head -c "$SMALL_SIZE"
+            # Keep the pipe open until the receiver has published the first blob.
+            i=0
+            while ! test -f "$BOCK_HOME"/folders/*/blobs/"$SMALL_HASH"; do
+                i=$((i+1))
+                test "$i" -lt 3000 || exit 1
+                sleep .02
+            done
+            touch "$FAR/stored"
+        } | perl "$FAR/peer" "$BIN" far | tee "$FAR/first"
+    else
+        perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
+    fi;;
+ cutout) if mkdir "$FAR/once" 2>/dev/null; then perl "$FAR/peer" "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec perl "$FAR/peer" "$BIN" far; fi;;
  pause) echo '{"bock":3}'; read -r request; touch "$FAR/paused"; cat >/dev/null;;
  slow) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; sleep 2.5; test "$(head -c 3000001 | tail -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
  disk) echo '{"bock":3}'; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
  fake) echo '{"bock":3}'; read -r request; printf '%s\n' "$REPLY"; printf '%s' "$RAW"; echo '{"end":{"code":0,"reason":"command exited"}}'; cat >/dev/null;;
- *) exec "$BIN" far;;
+ *) exec perl "$FAR/peer" "$BIN" far;;
 esac
 "##,
         );
@@ -80,7 +98,6 @@ esac
             .env("FAR", &self.far.root)
             .env("BOCK_TEST_RETRY_MS", "60")
             .env("BOCK_TEST_SILENCE_MS", "2500")
-            .env("BOCK_TEST_FREE_GB", "1000")
             .env("BOCK_TEST_LEASE_MS", "15000");
         c
     }
@@ -865,17 +882,21 @@ fn disconnect_both_ways() {
             .find(|s| digest(s.as_bytes()) < big)
             .unwrap();
         p.put("small", &small);
+        let h = digest(small.as_bytes());
 
         check(
             p.run(
                 &["--bring", "result"],
                 "echo once >> \"$HOME/count\"; cp big result",
             )
-            .env("MODE", mode),
+            .env("MODE", mode)
+            .env("SMALL_SIZE", small.len().to_string())
+            .env("SMALL_HASH", &h)
+            .env("BOCK_TEST_SILENCE_MS", "65000"),
             0,
         );
         if mode == "cutin" {
-            let h = digest(small.as_bytes());
+            assert!(p.far.root.join("stored").exists());
             assert!(
                 read(p.far.root.join("first"))
                     .lines()

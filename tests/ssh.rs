@@ -6,20 +6,36 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
+// Each connected fixture now runs two relays and a supervisor as well as
+// bock. Bound the launch burst so it doesn't consume the 1s login budgets.
+static PAIRS: AtomicUsize = AtomicUsize::new(0);
 struct Pair {
     local: Home,
     far: Home,
 }
+impl Drop for Pair {
+    fn drop(&mut self) {
+        PAIRS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 impl Pair {
     fn new() -> Self {
-        let p = Self {
-            local: Home::new(),
-            far: Home::new(),
-        };
+        let local = Home::new();
+        let far = Home::new();
+        until(|| {
+            PAIRS
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < 8).then_some(n + 1)
+                })
+                .is_ok()
+        });
+        let p = Self { local, far };
         p.far.room(10, 12);
+        ssh_peer(&p.far);
         let ssh = p.local.root.join("ssh");
         write(
             &ssh,
@@ -30,7 +46,16 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
-  ignored) export BOCK_TEST_FAR_HELPER=1; exec "$TEST_EXE" --nocapture --exact far_reaps_with_ignored_sigchld;;
+  ignored) export BOCK_TEST_FAR_HELPER=1; exec perl "$FAR/peer" "$TEST_EXE" --nocapture --exact far_reaps_with_ignored_sigchld;;
+  late)
+    # Accept the request before delaying startup. Otherwise a busy host can
+    # time out during login, before there is even a submission to resume.
+    exec perl "$FAR/peer" sh -ec '
+        echo "{\"bock\":3}"
+        IFS= read -r request
+        sleep "$DELAY"
+        { printf "%s\n" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
+    ';;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
   version) echo '{"bock":2}'; exit 0;;
@@ -49,9 +74,9 @@ case ${MODE:-} in
         echo '{"bock":3}'
         read -r request
         if test "$MODE" = blind; then
-            printf '%s\n' "$request" | "$BIN" far >/dev/null
+            printf '%s\n' "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
             i=0
-            while ! test -s "$FAR/count" && test "$i" -lt 60; do
+            while ! test -s "$FAR/count" && test "$i" -lt 3000; do
                 sleep .02
                 i=$((i+1))
             done
@@ -63,7 +88,7 @@ case ${MODE:-} in
     test "$MODE" != down || exit 255;;
   controls) echo '{"bock":3}'; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
 esac
-exec "$BIN" far
+exec perl "$FAR/peer" "$BIN" far
 "##,
         );
         private(&ssh, 0o700);
@@ -86,15 +111,18 @@ exec "$BIN" far
         self.cmd(&["run", "--on", "studio", "--", "sh", "-c", script])
     }
     fn connections(&self) -> Vec<i32> {
-        fs::read_to_string(self.far.root.join("connections"))
+        self.ids("connections")
+    }
+    fn ids(&self, name: &str) -> Vec<i32> {
+        fs::read_to_string(self.far.root.join(name))
             .unwrap_or_default()
             .lines()
             .filter_map(|n| n.parse().ok())
             .collect()
     }
-    fn ssh(&self) -> i32 {
-        until(|| !self.connections().is_empty());
-        self.connections()[0]
+    fn peer(&self) -> i32 {
+        until(|| !self.ids("peers").is_empty());
+        self.ids("peers")[0]
     }
     fn dir(&self) -> std::path::PathBuf {
         self.far
@@ -213,7 +241,7 @@ fn cut_waiting_running_and_finished() {
                 .read_exact(&mut prefix)
                 .unwrap();
         }
-        let stopped = Stopped::new(p.ssh());
+        let stopped = Stopped::new(p.peer());
         if stage == "finished" {
             p.release();
             until(|| dir.join("result.json").exists());
@@ -234,7 +262,13 @@ fn cut_waiting_running_and_finished() {
 fn cut_before_answer() {
     for mode in ["first", "blind"] {
         let p = Pair::new();
-        let o = call(p.run("echo once >> count; printf ok").env("MODE", mode), 0);
+        let o = call(
+            p.run("echo once >> count; printf ok")
+                .env("MODE", mode)
+                .env("BOCK_TEST_SILENCE_MS", "65000")
+                .env("BOCK_TEST_LEASE_MS", "65000"),
+            0,
+        );
         assert_eq!(o.stdout, b"ok");
         if mode == "blind" {
             assert!(p.far.root.join("ran-before-retry").exists());
@@ -272,6 +306,7 @@ fn retry_refusal_is_uncertain() {
     until(|| p.far.root.join("count").exists() && p.far.empty());
     assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
     says(&check(out, 76), "room.toml");
+    drop(p);
     let p = Pair::new();
     says(
         &call(p.run("exit 2").env("MODE", "first"), 2),
@@ -316,7 +351,7 @@ fn disconnect_is_not_cancel() {
         let p = Pair::new();
         let r = Running::start(&mut p.run(GATE));
         p.far.pid("ready");
-        signal(p.ssh(), sig);
+        signal(p.peer(), sig);
         until(|| p.connections().len() > 1);
         p.release();
         assert_eq!(r.end(0).stdout, b"firstlast");
@@ -404,7 +439,7 @@ fn killed_or_interrupted() {
         let p = Pair::new();
         let mut r = Running::start(&mut p.run("printf again; echo $$ > ready; exec sleep 60"));
         let pid = p.far.pid("ready");
-        let ssh = p.ssh();
+        let ssh = p.connections()[0];
         let dir = p.dir();
         if kill {
             r.child()
@@ -434,9 +469,9 @@ fn silent_peer() {
     let p = Pair::new();
     let mut r = Running::start(p.run(GATE).env("BOCK_TEST_LEASE_MS", "4500"));
     p.far.pid("ready");
-    let stopped = Stopped::new(p.ssh());
+    let stopped = Stopped::new(p.peer());
     until(|| p.connections().len() > 1 || r.child().try_wait().unwrap().is_some());
-    if !live(p.ssh()) {
+    if !live(p.peer()) {
         std::mem::forget(stopped);
     } else {
         drop(stopped)
@@ -495,7 +530,7 @@ fn restart() {
     let pid = p.far.pid("ready");
     let b = Running::start(&mut p.run("echo twice >> count"));
     p.far.find("sh");
-    let peers: Vec<_> = p.connections().into_iter().map(Stopped::new).collect();
+    let peers: Vec<_> = p.ids("peers").into_iter().map(Stopped::new).collect();
     let mut q = p.far.queue();
     for entry in q["jobs"].as_array_mut().unwrap() {
         let keeper = Stopped::new(entry["keeper"].as_i64().unwrap() as i32);
@@ -562,6 +597,64 @@ fn budget_and_resume() {
     }
 }
 #[test]
+fn teardown_stopped_peer() {
+    let p = Pair::new();
+    let mut r = Running::start(
+        Command::new("perl")
+            .arg(p.far.root.join("peer"))
+            .args([BIN, "far"])
+            .env("FAR", &p.far.root)
+            .env("BOCK_HOME", &p.far.state)
+            .stdin(Stdio::piped()),
+    );
+    let mut hello = String::new();
+    BufReader::new(r.child().stdout.as_mut().unwrap())
+        .read_line(&mut hello)
+        .unwrap();
+    assert_eq!(hello, "{\"bock\":3}\n");
+    let pid = p.peer();
+    let stopped = Stopped::new(pid);
+    drop(p);
+    until(|| !live(pid));
+    std::mem::forget(stopped);
+}
+#[test]
+fn late_far_budget() {
+    let p = Pair::new();
+    let start = Instant::now();
+    for delay in ["0.70", "0.73", "0.80", "0.95"] {
+        let o = p
+            .cmd(&[
+                "run",
+                "--on",
+                "studio",
+                "--for",
+                "1s",
+                "--",
+                "sh",
+                "-c",
+                "echo once >> count; echo $BOCK_JOB",
+            ])
+            .env("MODE", "late")
+            .env("DELAY", delay)
+            .output()
+            .unwrap();
+        let id = match o.status.code() {
+            Some(75) => number(&o),
+            Some(0) => std::str::from_utf8(&o.stdout).unwrap().trim(),
+            _ => panic!("delay {delay}: {o:?}"),
+        };
+        // The request can still be in flight when the local budget expires.
+        until(|| {
+            assert!(start.elapsed() < Duration::from_secs(9), "delay {delay}");
+            p.far.root.join("count").exists()
+        });
+        call(&mut p.cmd(&["wait", id]), 0);
+        assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+        fs::remove_file(p.far.root.join("count")).unwrap();
+    }
+}
+#[test]
 fn repeated_wait_budget() {
     let p = Pair::new();
     let mut o=call(p.cmd(&["run","--on","studio","--for","1s","--","sh","-c","echo once >> count; printf first; while ! test -f mid; do sleep .05; done; printf middle; while ! test -f go; do sleep .05; done; printf last"]).env("BOCK_TEST_LEASE_MS","1200"),75);
@@ -614,7 +707,7 @@ fn interrupt_beats_budget() {
         .env("BOCK_TEST_SILENCE_MS", "4000"),
     );
     p.far.pid("ready");
-    let stopped = Stopped::new(p.ssh());
+    let stopped = Stopped::new(p.peer());
     signal(r.0.as_ref().unwrap().id() as i32, libc::SIGINT);
     elapsed(2200);
     drop(stopped);
@@ -692,9 +785,12 @@ fn environment_in_memory() {
         2,
     );
     call(p.run("true").env("BOCK_JOB", "abcd1234"), 0);
+    // A returned result can precede the detached keeper's final queue rename.
+    until(|| p.far.queue()["jobs"].as_array().is_some_and(Vec::is_empty));
     clean(&p.far.state, "abcd1234");
     let value = "sample-314";
     call(p.cmd(&args).env("MESSAGE", value), 0);
+    until(|| p.far.queue()["jobs"].as_array().is_some_and(Vec::is_empty));
     clean(&p.local.state, value);
     clean(&p.far.state, value);
 }
@@ -777,7 +873,7 @@ fn uncertain_errors() {
     p.far.pid("ready");
     let dir = p.dir();
     let id = dir.file_name().unwrap().to_str().unwrap();
-    let stopped = Stopped::new(*p.connections().last().unwrap());
+    let stopped = Stopped::new(*p.ids("peers").last().unwrap());
     p.release();
     // Do not race the keeper's final queue rename after publishing result.json.
     until(|| p.far.queue()["jobs"].as_array().is_some_and(Vec::is_empty));
@@ -794,7 +890,7 @@ fn unreadable_result() {
     let r = Running::start(&mut p.run(GATE));
     p.far.pid("ready");
     let dir = p.dir();
-    let stopped = Stopped::new(p.ssh());
+    let stopped = Stopped::new(p.peer());
     p.release();
     until(|| dir.join("result.json").exists());
     write(&dir.join("result.json"), "bad");
