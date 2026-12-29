@@ -976,6 +976,58 @@ fn disk_error() {
     assert_eq!(read(p.far.root.join("connections")).lines().count(), 1);
 }
 #[test]
+fn review3_interrupt_return() {
+    let p = Pair::new();
+    let ssh = p.local.root.join("pause-results");
+    write(
+        &ssh,
+        r#"#!/usr/bin/perl
+$| = 1;
+$ENV{BOCK_HOME} = "$ENV{FAR}/state";
+$ENV{HOME} = $ENV{FAR};
+open my $peer, "-|", "perl", "$ENV{FAR}/peer", $ENV{BIN}, "far" or die;
+while (<$peer>) {
+    print;
+    if (/^\{"results":/) {
+        for (1..200) {
+            last if -e "$ENV{FAR}/resume";
+            select undef, undef, undef, .01;
+        }
+    }
+}
+"#,
+    );
+    private(&ssh, 0o700);
+    let job = p
+        .run(&["--bring", "out"], "printf result >out")
+        .env("BOCK_SSH", ssh)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let part = format!(".part-{}", job.id());
+    until(|| {
+        fs::read_dir(&p.local.state)
+            .unwrap()
+            .flatten()
+            .any(|d| d.path().join(&part).exists())
+    });
+    signal(job.id() as i32, libc::SIGINT);
+    write(&p.far.root.join("resume"), "");
+    let o = job.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(143), "{o:?}");
+    let id = completed(&p);
+    let msg = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        msg.contains(&format!(
+            "command exited (0); results not brought; bock wait {id}"
+        )),
+        "{msg}"
+    );
+    assert!(!p.repo.join("out").exists());
+    check(p.cmd().args(["wait", &id]), 0);
+    assert_eq!(read(p.repo.join("out")), "result");
+}
+#[test]
 fn drain_after_cancel() {
     let p = Pair::new();
     let job = p
