@@ -60,6 +60,8 @@ bock run --on any ...                                  (step 5)
 
 A command may use any of these numbers itself. The last line on stderr always says which it was.
 
+If a call can be continued, the command for it stands at the very end of that line, ready to copy: `bock: not finished (75); bock wait --for 540s 7f3a9c2e`.
+
 ## Files
 
 Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/state/bock`. The folder must be on a local disk, belong to the user and be closed to everyone else; otherwise `bock` refuses to work. The files `bock` opens in it must belong to the user and not be links.
