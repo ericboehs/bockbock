@@ -569,11 +569,16 @@ fn output_states() {
     let h = &p.far;
     let check_state = |id: &str, state: &str, output: &str| {
         let expected = json!({"version":1,"id":id,"state":state,"output":output,"cut":false});
-        let args = ["output", id, "--json"];
-        let remote = call(&mut p.cmd(&[&args[..], &["--on", "studio"]].concat()), 0);
-        for out in [h.call(&args, 0), remote] {
-            assert_eq!(out.stdout, format!("{expected}\n").as_bytes());
+        let args = ["output", "--json", "--tail", "65536", id];
+        let expected = format!("{expected}\n");
+        assert_eq!(h.call(&args, 0).stdout, expected.as_bytes());
+        for i in [1, 2, 4, 5] {
+            let (before, after) = args.split_at(i);
+            let args = [before, &["--on", "studio"], after].concat();
+            assert_eq!(call(&mut p.cmd(&args), 0).stdout, expected.as_bytes());
         }
+        call(&mut p.cmd(&["output", id, "--on"]), 2);
+        call(&mut p.cmd(&["output", "--on", "a", id, "--on", "b"]), 2);
     };
     check_state("aaaaaaaa", "gone", "");
     assert!(!h.state.join("lock").exists());
