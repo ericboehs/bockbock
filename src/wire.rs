@@ -590,6 +590,12 @@ impl Session<'_> {
                             ) {
                                 end.delivery = Some(format!("cannot bring results: {e}"));
                             }
+                        } else if end.reason == "command exited"
+                            && end.delivery.is_none()
+                            && !p::CANCEL.load(Ordering::Relaxed)
+                            && self.req.dest.as_ref().is_some_and(|d| !d.bring.is_empty())
+                        {
+                            end.delivery = Some("results are gone".into());
                         }
                         if let Some(reason) = end.delivery {
                             let msg =

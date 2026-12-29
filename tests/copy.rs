@@ -975,6 +975,26 @@ fn cancel_pending() {
     assert!(!p.work().join("ran").exists());
 }
 #[test]
+fn wait_without_results() {
+    let p = Pair::new();
+    check(&mut p.run(&["--bring", "out"], "echo x >out"), 0);
+    // The far end retained the exit code but cleanup took the results during output.
+    let o = check(
+        p.cmd()
+            .args(["wait", &completed(&p)])
+            .env("MODE", "fake")
+            .env("REPLY", r#"{"output":4}"#)
+            .env("RAW", "tail"),
+        76,
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.stdout, b"tail");
+    assert!(
+        err.contains("results are gone") && err.contains("(0)"),
+        "{err}"
+    );
+}
+#[test]
 fn damaged_results() {
     let p = Pair::new();
     check(&mut p.run(&["--bring", "out"], "echo x >out; exit 8"), 8);
