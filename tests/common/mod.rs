@@ -16,12 +16,15 @@ fn next() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-pub fn until(mut ok: impl FnMut() -> bool) {
+pub fn until(ok: impl FnMut() -> bool) {
+    until_named("condition", ok)
+}
+pub fn until_named(name: &str, mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ok() {
         assert!(
             start.elapsed() < Duration::from_secs(60),
-            "condition not met in one minute"
+            "timed out after one minute waiting for {name}"
         );
         sleep(Duration::from_millis(20));
     }

@@ -262,18 +262,24 @@ fn abandoned_transfer() {
 #[test]
 fn trash_and_parts() {
     let p = Pair::new();
+    // A keeper can start cleaning as soon as it publishes the result.
+    let parent = p.far.state.join("trash");
+    fs::create_dir(&parent).unwrap();
+    private(&parent, 0o700);
+    let trash = parent.join("old");
+    fs::create_dir(&trash).unwrap();
+    write(&trash.join("file"), "left");
+    private(&trash, 0o500);
     p.call("true");
+    until_named("removal of trash/old", || !trash.exists());
+
     let part = p.work().parent().unwrap().join("blobs/.part-1234");
     fs::File::create(&part)
         .unwrap()
         .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(90000))
         .unwrap();
-    let trash = p.far.state.join("trash/old");
-    fs::create_dir_all(&trash).unwrap();
-    write(&trash.join("file"), "left");
-    private(&trash, 0o500);
     p.call("true");
-    until(|| !part.exists() && !trash.exists());
+    until_named("removal of the old blob part", || !part.exists());
 }
 #[test]
 fn cleanup_pins() {
