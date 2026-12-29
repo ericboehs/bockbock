@@ -996,6 +996,26 @@ fn cancel_inventory() {
     assert!(!p.far.root.join("connections").exists());
 }
 #[test]
+fn failed_keeper_skips_cleaner() {
+    let p = Pair::new();
+    let cleaner = fs::File::create(p.far.state.join("cleaner")).unwrap();
+    cleaner.lock().unwrap();
+    let mut child = p
+        .run(&[], r#"echo bad > "$HOME/state/queue.json""#)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until_named("keeper error while cleaner locked", || {
+        child.try_wait().unwrap().is_some()
+    });
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(76), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("queue.json"),
+        "{out:?}"
+    );
+}
+#[test]
 fn trash_outlives_budget() {
     let h = Home::new();
     let trash = h.state.join("trash");

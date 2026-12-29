@@ -52,13 +52,13 @@ impl Task<'_> {
     }
 
     pub fn keep(mut self) -> Result<()> {
-        let result = self.run();
+        self.run()?;
         if self.plan.is_some() {
             let _ = crate::folders::clean(self.store);
         } else {
             let _ = crate::folders::empty_trash(self.store);
         }
-        result
+        Ok(())
     }
     fn run(&mut self) -> Result<()> {
         p::detach()?;
