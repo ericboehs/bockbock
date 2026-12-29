@@ -433,7 +433,7 @@ pub fn serve(
                     return Ok(Outcome::new(76, "connection too old to start a job"));
                 }
                 let week = store.room()?;
-                let room = week.current()?;
+                let room = week.at_time(store::now())?;
                 if let Some(n) = &o.thing
                     && !week.things.contains_key(n)
                 {

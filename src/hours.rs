@@ -76,14 +76,25 @@ impl Week {
     pub fn fits(&self, needs: Room) -> bool {
         self.rooms.iter().any(|r| needs.fits(*r))
     }
-    pub fn current(&self) -> Result<Room> {
+    pub fn at_time(&self, now: u64) -> Result<Room> {
         if let Some(path) = env::var_os("BOCK_TEST_MINUTE") {
             return Ok(self.at(fs::read_to_string(path)?.trim().parse()?));
         }
-        // SAFETY: localtime_r writes a full tm on success.
+        unsafe extern "C" {
+            fn tzset();
+        }
+        // SAFETY: scheduling runs single-threaded, before any sampler starts.
+        // Use the machine zone, then restore the job's environment.
+        let zone = env::var_os("TZ");
         let mut t = std::mem::MaybeUninit::uninit();
         let t = unsafe {
-            if libc::localtime_r(&(crate::store::now() as libc::time_t), t.as_mut_ptr()).is_null() {
+            env::remove_var("TZ");
+            tzset();
+            let result = libc::localtime_r(&(now as libc::time_t), t.as_mut_ptr());
+            if let Some(zone) = zone {
+                env::set_var("TZ", zone);
+            }
+            if result.is_null() {
                 return Err(std::io::Error::last_os_error().into());
             }
             t.assume_init()

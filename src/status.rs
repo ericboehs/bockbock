@@ -3,7 +3,7 @@ use crate::{
     store::{self, Outcome, Store},
 };
 use serde_json::json;
-use std::io::Write;
+use std::{io::Write, time::Duration};
 
 pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
     let _l = s.look()?;
@@ -26,15 +26,23 @@ pub enum Query {
     Resume,
 }
 const BAD: &str = "unreadable pause.json";
+type Pause = std::result::Result<Option<Duration>, &'static str>;
 impl Store {
-    pub fn paused(&self) -> std::result::Result<Option<u64>, &'static str> {
+    pub fn snapshot(
+        &self,
+        week: &crate::hours::Week,
+        now: Duration,
+    ) -> Result<(Duration, crate::queue::Room, Pause)> {
+        Ok((now, week.at_time(now.as_secs())?, self.paused(now)))
+    }
+    fn paused(&self, now: Duration) -> Pause {
         let Some(b) = store::read(&self.0.join("pause.json")).map_err(|_| BAD)? else {
             return Ok(None);
         };
-        let end = serde_json::from_slice::<u64>(&b).map_err(|_| BAD)?;
-        Ok((1..=86400)
-            .contains(&end.saturating_sub(store::now()))
-            .then_some(end))
+        let end: Duration = serde_json::from_slice(&b)
+            .or_else(|_| serde_json::from_slice(&b).map(Duration::from_secs))
+            .map_err(|_| BAD)?;
+        Ok((now < end && end - now <= Duration::from_secs(86400)).then_some(end))
     }
 }
 impl Query {
@@ -48,16 +56,17 @@ impl Query {
             }
             Self::Status(json) => return show(l, s, json, out),
             Self::Pause(d @ 1..=86400) => {
-                let end = store::now() + d;
+                let end = store::wall() + Duration::from_secs(d);
                 store::save(&path, &end)?;
                 format!(
-                    "Paused until {end}; {} still running",
+                    "Paused for {}; {} still running",
+                    crate::history::age(d),
                     l.q.running().count()
                 )
             }
             Self::Pause(_) => return Err("pause must be between 1s and 24h".into()),
             Self::Resume => {
-                let bad = s.paused().is_err();
+                let bad = s.paused(store::wall()).is_err();
                 if path.symlink_metadata().is_ok() || bad {
                     std::fs::remove_file(path)?;
                 }
@@ -73,16 +82,11 @@ impl Query {
     }
 }
 fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
-    let (q, held, room, things, pause) = {
+    let (q, held, now, room, things, pause) = {
         let locked = l;
         let week = s.room()?;
-        (
-            locked.q,
-            locked.held,
-            week.current()?,
-            week.things,
-            s.paused(),
-        )
+        let (now, room, pause) = s.snapshot(&week, store::wall())?;
+        (locked.q, locked.held, now, room, week.things, pause)
     };
     let line = q.waiting(room, &things);
     let mut totals = json!({});
@@ -104,7 +108,11 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
             used.cpu, room.cpu, used.mem_gb, room.mem_gb
         )?;
         match pause {
-            Ok(Some(end)) => writeln!(out, "Paused until {end}")?,
+            Ok(Some(end)) => writeln!(
+                out,
+                "Paused for another {}",
+                crate::history::age((end - now).as_secs_f64().ceil() as u64)
+            )?,
             Err(e) => writeln!(out, "Paused: {e}")?,
             _ => (),
         }
@@ -132,7 +140,7 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
         row.project = row.project.replace(char::is_control, " ");
         row.what = row.what.replace(char::is_control, " ");
         let mut value = json!(row);
-        let seconds = store::now().saturating_sub(j.since);
+        let seconds = now.as_secs().saturating_sub(j.since);
         let age = crate::history::age(seconds);
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
             let busy = q.busy(j, room, &things).is_some();
@@ -183,7 +191,9 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
     if json {
         let mut data = json!({"things":totals,"version":1,"has":process::capacity(),"gives":room,"used":used,"running":running,"waiting":waiting});
         match pause {
-            Ok(Some(end)) => data["paused_until"] = json!(end),
+            Ok(Some(end)) => {
+                data["paused_until"] = json!(end.as_secs() + u64::from(end.subsec_nanos() != 0))
+            }
             Err(e) => {
                 data["paused_until"] = json!(null);
                 data["pause_error"] = json!(e)

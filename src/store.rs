@@ -9,14 +9,22 @@ use std::{
         io::AsRawFd,
     },
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub fn now() -> u64 {
+    wall().as_secs()
+}
+pub fn wall() -> Duration {
+    if let Some(t) = env::var_os("BOCK_TEST_CLOCK")
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| s.trim().parse().ok())
+    {
+        return Duration::from_nanos(t);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
 }
 pub fn old(path: &Path, secs: u64) -> bool {
     path.symlink_metadata()

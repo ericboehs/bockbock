@@ -108,7 +108,7 @@ impl Task<'_> {
                         self.room = w;
                     }
                     let things = &self.room.things;
-                    let room = self.room.current()?;
+                    let (now, room, pause) = self.store.snapshot(&self.room, store::wall())?;
                     if let Some(n) = self.job.uses.keys().next()
                         && !things.contains_key(n)
                     {
@@ -117,11 +117,11 @@ impl Task<'_> {
                     if !self.room.fits(self.job.needs) {
                         return l.finish(i, Outcome::new(2, "job exceeds room"));
                     }
-                    if self.store.paused() == Ok(None)
+                    if pause == Ok(None)
                         && l.q.waiting(room, things)[0].id == self.job.id
                         && l.q.blocked(&self.job, room, things).is_none()
                     {
-                        l.q.start(i, store::now());
+                        l.q.start(i, now.as_secs());
                         self.job = l.q.jobs[i].job.clone();
                         l.save()?;
                         break;

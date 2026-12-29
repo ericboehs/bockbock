@@ -92,7 +92,7 @@ cancel ID
         ("init-room", []) => {
             let s = Store::open()?;
             let path = s.0.join("room.toml");
-            let room = s.room()?.current()?;
+            let room = s.room()?.at_time(store::now())?;
             if !path.try_exists()? {
                 writeln!(
                     std::fs::File::create_new(path)?,

@@ -145,6 +145,50 @@ fn pause_inside() {
     assert!(h.status().get("paused_until").is_none());
     assert!(!h.root.join("bad").exists());
 }
+fn at(h: &Home, nanos: u64, zone: &str, args: &[&str]) -> String {
+    let path = h.root.join("clock");
+    write(&path, &nanos.to_string());
+    let out = h
+        .cmd()
+        .env("BOCK_TEST_CLOCK", path)
+        .env("TZ", zone)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+#[test]
+fn machine_hours() {
+    let h = Home::new();
+    write(
+        &h.state.join("room.toml"),
+        "cpu=2\nmem_gb=8\n[[hours]]\nfrom='00:00'\nto='12:00'\ncpu=6",
+    );
+    let t = 1_700_000_000_000_000_000;
+    let status = |t, zone| at(&h, t, zone, &["status", "--json"]);
+    assert_eq!(status(t, "UTC0"), status(t, "EST12"));
+    assert_ne!(status(t, "UTC0"), status(t + 43_200_000_000_000, "UTC0"));
+    assert_eq!(
+        at(&h, t, "EST12", &["run", "--", "sh", "-c", "echo $TZ"]),
+        "EST12\n"
+    );
+}
+#[test]
+fn pause_snapshot() {
+    let h = Home::new();
+    let t = 1_700_000_000_999_999_999;
+    let show = |t| at(&h, t, "UTC0", &["status"]);
+    for (d, n, label) in [("1s", 1, "1s"), ("24h", 86400, "24h 0m")] {
+        let msg = at(&h, t, "UTC0", &["pause", d]);
+        assert_eq!(msg, format!("Paused for {label}; 0 still running\n"));
+        assert!(show(t).contains(&format!("Paused for another {label}")));
+        let end = t + n * 1_000_000_000;
+        assert!(show(end - 1).contains("Paused for another 1s"));
+        assert!(!show(end).contains("Paused"));
+    }
+    assert!(!show(t - 1).contains("Paused"));
+}
 #[test]
 fn pause_file() {
     let h = Home::new();
