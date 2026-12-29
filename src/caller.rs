@@ -512,7 +512,11 @@ pub fn serve(
         let pid = if let Some(task) = task {
             let child = p::fork()?;
             if child == 0 {
-                std::process::exit(if task.keep().is_ok() { 0 } else { 76 });
+                std::process::exit(if p::detach().is_ok() && task.keep().is_ok() {
+                    0
+                } else {
+                    76
+                });
             }
             Some(child)
         } else {

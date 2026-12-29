@@ -375,6 +375,46 @@ mod tests {
         fs::remove_dir_all(s.0).unwrap();
     }
     #[test]
+    fn duplicate_keeper_skips_cleanup() {
+        let s = fixture();
+        let dir = s.dir("abcd1234");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let alive = store::file(&dir.join("alive")).unwrap();
+        alive.lock().unwrap();
+        let marker = s.0.join("trash/marker");
+        File::create(&marker).unwrap();
+        let task = || crate::keeper::Task {
+            store: &s,
+            job: serde_json::from_value(serde_json::json!({
+                "id":"abcd1234","project":"shop","what":"test","cpu":1,"mem_gb":1,
+                "alone":false,"priority":"normal","since":0
+            }))
+            .unwrap(),
+            plan: Some(Plan {
+                name: "shop-12345678".into(),
+                sub: String::new(),
+                bring: vec![],
+                list: vec![],
+                mask: 0,
+            }),
+            args: vec![],
+            env: Default::default(),
+            limit: std::time::Duration::ZERO,
+            time: crate::Timing::new(),
+            mask: 0,
+            room: s.room().unwrap(),
+        };
+        let busy = task().keep();
+        drop(alive);
+        File::create(dir.join("result.json")).unwrap();
+        let done = task().keep();
+        let untouched = marker.exists();
+        fs::remove_dir_all(s.0).unwrap();
+        assert!(untouched);
+        assert!(busy.is_err() && done.is_err());
+    }
+
+    #[test]
     fn retirement_waits_for_other_cleaner() {
         let s = fixture();
         let folder = s.0.join("folders/shop-12345678");

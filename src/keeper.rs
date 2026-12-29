@@ -61,15 +61,11 @@ impl Task<'_> {
         Ok(())
     }
     fn run(&mut self) -> Result<()> {
-        p::detach()?;
         let dir = self.store.dir(&self.job.id);
         // Both supervisor processes inherit this open description. Never explicitly unlock it.
         let mut l = self.store.look()?;
         let alive = store::file(&dir.join("alive"))?;
-        match alive.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-            other => other?,
-        }
+        alive.try_lock()?;
         let mut lease = Lease {
             last: None,
             seen: clock(),
@@ -77,7 +73,7 @@ impl Task<'_> {
         {
             let q = &mut l.q;
             if self.index(q).is_ok() || store::read(&dir.join("result.json"))?.is_some() {
-                return Ok(());
+                return Err("job already claimed".into());
             }
             self.job.since = store::now();
             q.counter += 1;
