@@ -1,0 +1,315 @@
+use super::*;
+use std::{
+    fs::File,
+    time::{Duration, SystemTime},
+};
+
+fn forget(p: &Pair) -> Command {
+    let mut c = p.cmd();
+    c.args(["forget", "--on", "studio"]);
+    c
+}
+fn folders(p: &Pair) -> Vec<PathBuf> {
+    let mut v: Vec<_> = fs::read_dir(p.far.state.join("folders"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    v.sort();
+    v
+}
+fn none(o: Output) {
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("No warm folder"),
+        "{o:?}"
+    );
+}
+fn refused(p: &Pair, id: &str) {
+    let o = check(&mut forget(p), 2);
+    assert!(String::from_utf8_lossy(&o.stderr).contains(id), "{o:?}");
+}
+fn age(path: &Path) {
+    File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(1200))
+        .unwrap();
+}
+#[test]
+fn fresh_and_invalid() {
+    let p = Pair::new();
+    none(check(&mut forget(&p), 0));
+    assert!(!p.local.state.join("caller-id").exists());
+    assert!(!p.far.root.join("connections").exists());
+    check(p.cmd().arg("forget"), 2);
+    check(forget(&p).arg("--here"), 2);
+    check(forget(&p).args(["one", "two"]), 2);
+    check(forget(&p).arg("gone/../shop"), 2);
+}
+#[test]
+fn detached_cleanup_and_rebuild() {
+    let p = Pair::new();
+    let trash = p.far.state.join("trash");
+    fs::create_dir(&trash).unwrap();
+    private(&trash, 0o700);
+    let marker = trash.join("marker");
+    write(&marker, "");
+    p.put("src", "fresh");
+    p.call("touch built");
+    until(|| !marker.exists());
+    let cleaner = File::open(p.far.state.join("cleaner")).unwrap();
+    cleaner.lock().unwrap();
+    let gate = p.far.root.join("gate");
+    let block = File::create(&gate).unwrap();
+    block.lock().unwrap();
+    let mut child = forget(&p)
+        .env("BOCK_TEST_TRASH_GATE", gate)
+        .spawn()
+        .unwrap();
+    until_named("answer before cleaning", || {
+        child.try_wait().unwrap().is_some()
+    });
+    assert!(child.wait().unwrap().success());
+    assert!(folders(&p).is_empty());
+    let empty = || fs::read_dir(&trash).unwrap().next().is_none();
+    assert!(!empty());
+    drop(cleaner);
+    let probe = File::open(p.far.state.join("cleaner")).unwrap();
+    until_named("cleaner surviving caller", || {
+        probe.try_lock().map(|_| probe.unlock().unwrap()).is_err()
+    });
+    let lock = File::open(p.far.state.join("lock")).unwrap();
+    lock.try_lock().unwrap();
+    drop(lock);
+    drop(block);
+    until(empty);
+    none(check(&mut forget(&p), 0));
+    assert_eq!(p.call("test ! -e built; cat src").stdout, b"fresh");
+}
+#[test]
+fn deleted_inside_repository() {
+    let p = Pair::new();
+    p.call("touch outer");
+    let other = Home::new();
+    check(p.run(&[], "touch other").env("BOCK_HOME", &other.state), 0);
+    let keep = folders(&p);
+    assert_eq!(keep.len(), 2);
+    let alias = p.local.root.join("alias");
+    symlink(&p.repo, &alias).unwrap();
+    for path in [p.repo.join("trees/child"), alias.join("trees/child")] {
+        fs::create_dir_all(&path).unwrap();
+        git(&path, &["init", "-q"]);
+        check(p.run(&[], "touch child").current_dir(&path), 0);
+        assert_eq!(folders(&p).len(), 3);
+        fs::remove_dir_all(p.repo.join("trees")).unwrap();
+        check(p.cmd().arg("forget").arg(path).args(["--on", "studio"]), 0);
+        assert_eq!(folders(&p), keep);
+    }
+    none(check(forget(&p).arg("./missing"), 0));
+    assert_eq!(folders(&p), keep);
+}
+#[test]
+fn projects_and_links() {
+    let p = Pair::new();
+    for name in ["one", "two"] {
+        check(&mut p.run(&["--project", name], "touch built"), 0);
+    }
+    let targets = folders(&p);
+    assert_eq!(targets.len(), 2);
+    let outside = p.far.root.join("outside");
+    fs::rename(&targets[1], &outside).unwrap();
+    symlink(&outside, &targets[1]).unwrap();
+    check(&mut forget(&p), 2);
+    assert!(targets[1].is_symlink());
+    assert!(outside.join("work/built").exists());
+    assert!(targets[0].join("work/built").exists());
+    fs::remove_file(&targets[1]).unwrap();
+    fs::rename(&outside, &targets[1]).unwrap();
+    for name in ["folders", "trash"] {
+        let dir = p.far.state.join(name);
+        fs::rename(&dir, &outside).unwrap();
+        symlink(&outside, &dir).unwrap();
+        check(&mut forget(&p), 2);
+        assert!(dir.is_symlink());
+        fs::remove_file(&dir).unwrap();
+        fs::rename(&outside, &dir).unwrap();
+        assert_eq!(folders(&p), targets);
+    }
+    check(&mut forget(&p), 0);
+    assert!(folders(&p).is_empty());
+}
+#[test]
+fn results_survive() {
+    let p = Pair::new();
+    p.put(".gitignore", "out\n");
+    check(
+        &mut p.run(&["--bring", "out"], "echo result >out; exit 7"),
+        7,
+    );
+    fs::remove_file(p.repo.join("out")).unwrap();
+    check(&mut forget(&p), 0);
+    check(p.cmd().args(["wait", &completed(&p)]), 7);
+    assert_eq!(read(p.repo.join("out")), "result\n");
+}
+#[test]
+fn lost_answer() {
+    let p = Pair::new();
+    p.call("true");
+    check(forget(&p).env("MODE", "lose-refusal"), 76);
+    assert!(folders(&p).is_empty());
+    none(check(&mut forget(&p), 0));
+    p.call("touch new");
+    check(p.cmd().args(["forget", "--on", "other-host"]), 2);
+    assert!(p.work().join("new").exists());
+}
+#[test]
+fn abandoned_copy_and_corruption() {
+    let p = Pair::new();
+    p.call("touch built");
+    let target = folders(&p).pop().unwrap();
+    let id = "1234abcd";
+    let child = offer_to(
+        &p,
+        id,
+        json!([]),
+        target.file_name().unwrap().to_str().unwrap(),
+    );
+    let out = child.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("need"));
+    refused(&p, id);
+    let job = p.far.state.join("jobs").join(id);
+    for path in [job.join("plan.json"), p.far.state.join("queue.json")] {
+        let original = read(&path);
+        write(&path, "broken");
+        check(&mut forget(&p), 2);
+        assert!(target.join("work/built").exists());
+        write(&path, &original);
+    }
+    age(&job);
+    check(&mut forget(&p), 0);
+    assert!(folders(&p).is_empty());
+}
+
+fn busy(stage: &str) {
+    let p = Pair::new();
+    p.put("src", "first");
+    p.call("touch built");
+    let work = p.work();
+    check(&mut p.run(&["--project", "second"], "touch built"), 0);
+    let before = folders(&p);
+    p.put("src", "next");
+    let gate = p.far.root.join("gate");
+    let block = File::create(&gate).unwrap();
+    block.lock().unwrap();
+    let hold = "while test -d \"$HOME\" && ! test -f \"$HOME/go\"; do sleep .02; done";
+    let mut blocker = if stage == "waiting" {
+        let b = p.far.spawn(
+            "blocker",
+            &["--alone"],
+            "while test -d state && ! test -f go; do sleep .02; done",
+        );
+        until(|| p.far.find("blocker")["running"] == true);
+        Some(b)
+    } else {
+        None
+    };
+    let mut cmd = p.run(
+        &["--what", "test"],
+        &format!(
+            "{}; test -f built; cat src",
+            if stage == "running" { hold } else { ":" }
+        ),
+    );
+    cmd.env("BOCK_TEST_SILENCE_MS", "60000");
+    match stage {
+        "copy" => {
+            cmd.env("MODE", "hold-upload");
+        }
+        "admission" => {
+            cmd.env("BOCK_TEST_ADMIT_GATE", gate);
+        }
+        _ => (),
+    }
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pending = || {
+        fs::read_dir(p.far.state.join("jobs"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|d| d.join("plan.json").exists() && !d.join("result.json").exists())
+    };
+    until_named(stage, || match stage {
+        "copy" => p.far.root.join("held").exists(),
+        "admission" => pending().is_some_and(|d| d.join("admitting").exists()),
+        _ => p.far.find("test")["running"] == (stage == "running"),
+    });
+    let job = pending().unwrap();
+    if stage != "admission" {
+        age(&job);
+    }
+    refused(&p, job.file_name().unwrap().to_str().unwrap());
+    assert_eq!(folders(&p), before);
+    assert!(work.join("built").exists());
+    if stage != "running" {
+        assert_eq!(read(work.join("src")), "first");
+    }
+    drop(block);
+    write(&p.far.root.join("go"), "");
+    if let Some(ref mut b) = blocker {
+        b.end(0);
+    }
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(o.stdout, b"next");
+}
+#[test]
+fn running() {
+    busy("running");
+}
+#[test]
+fn waiting() {
+    busy("waiting");
+}
+#[test]
+fn copying() {
+    busy("copy");
+}
+#[test]
+fn before_admission() {
+    busy("admission");
+}
+#[test]
+fn concurrent() {
+    let p = Pair::new();
+    p.put("src", "same");
+    p.call("true");
+    std::thread::scope(|scope| {
+        for i in 0..20 {
+            let p = &p;
+            scope.spawn(move || {
+                let mut c = p.run(&[], &format!("cat src; echo {i}"));
+                let o = check(
+                    c.env("BOCK_TEST_SILENCE_MS", "60000")
+                        .env("BOCK_TEST_LEASE_MS", "60000"),
+                    0,
+                );
+                assert_eq!(o.stdout, format!("same{i}\n").as_bytes());
+            });
+            scope.spawn(move || {
+                let o = forget(p)
+                    .env("BOCK_TEST_SILENCE_MS", "60000")
+                    .output()
+                    .unwrap();
+                assert!(matches!(o.status.code(), Some(0 | 2)), "{o:?}");
+                if !o.status.success() {
+                    assert!(
+                        String::from_utf8_lossy(&o.stderr).contains("in use"),
+                        "{o:?}"
+                    );
+                }
+            });
+        }
+    });
+}

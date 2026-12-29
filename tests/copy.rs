@@ -1,4 +1,6 @@
 mod common;
+#[path = "copy/forget.rs"]
+mod forget;
 use common::*;
 use serde_json::{Value, json};
 use std::{
@@ -62,6 +64,16 @@ for arg do test "$arg" != other-host || exit 255; done
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
  count) tee "$FAR/bytes" | perl "$FAR/peer" "$BIN" far;;
+ hold-upload)
+    perl "$FAR/peer" "$BIN" far | {
+        IFS= read -r hello
+        printf '%s\n' "$hello"
+        IFS= read -r need
+        touch "$FAR/held"
+        while test -d "$FAR" && ! test -f "$FAR/go"; do sleep .02; done
+        printf '%s\n' "$need"
+        cat
+    };;
  lose-refusal)
     if mkdir "$FAR/once" 2>/dev/null; then
         perl "$FAR/peer" "$BIN" far | {
@@ -139,6 +151,9 @@ esac
     }
 }
 fn offer(p: &Pair, id: &str, list: Value) -> std::process::Child {
+    offer_to(p, id, list, "shop-01234567")
+}
+fn offer_to(p: &Pair, id: &str, list: Value, name: &str) -> std::process::Child {
     let mut child = p
         .far
         .cmd()
@@ -148,7 +163,7 @@ fn offer(p: &Pair, id: &str, list: Value) -> std::process::Child {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["touch","ran"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"plan":{"name":"shop-01234567","mask":18,"sub":"","bring":[],"list":list}}});
+    let request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["touch","ran"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"plan":{"name":name,"mask":18,"sub":"","bring":[],"list":list}}});
     writeln!(child.stdin.as_mut().unwrap(), "{{\"bock\":6}}\n{request}").unwrap();
     child
 }
