@@ -396,7 +396,12 @@ impl Locked<'_> {
         } else {
             "never started, safe to run again"
         };
-        self.finish(i, Outcome::new(76, reason))
+        self.finish(i, Outcome::new(76, reason)).inspect_err(|_| {
+            let e = &self.q.jobs[i];
+            if !e.running {
+                self.q.dead_waiters.insert(e.job.id.clone());
+            }
+        })
     }
     pub fn save(&mut self) -> Result<()> {
         self.q.version = if self.q.jobs.iter().any(|e| !e.job.uses.is_empty()) {

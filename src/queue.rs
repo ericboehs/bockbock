@@ -70,6 +70,8 @@ pub struct Queue {
     pub counter: u64,
     pub turns: BTreeMap<String, u64>,
     pub jobs: Vec<Entry>,
+    #[serde(skip)]
+    pub dead_waiters: std::collections::BTreeSet<String>,
 }
 
 pub type Things = BTreeMap<String, u64>;
@@ -108,6 +110,7 @@ impl Queue {
             counter: 0,
             turns: BTreeMap::new(),
             jobs: vec![],
+            dead_waiters: Default::default(),
         }
     }
 
@@ -125,6 +128,9 @@ impl Queue {
     }
 
     pub fn busy(&self, j: &Job, things: &Things) -> Option<String> {
+        if self.dead_waiters.contains(&j.id) {
+            return Some("keeper lost, cannot save result".into());
+        }
         if let Some(name) = j.uses.keys().next() {
             let count = things.get(name).copied().unwrap_or(0);
             let used = self
