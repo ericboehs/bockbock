@@ -43,6 +43,8 @@ pub struct Job {
     pub since: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -220,6 +222,7 @@ mod tests {
                 alone: false,
                 since: 0,
                 warm: None,
+                label: None,
                 uses: Default::default(),
             },
             arrival: q.counter,

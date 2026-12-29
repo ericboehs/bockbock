@@ -54,6 +54,35 @@ pub fn root() -> Result<PathBuf> {
         .ok_or("outside git; use --no-copy")?
         .to_owned())
 }
+fn suffix(id: &[u8], root: &Path) -> Result<String> {
+    let key = [id, root.as_os_str().as_encoded_bytes()].concat();
+    Ok(files::hash(&mut key.as_slice(), std::io::sink())?.0[..8].into())
+}
+#[test]
+fn forget_identity() {
+    let id = br#""0123456789abcdef0123456789abcdef""#;
+    assert_eq!(suffix(id, Path::new("/shop")).unwrap(), "81404cd8");
+}
+pub fn identity(path: Option<&str>) -> Result<Option<String>> {
+    let root = if let Some(path) = path {
+        let absolute = std::env::current_dir()?.join(path);
+        let mut prefix = absolute.as_path();
+        while let Err(e) = prefix.symlink_metadata() {
+            if e.kind() != std::io::ErrorKind::NotFound || prefix.file_name().is_none() {
+                return Err(e.into());
+            }
+            prefix = prefix.parent().unwrap();
+        }
+        let mut root = prefix.canonicalize()?;
+        root.extend(absolute.strip_prefix(prefix)?.components());
+        root
+    } else {
+        root()?
+    };
+    store::read(&Store::open()?.0.join("caller-id"))?
+        .map(|id| suffix(&id, &root))
+        .transpose()
+}
 fn valid(n: &str) -> bool {
     n.rsplit_once('-').is_some_and(|(p, id)| {
         !n.bytes().any(|b| b.is_ascii_uppercase())
@@ -110,12 +139,7 @@ impl Plan {
         if prefix.is_empty() {
             prefix.push('_')
         }
-        let key = [id.as_slice(), root.as_os_str().as_encoded_bytes()].concat();
-        let name = format!(
-            "{}-{}",
-            prefix.to_ascii_lowercase(),
-            &files::hash(&mut key.as_slice(), std::io::sink())?.0[..8]
-        );
+        let name = format!("{}-{}", prefix.to_ascii_lowercase(), suffix(&id, &root)?);
         let plan = Self {
             name,
             sub: sub.into(),
@@ -264,6 +288,11 @@ pub fn gate(key: &str) -> Result<()> {
     }
     Ok(())
 }
+pub fn sweep(s: &Store) -> Result<()> {
+    let cleaner = store::file(&s.0.join("cleaner"))?;
+    cleaner.lock()?;
+    empty_trash(s)
+}
 pub fn empty_trash(s: &Store) -> Result<()> {
     gate("BOCK_TEST_TRASH_GATE")?;
     let trash = s.0.join("trash");
@@ -275,9 +304,66 @@ pub fn empty_trash(s: &Store) -> Result<()> {
     }
     Ok(())
 }
-fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<Option<PathBuf>> {
-    let _lock = s.lock()?;
-    let mut active = HashMap::<String, HashSet<String>>::new();
+pub fn forget(s: &Store, key: &str) -> Result<usize> {
+    if !store::valid(key) {
+        return Err("invalid folder suffix".into());
+    }
+    let lock = s.look()?;
+    let base = s.0.join("folders");
+    let trash = s.0.join("trash");
+    directory(&base)?;
+    directory(&trash)?;
+    let mut targets = Vec::new();
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if valid(&name) && name.ends_with(key) {
+            store::directory(&entry.path())?;
+            targets.push((entry.path(), trash.join(files::random()?)));
+        }
+    }
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    for e in &lock.q.jobs {
+        if e.job.warm.as_ref().is_some_and(|n| n.ends_with(key))
+            && store::read(&s.dir(&e.job.id).join("result.json"))?.is_none()
+        {
+            return Err(format!("warm folder in use by {}", e.job.id).into());
+        }
+    }
+    unfinished(s, true, |id, dir, plan| {
+        if plan.name.ends_with(key) {
+            let busy = format!("warm folder in use by {id}");
+            for pin in ["alive", "copying"] {
+                if let Some(f) = store::open(&dir.join(pin), false)?
+                    && f.try_lock().is_err()
+                {
+                    return Err(busy.into());
+                }
+            }
+            if !store::old(dir, 900) || lock.q.jobs.iter().any(|e| e.job.id == id) {
+                return Err(busy.into());
+            }
+        }
+        Ok(())
+    })?;
+    for (i, (src, dest)) in targets.iter().enumerate() {
+        if let Err(e) = fs::rename(src, dest) {
+            for (from, to) in &targets[..i] {
+                let _ = fs::rename(to, from);
+            }
+            return Err(e.into());
+        }
+    }
+    Ok(targets.len())
+}
+fn unfinished(
+    s: &Store,
+    strict: bool,
+    mut visit: impl FnMut(&str, &Path, Plan) -> Result<()>,
+) -> Result<()> {
     for e in fs::read_dir(s.0.join("jobs"))? {
         let e = e?;
         let p = e.path();
@@ -289,12 +375,26 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
         }
         if let Some(data) = store::read(&p.join("plan.json"))? {
             let plan: Plan = serde_json::from_slice(&data)?;
-            active
-                .entry(plan.name)
-                .or_default()
-                .extend(hashes(plan.list))
+            if strict && !valid(&plan.name) {
+                return Err("bad plan name".into());
+            }
+            visit(&e.file_name().to_string_lossy(), &p, plan)?;
+        } else if strict && store::open(&p.join("copying"), false)?.is_some() {
+            return Err("missing copy plan".into());
         }
     }
+    Ok(())
+}
+fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<Option<PathBuf>> {
+    let _lock = s.lock()?;
+    let mut active = HashMap::<String, HashSet<String>>::new();
+    unfinished(s, false, |_, _, plan| {
+        active
+            .entry(plan.name)
+            .or_default()
+            .extend(hashes(plan.list));
+        Ok(())
+    })?;
     let mut idle = vec![];
     for e in fs::read_dir(base)? {
         let e = e?;

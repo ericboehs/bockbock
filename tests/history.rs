@@ -51,11 +51,112 @@ fn history_summary() {
         String::from_utf8(out.stdout).unwrap(),
         "shop     unit tests    3 runs, 1 failed, 1 stopped   waits 3s, at most 2m 10s       runs 1m 30s   asked 6 cpu 10 GB   used 3.4 cpu 4.1 GB\ntools    unit tests    1 runs, 0 failed              waits 2h 10m, at most 2h 10m   runs 1m 0s    asked 1 cpu 2 GB    used - cpu - GB\n"
     );
-    let expected = json!({"version":1,"jobs":[{"project":"shop ","what":"unit tests","runs":3,"failed":1,"stopped":1,"waited_s":3,"waited_max_s":130,"ran_s":90,"cpu":6,"mem_gb":10,"used_cpu":3.4,"used_mem_gb":4.1},{"project":"tools","what":"unit tests","runs":1,"failed":0,"stopped":0,"waited_s":7800,"waited_max_s":7800,"ran_s":60,"cpu":1,"mem_gb":2}]});
+    let expected = json!({"version":1,"recent":[],"jobs":[{"project":"shop ","what":"unit tests","runs":3,"failed":1,"stopped":1,"waited_s":3,"waited_max_s":130,"ran_s":90,"cpu":6,"mem_gb":10,"used_cpu":3.4,"used_mem_gb":4.1},{"project":"tools","what":"unit tests","runs":1,"failed":0,"stopped":0,"waited_s":7800,"waited_max_s":7800,"ran_s":60,"cpu":1,"mem_gb":2}]});
     assert_eq!(
         h.call(&["history", "--json"], 0).stdout,
         format!("{expected}\n").as_bytes()
     );
+}
+#[test]
+fn recent_outcomes() {
+    let h = Home::new();
+    assert_eq!(history(&h), json!({"version":1,"jobs":[],"recent":[]}));
+    let now = now();
+    let mut data = String::new();
+    let mut expected = vec![];
+    for (i, (code, reason, outcome, ago)) in [
+        (0, "command exited", "passed", 2),
+        (76, "command exited", "failed", 1),
+        (143, "command exited", "failed", 1),
+        (143, "cancelled", "stopped", 4),
+        (76, "never started", "lost", 5),
+        (127, "can't start program", "failed", 6),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("{i:08x}");
+        let ran = if i >= 4 { 0 } else { i + 1 };
+        let mut line = json!({"job":{"project":"shop\t","what":"unit\ntests","since":now-20,"id":id,"cpu":2,"mem_gb":3,"warm":"hidden"},"result":{"code":code,"reason":reason},"waited":2,"ran":ran,"end":now-ago,"other":42});
+        let mut row = json!({"id":id,"project":"shop ","what":"unit tests","end":now-ago,"ran_s":ran,"outcome":outcome});
+        if i == 0 {
+            line["job"]["label"] = json!("a\u{7f}b");
+            row["label"] = json!("a b");
+        } else if i == 1 {
+            line["job"]["label"] = json!({"bad":true});
+        }
+        data.push_str(&format!("{line}\n"));
+        expected.push(row);
+        if i == 0 {
+            for end in [now + 86400, now - 15 * 86400] {
+                line["end"] = json!(end);
+                data.push_str(&format!("{line}\n"));
+            }
+            line.as_object_mut().unwrap().remove("end");
+            data.push_str(&format!("{line}\n"));
+            line["end"] = json!(now);
+            for bad in [json!(123), json!("zzzzzzzz")] {
+                line["job"]["id"] = bad;
+                data.push_str(&format!("{line}\n"));
+            }
+            line["job"].as_object_mut().unwrap().remove("id");
+            data.push_str(&format!("{line}\n"));
+        }
+    }
+    write(&h.state.join("history.jsonl"), &data);
+    expected[..3].reverse();
+    assert_eq!(
+        history(&h),
+        json!({"version":1,"recent":expected,"jobs":[{"project":"shop ","what":"unit tests","runs":10,"failed":2,"stopped":3,"cpu":2,"mem_gb":3,"waited_s":2,"waited_max_s":2,"ran_s":1}]})
+    );
+}
+fn history(h: &Home) -> Value {
+    serde_json::from_slice(&h.call(&["history", "--json"], 0).stdout).unwrap()
+}
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+#[test]
+fn recent_limit() {
+    let h = Home::new();
+    let now = now();
+    let mut data = String::new();
+    let mut expected = vec![];
+    for i in 0..60 {
+        let id = format!("{i:08x}");
+        let end = now - i;
+        let job = json!({"id":id,"project":"shop","what":"build","since":end,"cpu":1,"mem_gb":2});
+        let line = json!({"job":job,"result":{"code":0,"reason":"command exited"},"end":end,"waited":0,"ran":0});
+        data.push_str(&format!("{line}\n"));
+        expected.push(
+            json!({"id":id,"project":"shop","what":"build","end":end,"ran_s":0,"outcome":"passed"}),
+        );
+    }
+    write(&h.state.join("history.jsonl"), &data);
+    let out = history(&h);
+    assert_eq!(out["recent"], json!(expected[..50]));
+    assert_eq!(out["jobs"][0]["runs"], 60);
+}
+#[test]
+fn recent_real() {
+    let h = Home::new();
+    h.call(&["run", "--label", "run-mark", "--", "true"], 0);
+    h.call(&["run", "--", "false"], 1);
+    let mut a = h.spawn("cancelled", &[], "exec sleep 60");
+    let job = h.find("cancelled");
+    h.call(&["cancel", job["id"].as_str().unwrap()], 0);
+    a.end(143);
+    h.call(&["run", "--limit", "1s", "--", "sleep", "60"], 143);
+    let out = history(&h);
+    let rows = out["recent"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3]["label"], "run-mark");
+    for (row, want) in rows.iter().zip(["stopped", "stopped", "failed", "passed"]) {
+        assert_eq!(row["outcome"], want);
+    }
 }
 #[test]
 fn history_long_names() {

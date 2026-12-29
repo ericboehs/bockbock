@@ -3,6 +3,51 @@ use common::*;
 use std::{fs, os::unix::fs::symlink, process::Stdio};
 
 #[test]
+fn labels() {
+    let max = "é🦀".repeat(64);
+    for (var, option, want) in [
+        ("from-env", None, Some("from-env")),
+        ("", None, None),
+        ("bad\n", Some("from-option"), Some("from-option")),
+        ("ignored", Some(""), None),
+        ("", Some(max.as_str()), Some(max.as_str())),
+    ] {
+        let h = Home::new();
+        let mut cmd = h.cmd();
+        cmd.env("BOCK_LABEL", var).arg("run");
+        if let Some(s) = option {
+            cmd.args(["--label", s]);
+        }
+        let out = cmd
+            .args(["--", BIN, "run", "--label", "inner\n", "--", "true"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let line: serde_json::Value =
+            serde_json::from_slice(&fs::read(h.state.join("history.jsonl")).unwrap()).unwrap();
+        let path = h
+            .state
+            .join("jobs")
+            .join(line["job"]["id"].as_str().unwrap());
+        let request: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("request.json")).unwrap()).unwrap();
+        for job in [&line["job"], &request] {
+            assert_eq!(job.get("label"), want.map(serde_json::Value::from).as_ref());
+        }
+        if let Some(s) = want {
+            for bytes in [out.stdout, out.stderr, h.call(&["history"], 0).stdout] {
+                assert!(!String::from_utf8_lossy(&bytes).contains(s));
+            }
+        }
+    }
+    let h = Home::new();
+    for bad in ["a\u{85}", &format!("{max}é")] {
+        h.call(&["run", "--label", bad, "--", "touch", "bad"], 2);
+        assert!(!h.root.join("bad").exists());
+    }
+}
+
+#[test]
 fn exits_and_output() {
     let h = Home::new();
     for (cmd, code) in [

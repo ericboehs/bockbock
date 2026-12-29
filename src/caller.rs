@@ -35,6 +35,8 @@ pub struct Options {
     env: BTreeMap<String, String>,
     project: Option<String>,
     what: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
     cpu: Option<u64>,
     mem: Option<u64>,
     #[serde(rename = "use")]
@@ -43,6 +45,20 @@ pub struct Options {
     alone: bool,
     limit: Duration,
     args: Vec<String>,
+}
+
+impl Options {
+    fn check_label(&mut self) -> Result<()> {
+        if let Some(s) = &self.label {
+            if s.contains(char::is_control) || s.chars().count() > 128 {
+                return Err("label must be at most 128 characters without controls".into());
+            }
+            if s.is_empty() {
+                self.label = None;
+            }
+        }
+        Ok(())
+    }
 }
 
 mod named;
@@ -80,6 +96,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
                 );
             }
             Long("project") => o.project = Some(parser.value()?.string()?),
+            Long("label") => o.label = Some(parser.value()?.string()?),
             Long("what") => o.what = Some(parser.value()?.string()?),
             Long("cpu") => o.cpu = Some(parser.value()?.parse()?),
             Long("mem") => o.mem = Some(parser.value()?.parse()?),
@@ -96,6 +113,12 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
         named::apply(&mut o, name, here)?;
     } else if o.args.first().is_none_or(String::is_empty) {
         return Err("expected -- PROGRAM".into());
+    }
+    if o.label.is_none() {
+        o.label = env::var_os("BOCK_LABEL").map(|s| s.string()).transpose()?;
+    }
+    if o.on.is_some() {
+        o.check_label()?;
     }
     if o.limit.is_zero() {
         o.limit = Duration::from_secs(3600);
@@ -334,14 +357,11 @@ fn invoke(
             let warning = format!("cannot save call {id}: {e}; wait may show output again");
             let _ = writeln!(io::stderr(), "bock: {warning}");
         }
-        if end.reason == "not finished"
-            || end.reason.starts_with("lost connection")
-            || end.reason.starts_with("disconnected")
+        // A cancelled results transfer suggests a plain wait, without a budget.
+        if end.code != 143
+            && let (Some(d), Some(args)) = (budget, &mut end.wait)
         {
-            let flag = budget
-                .map(|d| format!("--for {}s ", d.as_secs()))
-                .unwrap_or_default();
-            end.reason.push_str(&format!("; bock wait {flag}{id}"));
+            *args = format!("--for {}s {id}", d.as_secs());
         }
     }
     Ok(end)
@@ -381,7 +401,7 @@ pub fn serve(
         let exists = dir.try_exists()?;
         can_refuse &= !exists;
         let done = exists && store::read(&dir.join("result.json"))?.is_some();
-        if let Some(o) = r.run.take() {
+        if let Some(mut o) = r.run.take() {
             if o.args.first().is_none_or(String::is_empty)
                 || o.env.iter().any(|(k, v)| {
                     k.is_empty()
@@ -417,10 +437,14 @@ pub fn serve(
                 return Ok(Outcome::failed(&o.args[0], err));
             }
 
+            o.check_label()?;
             let mut request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
             if let Some(n) = &o.thing {
                 request["use"] = n.clone().into();
+            }
+            if let Some(label) = &o.label {
+                request["label"] = label.clone().into();
             }
             if let Some(token) = &r.token {
                 request["token"] = token.clone().into();
@@ -464,6 +488,7 @@ pub fn serve(
                     priority: o.priority,
                     alone: o.alone,
                     since: 0, // Set by the keeper at admission.
+                    label: o.label,
                     warm: o.plan.as_ref().map(|p| p.name.clone()),
                 };
                 if !exists {
@@ -484,6 +509,8 @@ pub fn serve(
                     drop(l);
                     link.upload(plan, &cache)?;
                     l = store.look()?;
+                    // A retried upload can reuse every file, leaving an old directory time.
+                    fs::File::open(&dir)?.set_modified(SystemTime::now())?;
                     if started.is_some_and(|t| wire::expired(t, store::now())) {
                         return Err("connection too old".into());
                     }
@@ -618,7 +645,7 @@ fn follow(
             && (result.is_none() || !link.empty())
         {
             lease.set_modified(SystemTime::now())?;
-            return Ok(Outcome::new(75, "not finished"));
+            return Ok(Outcome::retry(75, "not finished", &r.id));
         }
         if clock() >= next {
             next = clock() + time.beat();

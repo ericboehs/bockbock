@@ -72,7 +72,7 @@ case ${MODE:-} in
     # Accept the request before delaying startup. Otherwise a busy host can
     # time out during login, before there is even a submission to resume.
     exec perl "$FAR/peer" sh -ec '
-        echo "{\"bock\":5}"
+        echo "{\"bock\":6}"
         read -r hello; IFS= read -r request
         sleep "$DELAY"
         { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
@@ -88,7 +88,7 @@ case ${MODE:-} in
         exit
     fi;;
   long|unconfirmed)
-    echo '{"bock":5}'
+    echo '{"bock":6}'
     read -r hello; read -r request
     echo "$request" >> "$FAR/requests"
     read -r beat
@@ -104,11 +104,11 @@ case ${MODE:-} in
     exit;;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
-  version) echo '{"bock":4}'; exit 0;;
+  version) echo '{"bock":5}'; exit 0;;
   fail) echo 'no route' >&2; exit 255;;
   pending)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":5}'
+        echo '{"bock":6}'
         read -r hello; read -r request
         printf '%s\n' "$request" > "$FAR/request"
         touch "$FAR/sent"
@@ -117,7 +117,7 @@ case ${MODE:-} in
     fi;;
   first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":5}'
+        echo '{"bock":6}'
         read -r hello; read -r request
         if test "$MODE" = blind; then
             printf '%s\n' "$hello" "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
@@ -132,7 +132,7 @@ case ${MODE:-} in
         exit 0
     fi
     test "$MODE" != down || exit 255;;
-  controls) echo '{"bock":5}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
+  controls) echo '{"bock":6}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
 esac
 exec perl "$FAR/peer" "$BIN" far
 "##,
@@ -354,11 +354,23 @@ fn cut_before_answer() {
         let o = call(
             p.run("echo once >> count; printf ok")
                 .env("MODE", mode)
+                .env("BOCK_LABEL", "retry-mark")
                 .env("BOCK_TEST_SILENCE_MS", "65000")
                 .env("BOCK_TEST_LEASE_MS", "65000"),
             0,
         );
         assert_eq!(o.stdout, b"ok");
+        let line: Value =
+            serde_json::from_slice(&fs::read(p.far.state.join("history.jsonl")).unwrap()).unwrap();
+        let path = p
+            .far
+            .state
+            .join("jobs")
+            .join(line["job"]["id"].as_str().unwrap());
+        let req: Value =
+            serde_json::from_slice(&fs::read(path.join("request.json")).unwrap()).unwrap();
+        assert_eq!(req["label"], "retry-mark");
+        assert_eq!(line["job"]["label"], "retry-mark");
         if mode == "blind" {
             assert!(p.far.root.join("ran-before-retry").exists());
         }
@@ -496,7 +508,7 @@ fn far_request(p: &Pair) -> Running {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":5}\n");
+    assert_eq!(hello, "{\"bock\":6}\n");
     r.child()
         .stdin
         .as_mut()
@@ -520,6 +532,21 @@ fn answer(mut r: Running, code: i32) {
     r.end(0);
     let end: Value = serde_json::from_str(data.lines().last().unwrap()).unwrap();
     assert_eq!(end["end"]["code"], code, "{data}");
+}
+#[test]
+fn label_validation() {
+    let p = Pair::new();
+    for label in ["bad\n".to_owned(), "é".repeat(129)] {
+        call(p.run("touch bad").env("BOCK_LABEL", &label), 2);
+        assert!(p.connections().is_empty());
+        let mut r = far_request(&p);
+        let request = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","label":label,"args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
+        writeln!(r.child().stdin.as_mut().unwrap(), "{request}").unwrap();
+        let reply: Value = serde_json::from_slice(&r.end(0).stdout).unwrap();
+        assert_eq!(reply["refused"]["code"], 2, "{reply}");
+        assert!(!p.far.state.join("jobs/abcd1234").exists());
+    }
+    assert!(!p.far.root.join("bad").exists());
 }
 #[test]
 fn things_replay_identity() {
@@ -662,11 +689,11 @@ fn things_wire_mismatch() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":5}\n");
+    assert_eq!(hello, "{\"bock\":6}\n");
     let payload = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
     writeln!(
         r.child().stdin.as_mut().unwrap(),
-        "{{\"bock\":4}}\n{payload}"
+        "{{\"bock\":5}}\n{payload}"
     )
     .unwrap();
     says(&r.end(2), message);
@@ -896,7 +923,7 @@ fn teardown_stopped_peer() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":5}\n");
+    assert_eq!(hello, "{\"bock\":6}\n");
     let pid = p.peer();
     let stopped = Stopped::new(pid);
     drop(p);
@@ -946,7 +973,16 @@ fn repeated_wait_budget() {
     let id = number(&o).to_owned();
     elapsed(1600);
     write(&p.far.root.join("mid"), "");
-    let w = call(&mut p.cmd(&["wait", "--for", "1s", &id]), 75);
+    let log = std::str::from_utf8(&o.stderr).unwrap();
+    let line = log.lines().last().unwrap();
+    assert_eq!(
+        line,
+        format!("bock: not finished (75); bock wait --for 1s {id}")
+    );
+    let (_, command) = line.split_once("; ").unwrap();
+    let mut words = command.split_whitespace();
+    assert_eq!(words.next(), Some("bock"));
+    let w = call(&mut p.cmd(&words.collect::<Vec<_>>()), 75);
     assert_eq!(number(&w), id);
     o.stdout.extend(w.stdout);
     elapsed(1600);

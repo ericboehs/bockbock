@@ -95,7 +95,11 @@ fn things_order_status_and_version() {
     assert_eq!(h.queue()["version"], 1);
     let a = hold(&h, "a", 1);
     assert_eq!(h.queue()["version"], 2);
-    let mut b = h.spawn("b", USE, "echo b >> order");
+    let mut b = h.spawn(
+        "b",
+        &[USE, &["--label", "session-b"]].concat(),
+        "echo b >> order",
+    );
     h.find("b");
     let mut c = h.spawn("c", USE, "echo c >> order");
     h.find("c");
@@ -133,6 +137,7 @@ fn things_order_status_and_version() {
         let mut expected = json!({"id":entry["id"],"since":entry["since"],"what":name,"project":entry["project"],"priority":"normal","cpu":1,"mem_gb":1,"alone":false,"uses":{"simulator":1}});
         if name == "b" {
             expected["uses"]["simulator"] = json!(null);
+            expected["label"] = json!("session-b");
             expected["place"] = json!(1);
             expected["why"] = json!(why);
         }
@@ -140,6 +145,7 @@ fn things_order_status_and_version() {
     }
     let out = h.call(&["status"], 0);
     let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!text.contains("session-b"));
     assert!(text.contains(why) && text.contains("simulator #1"));
     release(&h, "a", a);
     b.end(0);
