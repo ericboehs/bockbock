@@ -260,20 +260,27 @@ impl Link {
     }
 }
 
+const MISMATCH: &str = "the two computers have different versions of bock";
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(3))?;
+    link.send(Frame::Bock(4))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
     }
-    let mut req: Request = loop {
-        link.read(tick)?;
-        if let Some(line) = link.line(LARGE)? {
-            break serde_json::from_slice(&line).map_err(|_| "invalid request")?;
+    let mut receive = || -> Result<Vec<u8>> {
+        loop {
+            if let Some(line) = link.line(LARGE)? {
+                return Ok(line);
+            }
+            link.read(tick)?;
         }
     };
+    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(4))) {
+        return Err(MISMATCH.into());
+    }
+    let mut req: Request = serde_json::from_slice(&receive()?).map_err(|_| "invalid request")?;
     let query = req.status.is_some() || req.cancel;
     let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
@@ -448,11 +455,14 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(3)) => link.send(&self.req)?,
+                        Ok(Frame::Bock(4)) => {
+                            link.send(Frame::Bock(4))?;
+                            link.send(&self.req)?;
+                        }
                         Ok(_) => {
                             return Ok(Outcome::new(
                                 if self.sent.is_some() { 76 } else { 2 },
-                                &format!("unsupported protocol; run bock add {host}"),
+                                &format!("{MISMATCH}; run bock add {host}"),
                             ));
                         }
                         Err(_) => {

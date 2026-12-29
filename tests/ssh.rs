@@ -51,10 +51,10 @@ case ${MODE:-} in
     # Accept the request before delaying startup. Otherwise a busy host can
     # time out during login, before there is even a submission to resume.
     exec perl "$FAR/peer" sh -ec '
-        echo "{\"bock\":3}"
-        IFS= read -r request
+        echo "{\"bock\":4}"
+        read -r hello; IFS= read -r request
         sleep "$DELAY"
-        { printf "%s\n" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
+        { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
     ';;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
@@ -62,8 +62,8 @@ case ${MODE:-} in
   fail) echo 'no route' >&2; exit 255;;
   pending)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":3}'
-        read -r request
+        echo '{"bock":4}'
+        read -r hello; read -r request
         printf '%s\n' "$request" > "$FAR/request"
         touch "$FAR/sent"
         while ! test -f "$FAR/go"; do sleep .05; done
@@ -71,10 +71,10 @@ case ${MODE:-} in
     fi;;
   first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":3}'
-        read -r request
+        echo '{"bock":4}'
+        read -r hello; read -r request
         if test "$MODE" = blind; then
-            printf '%s\n' "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
+            printf '%s\n' "$hello" "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
             i=0
             while ! test -s "$FAR/count" && test "$i" -lt 3000; do
                 sleep .02
@@ -86,7 +86,7 @@ case ${MODE:-} in
         exit 0
     fi
     test "$MODE" != down || exit 255;;
-  controls) echo '{"bock":3}'; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
+  controls) echo '{"bock":4}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
 esac
 exec perl "$FAR/peer" "$BIN" far
 "##,
@@ -369,7 +369,13 @@ fn far_request(p: &Pair) -> Running {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":3}\n");
+    assert_eq!(hello, "{\"bock\":4}\n");
+    r.child()
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(hello.as_bytes())
+        .unwrap();
     r
 }
 fn submit(r: &mut Running, id: &str, cmd: &str) {
@@ -611,7 +617,7 @@ fn teardown_stopped_peer() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":3}\n");
+    assert_eq!(hello, "{\"bock\":4}\n");
     let pid = p.peer();
     let stopped = Stopped::new(pid);
     drop(p);
