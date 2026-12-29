@@ -15,7 +15,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::AsFd, unix::process::CommandExt},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::Ordering,
     thread::sleep,
     time::{Duration, SystemTime},
@@ -37,25 +37,26 @@ pub struct Options {
     what: Option<String>,
     cpu: Option<u64>,
     mem: Option<u64>,
+    #[serde(rename = "use")]
+    thing: Option<String>,
     priority: Priority,
     alone: bool,
     limit: Duration,
     args: Vec<String>,
 }
 
+mod named;
 pub fn parse(mut rest: Vec<String>) -> Result<Options> {
-    let sep = rest
-        .iter()
-        .position(|s| s == "--")
-        .ok_or("expected -- PROGRAM")?;
-    let args = rest.split_off(sep + 1);
-    if args.is_empty() || args[0].is_empty() {
-        return Err("missing program".into());
-    }
-    rest.pop();
+    let mut name = None;
+    let args = if let Some(sep) = rest.iter().position(|s| s == "--") {
+        let args = rest.split_off(sep + 1);
+        rest.pop();
+        args
+    } else {
+        vec![]
+    };
     let mut o = Options {
         parent: env::var("BOCK_JOB").ok().filter(|id| store::valid(id)),
-        limit: Duration::from_secs(3600),
         args,
         ..Default::default()
     };
@@ -63,6 +64,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     let mut parser = lexopt::Parser::from_args(rest);
     while let Some(arg) = parser.next()? {
         match arg {
+            Value(v) if name.is_none() => name = Some(v.string()?),
             Long("here") if o.on.is_none() => here = true,
             Long("on") if !here && o.on.is_none() => o.on = Some(parser.value()?.string()?),
             Long("no-copy") => o.no_copy = true,
@@ -81,6 +83,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("what") => o.what = Some(parser.value()?.string()?),
             Long("cpu") => o.cpu = Some(parser.value()?.parse()?),
             Long("mem") => o.mem = Some(parser.value()?.parse()?),
+            Long("use") if o.thing.is_none() => o.thing = Some(parser.value()?.string()?),
             Long("alone") => o.alone = true,
             Long("now") if o.priority == Priority::Normal => o.priority = Priority::Now,
             Long("night") if o.priority == Priority::Normal => o.priority = Priority::Night,
@@ -88,6 +91,17 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("for") => o.budget = Some(duration(&parser.value()?.string()?)?),
             _ => return Err(arg.unexpected().into()),
         }
+    }
+    if let Some(name) = name {
+        named::apply(&mut o, name, here)?;
+    } else if o.args.first().is_none_or(String::is_empty) {
+        return Err("expected -- PROGRAM".into());
+    }
+    if o.limit.is_zero() {
+        o.limit = Duration::from_secs(3600);
+    }
+    if o.thing.as_deref().is_some_and(|n| !thing(n)) {
+        return Err("invalid thing name".into());
     }
     if o.cpu == Some(0) || o.mem == Some(0) {
         return Err("needs and limit must be positive".into());
@@ -371,7 +385,14 @@ pub fn serve(
             }
             let cwd = env::current_dir()?;
             cwd.to_str().ok_or("working directory is not UTF-8")?;
-            if l.q.running().any(|j| Some(&j.id) == o.parent.as_ref()) {
+            let parent = l.q.running().find(|j| Some(&j.id) == o.parent.as_ref());
+            if let Some(parent) = parent {
+                if let Some(n) = &o.thing
+                    && !parent.uses.contains_key(n)
+                {
+                    return Err(format!("outer job does not use {n}").into());
+                }
+                let mut command = parent.command(&o.args);
                 if link.far() {
                     return Err("would wait for itself; use bock run without --on".into());
                 }
@@ -379,11 +400,7 @@ pub fn serve(
                 store::mask(mask);
                 let saved = io::stderr().as_fd().try_clone_to_owned()?;
                 let stderr = io::stdout().as_fd().try_clone_to_owned()?;
-                let err = Command::new(&o.args[0])
-                    .args(&o.args[1..])
-                    .stdin(Stdio::null())
-                    .stderr(stderr)
-                    .exec();
+                let err = command.stdin(Stdio::null()).stderr(stderr).exec();
                 // SAFETY: restore the saved diagnostic descriptor after failed exec.
                 unsafe {
                     libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&saved), 2);
@@ -393,6 +410,9 @@ pub fn serve(
 
             let mut request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
+            if let Some(n) = &o.thing {
+                request["use"] = n.clone().into();
+            }
             if let Some(token) = &r.token {
                 request["token"] = token.clone().into();
             }
@@ -412,7 +432,12 @@ pub fn serve(
                 if started.is_some_and(|t| wire::expired(t, store::now())) {
                     return Ok(Outcome::new(76, "connection too old to start a job"));
                 }
-                let room = store.room()?;
+                let (room, things) = store.room()?;
+                if let Some(n) = &o.thing
+                    && !things.contains_key(n)
+                {
+                    return Err(format!("unknown thing {n}").into());
+                }
                 let needs = Room {
                     cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
                     mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
@@ -420,14 +445,15 @@ pub fn serve(
                 if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
                     return Err("job exceeds room".into());
                 }
-                let mut job = Job {
+                let job = Job {
+                    uses: o.thing.into_iter().map(|n| (n, None)).collect(),
                     id: id.clone(),
                     project: o.project.ok_or("missing project")?,
                     what: o.what.ok_or("missing what")?,
                     needs,
                     priority: o.priority,
                     alone: o.alone,
-                    since: store::now(),
+                    since: 0, // Set by the keeper at admission.
                     warm: o.plan.as_ref().map(|p| p.name.clone()),
                 };
                 if !exists {
@@ -448,7 +474,6 @@ pub fn serve(
                     drop(l);
                     link.upload(plan, &cache)?;
                     l = store.look()?;
-                    job.since = store::now();
                     if started.is_some_and(|t| wire::expired(t, store::now())) {
                         return Err("connection too old".into());
                     }
@@ -465,7 +490,7 @@ pub fn serve(
                         limit: o.limit,
                         time: Timing::new(),
                         mask,
-                        room,
+                        room: (room, things),
                     });
                 }
             }
@@ -487,7 +512,11 @@ pub fn serve(
         let pid = if let Some(task) = task {
             let child = p::fork()?;
             if child == 0 {
-                std::process::exit(if task.keep().is_ok() { 0 } else { 76 });
+                std::process::exit(if p::detach().is_ok() && task.keep().is_ok() {
+                    0
+                } else {
+                    76
+                });
             }
             Some(child)
         } else {
@@ -521,6 +550,28 @@ fn follow(
     let mut result = None;
     let mut buf = [0; 16384];
     loop {
+        if link.far() {
+            loop {
+                match link.receive() {
+                    Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
+                    Ok(Some(Frame::Cancel(true))) if result.is_none() => {
+                        let _lock = store.lock();
+                        store::file(&dir.join("cancel"))?;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Frame::Cancel(true))) => (),
+                    // A dead peer may still hold the output pipe open. Don't flush into it.
+                    _ => std::process::exit(0),
+                }
+            }
+        } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
+            if result.is_none() {
+                let _lock = store.lock();
+                store::file(&dir.join("cancel"))?;
+            }
+            cancelled = true;
+            link.clear();
+        }
         if let Some(child) = pid
             && p::wait(child, false)?.is_some()
         {
@@ -549,23 +600,6 @@ fn follow(
                     Err(e) => return Err(e.into()),
                 }
             }
-        }
-        if link.far() {
-            match link.receive() {
-                Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
-                Ok(Some(Frame::Cancel(true))) if result.is_none() => {
-                    store::file(&dir.join("cancel"))?;
-                }
-                Ok(None | Some(Frame::Cancel(true))) => (),
-                // A dead peer may still hold the output pipe open. Don't flush into it.
-                _ => std::process::exit(0),
-            }
-        } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
-            if result.is_none() {
-                store::file(&dir.join("cancel"))?;
-            }
-            cancelled = true;
-            link.clear();
         }
         if !cancelled
             && deadline.is_some_and(|t| clock() >= t)
@@ -599,6 +633,42 @@ fn follow(
         }
         link.deliver(r, time.tick())?;
     }
+}
+#[test]
+fn cancel_before_failed_look() {
+    use std::os::unix::fs::DirBuilderExt;
+    let store = Store(
+        env::temp_dir().join(crate::files::random().unwrap()),
+        String::new(),
+    );
+    let mut r = Request {
+        id: "abcd1234".into(),
+        ..Request::default()
+    };
+    let dir = store.dir(&r.id);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    fs::write(store.0.join("queue.json"), "bad queue").unwrap();
+    let mut link = Link::stdio(false).unwrap();
+    p::CANCEL.store(true, Ordering::Relaxed);
+    let outcome = follow(&store, &mut r, None, &mut link, None);
+    p::CANCEL.store(false, Ordering::Relaxed);
+    assert!(outcome.is_err());
+    fs::remove_file(dir.join("cancel")).unwrap();
+    let (input, mut peer) = io::pipe().unwrap();
+    let mut remote = Link::new(
+        Some(input.as_fd().try_clone_to_owned().unwrap().into()),
+        fs::File::create(store.0.join("reply")).unwrap(),
+    );
+    peer.write_all(b"{\"heartbeat\":true}\n{\"cancel\":true}\n")
+        .unwrap();
+    assert!(follow(&store, &mut r, None, &mut remote, None).is_err());
+    let marked = dir.join("cancel").is_file();
+    fs::remove_dir_all(store.0).unwrap();
+    assert!(marked);
 }
 impl Link {
     pub fn deliver(&mut self, r: &mut Request, tick: Duration) -> Result<()> {

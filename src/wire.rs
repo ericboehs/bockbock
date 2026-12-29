@@ -33,6 +33,7 @@ pub enum Frame {
     Status(Vec<String>),
     Need(BTreeMap<String, u64>),
     Results(files::List),
+    Refused(Outcome),
     End(Outcome),
 }
 const LARGE: usize = files::MAX + 4 * 1024 * 1024;
@@ -56,7 +57,7 @@ impl Link {
         let output = io::stdout().as_fd().try_clone_to_owned()?;
         Ok(Self::new(input, output.into()))
     }
-    fn new(input: Option<File>, output: File) -> Self {
+    pub fn new(input: Option<File>, output: File) -> Self {
         Self {
             input,
             output,
@@ -260,20 +261,27 @@ impl Link {
     }
 }
 
+const MISMATCH: &str = "the two computers have different versions of bock";
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(3))?;
+    link.send(Frame::Bock(4))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
     }
-    let mut req: Request = loop {
-        link.read(tick)?;
-        if let Some(line) = link.line(LARGE)? {
-            break serde_json::from_slice(&line).map_err(|_| "invalid request")?;
+    let mut receive = || -> Result<Vec<u8>> {
+        loop {
+            if let Some(line) = link.line(LARGE)? {
+                return Ok(line);
+            }
+            link.read(tick)?;
         }
     };
+    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(4))) {
+        return Err(MISMATCH.into());
+    }
+    let mut req: Request = serde_json::from_slice(&receive()?).map_err(|_| "invalid request")?;
     let query = req.status.is_some() || req.cancel;
     let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
@@ -324,7 +332,11 @@ pub fn far(mask: u32) -> Result<()> {
         Ok(end)
     })()
     .unwrap_or_else(|e| Outcome::new(error, &e.to_string()));
-    link.send(Frame::End(end))?;
+    link.send(if !query && !req.followed && end.code == 2 {
+        Frame::Refused(end)
+    } else {
+        Frame::End(end)
+    })?;
     while !link.empty() {
         link.flush(tick)?;
     }
@@ -448,11 +460,14 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(3)) => link.send(&self.req)?,
+                        Ok(Frame::Bock(4)) => {
+                            link.send(Frame::Bock(4))?;
+                            link.send(&self.req)?;
+                        }
                         Ok(_) => {
                             return Ok(Outcome::new(
                                 if self.sent.is_some() { 76 } else { 2 },
-                                &format!("unsupported protocol; run bock add {host}"),
+                                &format!("{MISMATCH}; run bock add {host}"),
                             ));
                         }
                         Err(_) => {
@@ -507,22 +522,34 @@ impl Session<'_> {
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
                         raw = n
                     }
-                    Frame::End(end) if retry && end.code == 2 && end.reason != "command exited" => {
+                    Frame::Refused(end) if retry && !self.copying => {
                         return Ok(Outcome::new(
                             76,
                             &format!("earlier request may still run; {}", end.reason),
                         ));
                     }
+                    Frame::Refused(end) => return Ok(end),
                     Frame::End(mut end) => {
-                        if !p::CANCEL.load(Ordering::Relaxed)
-                            && let Some(list) = results
-                            && let Err(e) = files::install(
+                        if let Some(list) = results {
+                            if p::CANCEL.load(Ordering::Relaxed) {
+                                if self.req.write_error.is_some() && end.reason == "command exited"
+                                {
+                                    return Ok(end); // invoke reports the output error.
+                                }
+                                let mut msg =
+                                    format!("{} ({}); results not brought", end.reason, end.code);
+                                if !list.is_empty() && end.delivery.is_none() {
+                                    msg.push_str(&format!("; bock wait {}", self.req.id));
+                                }
+                                return Ok(Outcome::new(143, &msg));
+                            }
+                            if let Err(e) = files::install(
                                 self.req.dest.as_ref().unwrap(),
                                 &list,
                                 &self.req.scratch.as_ref().unwrap().path,
-                            )
-                        {
-                            end.delivery = Some(format!("cannot bring results: {e}"));
+                            ) {
+                                end.delivery = Some(format!("cannot bring results: {e}"));
+                            }
                         }
                         if let Some(reason) = end.delivery {
                             let msg =

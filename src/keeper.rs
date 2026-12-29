@@ -9,7 +9,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     net::Shutdown,
     os::unix::{net::UnixStream, process::CommandExt},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::Ordering,
     thread::sleep,
     time::{Duration, SystemTime},
@@ -24,7 +24,7 @@ pub struct Task<'a> {
     pub limit: Duration,
     pub time: Timing,
     pub mask: u32,
-    pub room: Room,
+    pub room: (Room, Things),
 }
 
 struct Lease {
@@ -51,25 +51,21 @@ impl Task<'_> {
         Ok((clock() - lease.seen >= ttl).then_some("caller gone"))
     }
 
-    pub fn keep(&self) -> Result<()> {
-        let result = self.run();
+    pub fn keep(mut self) -> Result<()> {
+        self.run()?;
         if self.plan.is_some() {
             let _ = crate::folders::clean(self.store);
         } else {
             let _ = crate::folders::empty_trash(self.store);
         }
-        result
+        Ok(())
     }
-    fn run(&self) -> Result<()> {
-        p::detach()?;
+    fn run(&mut self) -> Result<()> {
         let dir = self.store.dir(&self.job.id);
         // Both supervisor processes inherit this open description. Never explicitly unlock it.
         let mut l = self.store.look()?;
         let alive = store::file(&dir.join("alive"))?;
-        match alive.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-            other => other?,
-        }
+        alive.try_lock()?;
         let mut lease = Lease {
             last: None,
             seen: clock(),
@@ -77,8 +73,9 @@ impl Task<'_> {
         {
             let q = &mut l.q;
             if self.index(q).is_ok() || store::read(&dir.join("result.json"))?.is_some() {
-                return Ok(());
+                return Err("job already claimed".into());
             }
+            self.job.since = store::now();
             q.counter += 1;
             q.jobs.push(Entry {
                 job: self.job.clone(),
@@ -93,7 +90,7 @@ impl Task<'_> {
             l.save()?;
             drop(l);
         }
-        let mut room = self.room;
+        let (mut room, mut things) = self.room.clone();
         let mut last = clock();
         let mut cancelled = None;
         loop {
@@ -107,13 +104,20 @@ impl Task<'_> {
                     if let Some(reason) = cancelled {
                         return l.finish(i, Outcome::new(143, reason));
                     }
-                    room = self.store.room().unwrap_or(room);
+                    (room, things) = self.store.room().unwrap_or((room, things));
+                    if let Some(n) = self.job.uses.keys().next()
+                        && !things.contains_key(n)
+                    {
+                        return l.finish(i, Outcome::new(2, &format!("unknown thing {n}")));
+                    }
                     if !self.job.needs.fits(room) {
                         return l.finish(i, Outcome::new(2, "job exceeds room"));
                     }
-                    if l.q.waiting()[0].id == self.job.id && l.q.blocked(&self.job, room).is_none()
+                    if l.q.waiting(&things)[0].id == self.job.id
+                        && l.q.blocked(&self.job, room, &things).is_none()
                     {
                         l.q.start(i, store::now());
+                        self.job = l.q.jobs[i].job.clone();
                         l.save()?;
                         break;
                     }
@@ -173,6 +177,10 @@ impl Task<'_> {
             let mut byte = [0];
             match control.read(&mut byte) {
                 Ok(0) => break,
+                Ok(_) if !released && byte[0] == 0 => {
+                    result = Some(Outcome::new(143, "cancelled"));
+                    break;
+                }
                 Ok(_) if !released => released = true,
                 Ok(_) => {
                     let mut errno = [0; 4];
@@ -249,9 +257,10 @@ impl Task<'_> {
             l.q.jobs[i].guard = Some(p::identify(group, group)?);
             l.q.jobs[i].command = Some(p::identify(child, group)?);
             l.save()?;
-        }
-        if !release(&mut control, &mut go)? {
-            return Ok(());
+            let cancel = self.store.dir(&self.job.id).join("cancel");
+            if !release_unless_cancelled(&cancel, &mut control, &mut go)? {
+                return Ok(());
+            }
         }
         loop {
             if let Some(code) = p::wait(child, false)? {
@@ -270,8 +279,8 @@ impl Task<'_> {
 
     fn exec(&self, out: File) -> std::io::Error {
         store::mask(self.mask);
-        Command::new(&self.args[0])
-            .args(&self.args[1..])
+        self.job
+            .command(&self.args)
             .envs(&self.env)
             .env("BOCK_JOB", &self.job.id)
             .env("BOCK_CPU", self.job.needs.cpu.to_string())
@@ -288,6 +297,32 @@ fn retry(k: ErrorKind) -> bool {
         k,
         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
     )
+}
+fn release_unless_cancelled(
+    cancel: &std::path::Path,
+    control: &mut UnixStream,
+    gate: &mut UnixStream,
+) -> Result<bool> {
+    if cancel.try_exists()? {
+        control.write_all(&[0])?;
+        return Ok(false);
+    }
+    release(control, gate)
+}
+#[test]
+fn cancel_before_release_keeps_gate_closed() {
+    let marker = std::env::temp_dir().join(crate::files::random().unwrap());
+    File::create_new(&marker).unwrap();
+    let (mut keeper, mut control) = UnixStream::pair().unwrap();
+    let (mut go, mut gate) = UnixStream::pair().unwrap();
+    let released = release_unless_cancelled(&marker, &mut control, &mut go).unwrap();
+    std::fs::remove_file(marker).unwrap();
+    drop((go, control));
+    assert!(!released);
+    assert_eq!(gate.read(&mut [0]).unwrap(), 0);
+    let mut b = [1];
+    keeper.read_exact(&mut b).unwrap();
+    assert_eq!(b, [0]);
 }
 fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<bool> {
     control.set_nonblocking(true)?;

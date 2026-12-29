@@ -150,10 +150,7 @@ impl Plan {
         }
         files::check(&self.list, None)?;
         for (i, b) in self.bring.iter().enumerate() {
-            let lower = b.to_lowercase();
-            let overlaps = |p: &str| {
-                files::below(&lower, &p.to_lowercase()) || files::below(&p.to_lowercase(), &lower)
-            };
+            let overlaps = |p: &str| files::overlaps(b, p);
             if !files::valid(b)
                 || self.bring[..i].iter().any(|p| overlaps(p))
                 || self.list.iter().any(|(p, _)| overlaps(p))
@@ -238,12 +235,24 @@ fn hashes(list: List) -> HashSet<String> {
 }
 
 pub fn clean(s: &Store) -> Result<()> {
+    clean_with(s, || {}, || {})
+}
+fn clean_with(s: &Store, on_contention: impl FnOnce(), on_locked: impl FnOnce()) -> Result<()> {
+    let cleaner = store::file(&s.0.join("cleaner"))?;
+    match cleaner.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => {
+            on_contention();
+            cleaner.lock()?;
+        }
+        other => other?,
+    }
     let cfg = s.config()?;
     let base = s.0.join("folders");
     directory(&base)?;
     let trash = s.0.join("trash");
     directory(&trash)?;
     empty_trash(s)?;
+    on_locked();
     while let Some(p) = retire(s, &base, &trash, &cfg)? {
         files::remove(&File::open(&trash)?, p.file_name().unwrap())?;
     }
@@ -302,6 +311,9 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
             idle.push((e.metadata()?.modified()?, p.clone()))
         }
         let blobs = p.join("blobs");
+        if matches!(blobs.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
         store::directory(&blobs)?;
         for b in fs::read_dir(blobs)? {
             let b = b?;
@@ -335,4 +347,113 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
         return Ok(Some(dest));
     }
     Ok(None)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn fixture() -> Store {
+        let s = Store(
+            std::env::temp_dir().join(files::random().unwrap()),
+            String::new(),
+        );
+        for name in ["", "jobs", "folders", "trash", "folders/shop-12345678"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(s.0.join(name))
+                .unwrap();
+        }
+        store::save(&s.0.join("queue.json"), &crate::queue::Queue::empty()).unwrap();
+        fs::write(s.0.join("room.toml"), "keep_days = 0").unwrap();
+        s
+    }
+    #[test]
+    fn retires_folder_without_blobs() {
+        let s = fixture();
+        clean(&s).unwrap();
+        assert!(!s.0.join("folders/shop-12345678").exists());
+        fs::remove_dir_all(s.0).unwrap();
+    }
+    #[test]
+    fn duplicate_keeper_skips_cleanup() {
+        let s = fixture();
+        let dir = s.dir("abcd1234");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let alive = store::file(&dir.join("alive")).unwrap();
+        alive.lock().unwrap();
+        let marker = s.0.join("trash/marker");
+        File::create(&marker).unwrap();
+        let task = || crate::keeper::Task {
+            store: &s,
+            job: serde_json::from_value(serde_json::json!({
+                "id":"abcd1234","project":"shop","what":"test","cpu":1,"mem_gb":1,
+                "alone":false,"priority":"normal","since":0
+            }))
+            .unwrap(),
+            plan: Some(Plan {
+                name: "shop-12345678".into(),
+                sub: String::new(),
+                bring: vec![],
+                list: vec![],
+                mask: 0,
+            }),
+            args: vec![],
+            env: Default::default(),
+            limit: std::time::Duration::ZERO,
+            time: crate::Timing::new(),
+            mask: 0,
+            room: s.room().unwrap(),
+        };
+        let busy = task().keep();
+        drop(alive);
+        File::create(dir.join("result.json")).unwrap();
+        let done = task().keep();
+        let untouched = marker.exists();
+        fs::remove_dir_all(s.0).unwrap();
+        assert!(untouched);
+        assert!(busy.is_err() && done.is_err());
+    }
+
+    #[test]
+    fn retirement_waits_for_other_cleaner() {
+        let s = fixture();
+        let folder = s.0.join("folders/shop-12345678");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(folder.join("blobs"))
+            .unwrap();
+        let lock = store::file(&s.0.join("cleaner")).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let store = &s;
+            let timeout = std::time::Duration::from_secs(60);
+            scope.spawn(move || {
+                clean_with(
+                    store,
+                    || tx.send(()).unwrap(),
+                    || {
+                        tx.send(()).unwrap();
+                        paused.recv_timeout(timeout).unwrap();
+                    },
+                )
+                .unwrap()
+            });
+            let contention = rx.recv_timeout(timeout);
+            drop(lock);
+            contention.unwrap();
+            rx.recv_timeout(timeout).unwrap();
+            let probe = store::file(&s.0.join("cleaner")).unwrap();
+            assert!(matches!(
+                probe.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            assert!(folder.exists());
+            resume.send(()).unwrap();
+        });
+        assert!(!folder.exists());
+        fs::remove_dir_all(s.0).unwrap();
+    }
 }

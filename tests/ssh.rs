@@ -46,15 +46,20 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+  follow)
+    if ! mkdir "$FAR/once" 2>/dev/null; then
+        perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
+        exit
+    fi;;
   ignored) export BOCK_TEST_FAR_HELPER=1; exec perl "$FAR/peer" "$TEST_EXE" --nocapture --exact far_reaps_with_ignored_sigchld;;
   late)
     # Accept the request before delaying startup. Otherwise a busy host can
     # time out during login, before there is even a submission to resume.
     exec perl "$FAR/peer" sh -ec '
-        echo "{\"bock\":3}"
-        IFS= read -r request
+        echo "{\"bock\":4}"
+        read -r hello; IFS= read -r request
         sleep "$DELAY"
-        { printf "%s\n" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
+        { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
     ';;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
@@ -62,8 +67,8 @@ case ${MODE:-} in
   fail) echo 'no route' >&2; exit 255;;
   pending)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":3}'
-        read -r request
+        echo '{"bock":4}'
+        read -r hello; read -r request
         printf '%s\n' "$request" > "$FAR/request"
         touch "$FAR/sent"
         while ! test -f "$FAR/go"; do sleep .05; done
@@ -71,10 +76,10 @@ case ${MODE:-} in
     fi;;
   first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":3}'
-        read -r request
+        echo '{"bock":4}'
+        read -r hello; read -r request
         if test "$MODE" = blind; then
-            printf '%s\n' "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
+            printf '%s\n' "$hello" "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
             i=0
             while ! test -s "$FAR/count" && test "$i" -lt 3000; do
                 sleep .02
@@ -86,7 +91,7 @@ case ${MODE:-} in
         exit 0
     fi
     test "$MODE" != down || exit 255;;
-  controls) echo '{"bock":3}'; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
+  controls) echo '{"bock":4}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
 esac
 exec perl "$FAR/peer" "$BIN" far
 "##,
@@ -129,6 +134,13 @@ exec perl "$FAR/peer" "$BIN" far
             .state
             .join("jobs")
             .join(self.far.find("sh")["id"].as_str().unwrap())
+    }
+    fn reattached(&self) {
+        // Only follow sends heartbeats. A new ssh pid or greeting isn't enough.
+        until_named("retry heartbeat", || {
+            fs::read_to_string(self.far.root.join("retry"))
+                .is_ok_and(|s| s.lines().any(|line| line == r#"{"heartbeat":true}"#))
+        });
     }
     fn release(&self) {
         write(&self.far.root.join("go"), "")
@@ -222,6 +234,10 @@ fn stream_and_codes() {
 fn cut_waiting_running_and_finished() {
     for stage in ["waiting", "running", "finished"] {
         let p = Pair::new();
+        write(
+            &p.far.state.join("room.toml"),
+            "cpu=10\nmem_gb=12\n[things]\nsimulator=1",
+        );
         let mut blocker = (stage == "waiting").then(|| {
             p.far
                 .spawn("blocker", &["--alone"], "echo $$ > held; exec sleep 60")
@@ -229,7 +245,20 @@ fn cut_waiting_running_and_finished() {
         if blocker.is_some() {
             p.far.pid("held");
         }
-        let mut run = Running::start(&mut p.run(&format!("echo once >> count; {GATE}")));
+        let mut run = Running::start(
+            p.cmd(&[
+                "run",
+                "--on",
+                "studio",
+                "--use",
+                "simulator",
+                "--",
+                "sh",
+                "-c",
+                &format!("echo $BOCK_SIMULATOR >> count; {GATE}"),
+            ])
+            .env("MODE", "follow"),
+        );
         let dir = p.dir();
         let mut prefix = vec![];
         if stage != "waiting" {
@@ -247,6 +276,10 @@ fn cut_waiting_running_and_finished() {
             until(|| dir.join("result.json").exists());
         }
         stopped.kill();
+        if stage != "finished" {
+            p.reattached();
+            assert_eq!(p.far.find("sh")["running"], stage == "running");
+        }
         if let Some(ref mut b) = blocker {
             signal(b.child.id() as i32, libc::SIGTERM);
             b.end(143);
@@ -255,7 +288,7 @@ fn cut_waiting_running_and_finished() {
         prefix.extend(run.end(0).stdout);
         assert!(p.connections().len() >= 2);
         assert_eq!(prefix, b"firstlast");
-        assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
+        assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
     }
 }
 #[test]
@@ -276,6 +309,44 @@ fn cut_before_answer() {
         assert_eq!(p.connections().len(), 2);
         assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
     }
+}
+#[test]
+fn retry_gets_waiting_job_error() {
+    let p = Pair::new();
+    write(
+        &p.far.state.join("room.toml"),
+        "cpu=10\nmem_gb=12\n[things]\nsimulator=1",
+    );
+    let mut blocker = p
+        .far
+        .spawn("blocker", &["--alone"], "echo $$ > held; exec sleep 60");
+    p.far.pid("held");
+    let run = Running::start(
+        p.cmd(&[
+            "run",
+            "--on",
+            "studio",
+            "--use",
+            "simulator",
+            "--",
+            "sh",
+            "-c",
+            "touch bad",
+        ])
+        .env("MODE", "follow"),
+    );
+    let dir = p.dir();
+    let waiting = p.far.find("sh");
+    assert!(waiting["since"].as_u64().unwrap() > 0);
+    assert_eq!(waiting["since"], waiting["queued"]);
+    Stopped::new(p.peer()).kill();
+    p.reattached();
+    p.far.room(10, 12);
+    says(&run.end(2), "unknown thing simulator");
+    assert!(dir.join("result.json").exists());
+    assert!(!p.far.root.join("bad").exists());
+    signal(blocker.child.id() as i32, libc::SIGTERM);
+    blocker.end(143);
 }
 #[test]
 fn retry_refusal_is_uncertain() {
@@ -369,7 +440,13 @@ fn far_request(p: &Pair) -> Running {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":3}\n");
+    assert_eq!(hello, "{\"bock\":4}\n");
+    r.child()
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(hello.as_bytes())
+        .unwrap();
     r
 }
 fn submit(r: &mut Running, id: &str, cmd: &str) {
@@ -387,6 +464,48 @@ fn answer(mut r: Running, code: i32) {
     r.end(0);
     let end: Value = serde_json::from_str(data.lines().last().unwrap()).unwrap();
     assert_eq!(end["end"]["code"], code, "{data}");
+}
+#[test]
+fn things_replay_identity() {
+    let p = Pair::new();
+    write(
+        &p.far.state.join("room.toml"),
+        "cpu=10\nmem_gb=12\n[things]\nsimulator=1\nphone=1",
+    );
+    for (name, code) in [("simulator", 0), ("simulator", 0), ("phone", 76)] {
+        let mut r = far_request(&p);
+        let request = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","args":["sh","-c","echo $BOCK_SIMULATOR >> count"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{},"use":name}});
+        writeln!(r.child().stdin.as_mut().unwrap(), "{request}").unwrap();
+        answer(r, code);
+    }
+    assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
+}
+#[test]
+fn things_wire_mismatch() {
+    let p = Pair::new();
+    let message = "different versions of bock";
+    says(&call(p.run("touch bad").env("MODE", "version"), 2), message);
+    let mut r = Running::start(
+        p.far
+            .cmd()
+            .env("HOME", &p.far.root)
+            .arg("far")
+            .stdin(Stdio::piped()),
+    );
+    let mut hello = String::new();
+    BufReader::new(r.child().stdout.as_mut().unwrap())
+        .read_line(&mut hello)
+        .unwrap();
+    assert_eq!(hello, "{\"bock\":4}\n");
+    let payload = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
+    writeln!(
+        r.child().stdin.as_mut().unwrap(),
+        "{{\"bock\":3}}\n{payload}"
+    )
+    .unwrap();
+    says(&r.end(2), message);
+    assert!(!p.far.root.join("bad").exists());
+    assert!(!p.far.state.join("jobs/abcd1234").exists());
 }
 #[test]
 fn concurrent_replay() {
@@ -611,7 +730,7 @@ fn teardown_stopped_peer() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":3}\n");
+    assert_eq!(hello, "{\"bock\":4}\n");
     let pid = p.peer();
     let stopped = Stopped::new(pid);
     drop(p);

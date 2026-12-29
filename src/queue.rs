@@ -31,6 +31,8 @@ pub enum Priority {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub uses: BTreeMap<String, Option<u64>>,
     pub id: String,
     pub project: String,
     pub what: String,
@@ -68,8 +70,39 @@ pub struct Queue {
     pub counter: u64,
     pub turns: BTreeMap<String, u64>,
     pub jobs: Vec<Entry>,
+    #[serde(skip)]
+    pub dead_waiters: std::collections::BTreeSet<String>,
 }
 
+pub type Things = BTreeMap<String, u64>;
+pub fn thing(n: &str) -> bool {
+    n.len() <= 30
+        && n.starts_with(|c: char| c.is_ascii_lowercase())
+        && n.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        && !matches!(n, "job" | "cpu" | "mem_gb" | "home" | "ssh")
+        && !n.starts_with("test_")
+}
+impl Job {
+    pub fn command(&self, args: &[String]) -> std::process::Command {
+        let mut c = std::process::Command::new(&args[0]);
+        c.args(&args[1..]);
+        for (k, _) in std::env::vars_os() {
+            if let Some(n) = k.to_str().and_then(|k| k.strip_prefix("BOCK_"))
+                && thing(&n.to_ascii_lowercase())
+            {
+                c.env_remove(k);
+            }
+        }
+        for (n, number) in &self.uses {
+            c.env(
+                format!("BOCK_{}", n.to_ascii_uppercase()),
+                number.unwrap().to_string(),
+            );
+        }
+        c
+    }
+}
 impl Queue {
     pub fn empty() -> Self {
         Self {
@@ -77,10 +110,16 @@ impl Queue {
             counter: 0,
             turns: BTreeMap::new(),
             jobs: vec![],
+            dead_waiters: Default::default(),
         }
     }
 
     pub fn start(&mut self, index: usize, now: u64) {
+        if let Some(name) = self.jobs[index].job.uses.keys().next().cloned() {
+            let number =
+                (1..).find(|n| !self.running().any(|j| j.uses.get(&name) == Some(&Some(*n))));
+            self.jobs[index].job.uses.insert(name, number);
+        }
         let entry = &mut self.jobs[index];
         entry.running = true;
         entry.job.since = now;
@@ -88,15 +127,29 @@ impl Queue {
         self.turns.insert(entry.job.project.clone(), self.counter);
     }
 
-    pub fn busy(&self, j: &Job) -> bool {
-        j.warm.is_some() && self.running().any(|r| r.warm == j.warm)
+    pub fn busy(&self, j: &Job, things: &Things) -> Option<String> {
+        if self.dead_waiters.contains(&j.id) {
+            return Some("keeper lost, cannot save result".into());
+        }
+        if let Some(name) = j.uses.keys().next() {
+            let count = things.get(name).copied().unwrap_or(0);
+            let used = self
+                .running()
+                .filter(|r| r.uses.get(name).is_some_and(|n| *n <= Some(count)))
+                .count() as u64;
+            if used >= count {
+                return Some(format!("needs a {name}, {used} of {count} are in use"));
+            }
+        }
+        (j.warm.is_some() && self.running().any(|r| r.warm == j.warm))
+            .then(|| "warm folder in use".into())
     }
 
-    pub fn waiting(&self) -> Vec<&Job> {
+    pub fn waiting(&self, things: &Things) -> Vec<&Job> {
         let mut line: Vec<_> = self.jobs.iter().filter(|e| !e.running).collect();
         line.sort_by_key(|e| {
             (
-                self.busy(&e.job),
+                self.busy(&e.job, things).is_some(),
                 e.job.priority,
                 self.turns.get(&e.job.project),
                 e.arrival,
@@ -116,9 +169,9 @@ impl Queue {
         })
     }
 
-    pub fn blocked(&self, first: &Job, room: Room) -> Option<String> {
-        if self.busy(first) {
-            return Some("warm folder in use".into());
+    pub fn blocked(&self, first: &Job, room: Room, things: &Things) -> Option<String> {
+        if let Some(reason) = self.busy(first, things) {
+            return Some(reason);
         }
         if first.alone && self.running().next().is_some() {
             return Some("runs alone, waits until nothing runs".into());
@@ -153,6 +206,7 @@ mod tests {
                 alone: false,
                 since: 0,
                 warm: None,
+                uses: Default::default(),
             },
             arrival: q.counter,
             queued: 0,
@@ -171,16 +225,26 @@ mod tests {
         q.start(0, 0);
         let mut room = Room { cpu: 4, mem_gb: 1 };
         assert_eq!(
-            q.blocked(q.waiting()[0], room).unwrap(),
+            q.blocked(q.waiting(&Things::new())[0], room, &Things::new())
+                .unwrap(),
             "needs 1 GB, 0 are free"
         );
         room.mem_gb = 2;
-        assert!(q.blocked(q.waiting()[0], room).is_none());
+        assert!(
+            q.blocked(q.waiting(&Things::new())[0], room, &Things::new())
+                .is_none()
+        );
         q.jobs[1].job.alone = true;
-        assert!(q.blocked(q.waiting()[0], room).is_some());
+        assert!(
+            q.blocked(q.waiting(&Things::new())[0], room, &Things::new())
+                .is_some()
+        );
         q.jobs[1].job.alone = false;
         q.jobs[0].job.alone = true;
-        assert!(q.blocked(q.waiting()[0], room).is_some());
+        assert!(
+            q.blocked(q.waiting(&Things::new())[0], room, &Things::new())
+                .is_some()
+        );
         assert_eq!(room.remaining(Room { cpu: 8, mem_gb: 4 }), Room::default());
     }
 
@@ -195,15 +259,46 @@ mod tests {
         }
         q.jobs[1].job.priority = Priority::Now;
         q.start(0, 0);
-        assert_eq!(q.waiting()[0].id, "3");
+        assert_eq!(q.waiting(&Things::new())[0].id, "3");
         q.start(2, 0);
         assert!(
-            q.blocked(q.waiting()[0], Room { cpu: 6, mem_gb: 6 })
-                .is_some()
+            q.blocked(
+                q.waiting(&Things::new())[0],
+                Room { cpu: 6, mem_gb: 6 },
+                &Things::new()
+            )
+            .is_some()
         );
         q.jobs.remove(0);
         q.jobs[0].job.priority = Priority::Normal;
-        assert_eq!(q.waiting()[0].id, "2");
+        assert_eq!(q.waiting(&Things::new())[0].id, "2");
+    }
+    #[test]
+    fn things_keep_turns_and_priority() {
+        use Priority::*;
+        let mut q = Queue::empty();
+        let things = Things::from([("phone".into(), 1)]);
+        for (p, priority) in [
+            ("shop", Normal),
+            ("shop", Normal),
+            ("studio", Normal),
+            ("shop", Now),
+        ] {
+            add(&mut q, p, priority, 1);
+            q.jobs
+                .last_mut()
+                .unwrap()
+                .job
+                .uses
+                .insert("phone".into(), None);
+        }
+        q.start(0, 0);
+        add(&mut q, "other", Night, 1);
+        assert_eq!(q.waiting(&things)[0].id, "6");
+        q.jobs.remove(0);
+        assert_eq!(q.waiting(&things)[0].id, "4");
+        q.jobs.remove(2);
+        assert_eq!(q.waiting(&things)[0].id, "3");
     }
     #[test]
     fn turns_and_priority() {
@@ -214,16 +309,16 @@ mod tests {
         add(&mut q, "shop", Normal, 6);
         add(&mut q, "studio", Normal, 1);
         add(&mut q, "studio", Normal, 1);
-        assert_eq!(q.waiting()[0].id, "4");
+        assert_eq!(q.waiting(&Things::new())[0].id, "4");
         q.start(2, 0);
-        let line = q.waiting();
+        let line = q.waiting(&Things::new());
         assert_eq!(line[0].id, "3");
         let room = Room { cpu: 6, mem_gb: 8 };
-        assert!(q.blocked(line[0], room).is_some());
-        assert!(q.blocked(line[1], room).is_none());
+        assert!(q.blocked(line[0], room, &Things::new()).is_some());
+        assert!(q.blocked(line[1], room, &Things::new()).is_none());
         add(&mut q, "new", Night, 1);
         add(&mut q, "studio", Now, 1);
-        assert!(q.waiting()[0].priority == Now);
-        assert_eq!(q.waiting().last().unwrap().project, "new");
+        assert!(q.waiting(&Things::new())[0].priority == Now);
+        assert_eq!(q.waiting(&Things::new()).last().unwrap().project, "new");
     }
 }

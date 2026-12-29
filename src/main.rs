@@ -64,7 +64,17 @@ fn dispatch() -> Result<Option<Outcome>> {
     match (action.as_str(), rest.as_slice()) {
         ("--help" | "-h", []) => writeln!(
             io::stdout(),
-            "run [--here | --on NAME] [--no-copy | --bring PATH ...] [--for DURATION] [--env NAME] [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night] [--limit Ns|Nm|Nh] -- PROGRAM [ARG ...]\nstatus [--json] [--on NAME]\nfiles\nadd NAME [--binary FILE]\nwait [--for DURATION] ID\ncancel ID\n--help | --version"
+            "run [OPTIONS] -- PROGRAM [ARG ...]
+run NAME [OPTIONS] [-- WORDS ...]   append words to a job from .bock.toml at the git root
+  [--here | --on NAME] [--no-copy | --bring PATH ...] [--for DURATION] [--env NAME]
+  [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night]
+  [--limit Ns|Nm|Nh] [--use NAME]   reserve one numbered thing from [things] in room.toml
+status [--json] [--on NAME]
+files
+add NAME [--binary FILE]
+wait [--for DURATION] ID
+cancel ID
+--help | --version"
         )?,
         ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
         ("files", []) => {
@@ -77,7 +87,7 @@ fn dispatch() -> Result<Option<Outcome>> {
         ("init-room", []) => {
             let s = Store::open()?;
             let path = s.0.join("room.toml");
-            let room = s.room()?;
+            let (room, _) = s.room()?;
             if !path.try_exists()? {
                 writeln!(
                     std::fs::File::create_new(path)?,

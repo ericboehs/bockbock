@@ -2,6 +2,35 @@ mod common;
 use common::*;
 use std::fs;
 
+#[test]
+fn dead_waiter_does_not_block_line() {
+    let h = Home::new();
+    let mut holder = h.spawn("holder", &["--alone"], "echo $$ > ready; exec sleep 120");
+    h.pid("ready");
+    let mut waiter = h.spawn("waiter", &["--now"], "exit 1");
+    let job = h.find("waiter");
+    let id = job["id"].as_str().unwrap();
+    let dir = h.state.join("jobs").join(id);
+    fs::create_dir(dir.join("result.tmp")).unwrap();
+    h.call(&["cancel", id], 0);
+    waiter.end(76);
+    let mut next = h.spawn("next", &[], "exit 0");
+    h.find("next");
+    let status = h.status();
+    assert_eq!(status["waiting"][0]["what"], "next");
+    assert_eq!(
+        status["waiting"][1]["why"],
+        "keeper lost, cannot save result"
+    );
+    h.call(&["cancel", h.find("holder")["id"].as_str().unwrap()], 0);
+    holder.end(143);
+    next.end(0);
+    assert_eq!(h.status()["waiting"][0]["id"], id);
+    fs::remove_dir(dir.join("result.tmp")).unwrap();
+    assert!(h.empty());
+    assert!(dir.join("result.json").is_file());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn cancel_while_keeper_waits_for_lock() {

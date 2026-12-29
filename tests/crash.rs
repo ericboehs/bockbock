@@ -100,34 +100,50 @@ fn running_deaths() {
 
 #[test]
 fn keeper_death_reserves_room() {
-    let h = Home::new();
-    let spawned = Instant::now();
-    let mut first = h.spawn(
-        "first",
-        &["--alone"],
-        "trap '' TERM; echo $$ > ready; exec sleep 60",
-    );
-    let pid = Sleeper(h.pid("ready"));
-    let mut next = h.spawn(
-        "second",
-        &[],
-        &format!("ps -o stat= -p {} > observed || :", pid.0),
-    );
-    assert_eq!(h.find("second")["running"], false);
-    let start = Instant::now();
-    signal(
-        h.find("first")["keeper"].as_i64().unwrap() as i32,
-        libc::SIGKILL,
-    );
-    next.end(0);
-    assert!(spawned.elapsed() < Duration::from_secs(45));
-    let observed = fs::read_to_string(h.root.join("observed")).unwrap();
-    assert!(
-        observed.trim().is_empty() || observed.trim().starts_with('Z'),
-        "next job overlapped an immune command: {observed}"
-    );
-    assert!(start.elapsed() >= Duration::from_millis(300));
-    first.end(76);
+    for both in [false, true] {
+        let h = Home::new();
+        write(
+            &h.state.join("room.toml"),
+            "cpu=6\nmem_gb=8\n[things]\nsimulator=1",
+        );
+        let spawned = Instant::now();
+        let mut first = h.spawn(
+            "first",
+            &["--use", "simulator"],
+            "trap '' TERM; echo $$ > ready; exec sleep 60",
+        );
+        let pid = Sleeper(h.pid("ready"));
+        let mut next = h.spawn(
+            "second",
+            &["--use", "simulator"],
+            &format!(
+                "test $BOCK_SIMULATOR = 1 || exit 3; ps -o stat= -p {} > observed || :",
+                pid.0
+            ),
+        );
+        assert_eq!(h.find("second")["running"], false);
+        let start = Instant::now();
+        let entry = h.find("first");
+        let keeper = Stopped::new(entry["keeper"].as_i64().unwrap() as i32);
+        if both {
+            signal(
+                entry["guard"]["pid"].as_i64().unwrap() as i32,
+                libc::SIGKILL,
+            );
+        }
+        keeper.kill();
+        next.end(0);
+        assert!(spawned.elapsed() < Duration::from_secs(45));
+        let observed = fs::read_to_string(h.root.join("observed")).unwrap();
+        assert!(
+            observed.trim().is_empty() || observed.trim().starts_with('Z'),
+            "next job overlapped an immune command: {observed}"
+        );
+        if !both {
+            assert!(start.elapsed() >= Duration::from_millis(300));
+        }
+        first.end(76);
+    }
 }
 
 #[test]
