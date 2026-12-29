@@ -333,11 +333,7 @@ pub fn far(mask: u32) -> Result<()> {
                 if n == 0 {
                     writeln!(data, "No warm folder")?;
                 } else {
-                    writeln!(
-                        data,
-                        "Forgot {n} warm folder{}",
-                        if n == 1 { "" } else { "s" }
-                    )?;
+                    writeln!(data, "Warm folders forgotten: {n}")?;
                     sweep = Some(store);
                 }
             } else if let Some(end) = query.show(&store, &mut data)? {

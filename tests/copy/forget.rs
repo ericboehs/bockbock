@@ -105,6 +105,9 @@ fn deleted_inside_repository() {
     }
     none(check(forget(&p).arg("./missing"), 0));
     assert_eq!(folders(&p), keep);
+    check(forget(&p).arg("."), 0);
+    assert_eq!(folders(&p).len(), 1);
+    assert!(p.work().join("other").exists());
 }
 #[test]
 fn projects_and_links() {
@@ -183,13 +186,26 @@ fn abandoned_copy_and_corruption() {
         assert!(target.join("work/built").exists());
         write(&path, &original);
     }
+    let plan = job.join("plan.json");
+    let saved = read(&plan);
+    fs::remove_file(&plan).unwrap();
+    check(&mut forget(&p), 2);
+    write(&plan, &saved);
+    let alive = File::create(job.join("alive")).unwrap();
+    alive.lock().unwrap();
     age(&job);
+    refused(&p, id);
+    drop(alive);
     check(&mut forget(&p), 0);
     assert!(folders(&p).is_empty());
 }
 
 fn busy(stage: &str) {
     let p = Pair::new();
+    if stage == "running" {
+        p.call("true");
+        check(forget(&p).env("MODE", "lose-refusal"), 76);
+    }
     p.put("src", "first");
     p.call("touch built");
     let work = p.work();

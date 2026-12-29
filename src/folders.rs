@@ -333,27 +333,37 @@ pub fn forget(s: &Store, key: &str) -> Result<usize> {
             return Err(format!("warm folder in use by {}", e.job.id).into());
         }
     }
-    unfinished(s, |id, dir, plan| {
+    unfinished(s, true, |id, dir, plan| {
         if plan.name.ends_with(key) {
+            let busy = format!("warm folder in use by {id}");
             for pin in ["alive", "copying"] {
                 if let Some(f) = store::open(&dir.join(pin), false)?
                     && f.try_lock().is_err()
                 {
-                    return Err(format!("warm folder in use by {id}").into());
+                    return Err(busy.into());
                 }
             }
-            if !store::old(dir, 900) {
-                return Err(format!("warm folder in use by {id}").into());
+            if !store::old(dir, 900) || lock.q.jobs.iter().any(|e| e.job.id == id) {
+                return Err(busy.into());
             }
         }
         Ok(())
     })?;
-    for (src, dest) in &targets {
-        fs::rename(src, dest)?;
+    for (i, (src, dest)) in targets.iter().enumerate() {
+        if let Err(e) = fs::rename(src, dest) {
+            for (from, to) in &targets[..i] {
+                let _ = fs::rename(to, from);
+            }
+            return Err(e.into());
+        }
     }
     Ok(targets.len())
 }
-fn unfinished(s: &Store, mut visit: impl FnMut(&str, &Path, Plan) -> Result<()>) -> Result<()> {
+fn unfinished(
+    s: &Store,
+    strict: bool,
+    mut visit: impl FnMut(&str, &Path, Plan) -> Result<()>,
+) -> Result<()> {
     for e in fs::read_dir(s.0.join("jobs"))? {
         let e = e?;
         let p = e.path();
@@ -365,7 +375,12 @@ fn unfinished(s: &Store, mut visit: impl FnMut(&str, &Path, Plan) -> Result<()>)
         }
         if let Some(data) = store::read(&p.join("plan.json"))? {
             let plan: Plan = serde_json::from_slice(&data)?;
+            if strict && !valid(&plan.name) {
+                return Err("bad plan name".into());
+            }
             visit(&e.file_name().to_string_lossy(), &p, plan)?;
+        } else if strict && store::open(&p.join("copying"), false)?.is_some() {
+            return Err("missing copy plan".into());
         }
     }
     Ok(())
@@ -373,7 +388,7 @@ fn unfinished(s: &Store, mut visit: impl FnMut(&str, &Path, Plan) -> Result<()>)
 fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<Option<PathBuf>> {
     let _lock = s.lock()?;
     let mut active = HashMap::<String, HashSet<String>>::new();
-    unfinished(s, |_, _, plan| {
+    unfinished(s, false, |_, _, plan| {
         active
             .entry(plan.name)
             .or_default()

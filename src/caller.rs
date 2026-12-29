@@ -484,6 +484,8 @@ pub fn serve(
                     drop(l);
                     link.upload(plan, &cache)?;
                     l = store.look()?;
+                    // A retried upload can reuse every file, leaving an old directory time.
+                    fs::File::open(&dir)?.set_modified(SystemTime::now())?;
                     if started.is_some_and(|t| wire::expired(t, store::now())) {
                         return Err("connection too old".into());
                     }
