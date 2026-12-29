@@ -173,6 +173,10 @@ impl Task<'_> {
             let mut byte = [0];
             match control.read(&mut byte) {
                 Ok(0) => break,
+                Ok(_) if !released && byte[0] == 0 => {
+                    result = Some(Outcome::new(143, "cancelled"));
+                    break;
+                }
                 Ok(_) if !released => released = true,
                 Ok(_) => {
                     let mut errno = [0; 4];
@@ -249,9 +253,10 @@ impl Task<'_> {
             l.q.jobs[i].guard = Some(p::identify(group, group)?);
             l.q.jobs[i].command = Some(p::identify(child, group)?);
             l.save()?;
-        }
-        if !release(&mut control, &mut go)? {
-            return Ok(());
+            let cancel = self.store.dir(&self.job.id).join("cancel");
+            if !release_unless_cancelled(&cancel, &mut control, &mut go)? {
+                return Ok(());
+            }
         }
         loop {
             if let Some(code) = p::wait(child, false)? {
@@ -288,6 +293,32 @@ fn retry(k: ErrorKind) -> bool {
         k,
         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
     )
+}
+fn release_unless_cancelled(
+    cancel: &std::path::Path,
+    control: &mut UnixStream,
+    gate: &mut UnixStream,
+) -> Result<bool> {
+    if cancel.try_exists()? {
+        control.write_all(&[0])?;
+        return Ok(false);
+    }
+    release(control, gate)
+}
+#[test]
+fn review3_cancel_before_release() {
+    let marker = std::env::temp_dir().join(crate::files::random().unwrap());
+    File::create_new(&marker).unwrap();
+    let (mut keeper, mut control) = UnixStream::pair().unwrap();
+    let (mut go, mut gate) = UnixStream::pair().unwrap();
+    let released = release_unless_cancelled(&marker, &mut control, &mut go).unwrap();
+    std::fs::remove_file(marker).unwrap();
+    drop((go, control));
+    assert!(!released);
+    assert_eq!(gate.read(&mut [0]).unwrap(), 0);
+    let mut b = [1];
+    keeper.read_exact(&mut b).unwrap();
+    assert_eq!(b, [0]);
 }
 fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<bool> {
     control.set_nonblocking(true)?;
