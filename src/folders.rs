@@ -236,10 +236,7 @@ fn hashes(list: List) -> HashSet<String> {
 
 pub fn clean(s: &Store) -> Result<()> {
     let cleaner = store::file(&s.0.join("cleaner"))?;
-    match cleaner.try_lock() {
-        Err(fs::TryLockError::WouldBlock) => return Ok(()),
-        other => other?,
-    }
+    cleaner.lock()?;
     let cfg = s.config()?;
     let base = s.0.join("folders");
     directory(&base)?;
@@ -369,7 +366,7 @@ mod tests {
         fs::remove_dir_all(s.0).unwrap();
     }
     #[test]
-    fn review3_one_cleaner() {
+    fn retirement_waits_for_other_cleaner() {
         let s = fixture();
         let folder = s.0.join("folders/shop-12345678");
         fs::DirBuilder::new()
@@ -378,10 +375,13 @@ mod tests {
             .unwrap();
         let lock = store::file(&s.0.join("cleaner")).unwrap();
         lock.lock().unwrap();
-        clean(&s).unwrap();
-        assert!(folder.exists());
-        drop(lock);
-        clean(&s).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| clean(&s).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let waiting = !worker.is_finished() && folder.exists();
+            drop(lock);
+            assert!(waiting);
+        });
         assert!(!folder.exists());
         fs::remove_dir_all(s.0).unwrap();
     }
