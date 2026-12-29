@@ -633,6 +633,15 @@ fn raw_names() {
     p.call("test -f a");
 }
 #[test]
+fn keep_empty_build_directory() {
+    let p = Pair::new();
+    fs::create_dir(p.repo.join("src")).unwrap();
+    p.put("src/a", "source");
+    p.call("rm src/a; rmdir src; mkdir src");
+    fs::remove_file(p.repo.join("src/a")).unwrap();
+    p.call("test -d src");
+}
+#[test]
 fn delete_only_manifest_paths() {
     let p = Pair::new();
     p.put("old", "tracked");

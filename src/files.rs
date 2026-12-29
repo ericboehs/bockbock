@@ -448,10 +448,14 @@ pub fn delete<'a>(root: &File, path: &'a str, dirty: &mut HashSet<&'a str>) -> R
         dirty.insert(parent);
         return Ok(());
     };
-    if unlink_leaf(&d, n, kind(&d, n))? {
+    let seen = kind(&d, n);
+    if unlink_leaf(&d, n, seen)? {
         return Ok(());
     }
     dirty.insert(parent);
+    if seen == Err(Errno::NOENT) {
+        return Ok(());
+    }
     while !parent.is_empty() {
         let (up, name) = split(parent);
         let dir = walk(root, up, None, true)?.ok_or("missing parent")?;
