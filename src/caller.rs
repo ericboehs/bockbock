@@ -574,7 +574,7 @@ fn follow(
             link.clear();
         }
         if let Some(child) = pid
-            && p::wait(child, false)?.is_some()
+            && p::wait(child, false, false)?.is_some()
         {
             pid = None;
             look = clock();

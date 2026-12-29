@@ -239,7 +239,7 @@ impl Task<'_> {
         while p::members(group).unwrap_or(true) {
             sleep(self.time.tick())
         }
-        p::wait(group, true)?;
+        p::wait(group, true, false)?;
         let mut end = result.unwrap_or_else(|| Outcome::new(76, "guard lost"));
         if released {
             if let Ok(bytes) = cpu.try_into() {
@@ -296,13 +296,20 @@ impl Task<'_> {
         }
         let started = clock();
         loop {
-            if let Some((code, time)) = p::wait(child, false)? {
+            if let Some((code, time)) = p::wait(child, false, true)? {
                 let mut message = [0; 13];
                 message[0] = code;
                 let _ = go.read_exact(&mut message[1..5]);
-                message[5..]
-                    .copy_from_slice(&(time / (clock() - started).as_secs_f64()).to_ne_bytes());
-                let _ = control.write_all(&message);
+                // Keep the original five bytes usable on their own even if
+                // measurement failed or the guard dies mid-write.
+                let size = if let Some(time) = time {
+                    message[5..]
+                        .copy_from_slice(&(time / (clock() - started).as_secs_f64()).to_ne_bytes());
+                    13
+                } else {
+                    5
+                };
+                let _ = control.write_all(&message[..size]);
                 break;
             }
             match control.read(&mut [0]) {

@@ -100,33 +100,38 @@ pub fn send(group: i32, sig: i32) {
     }
 }
 
-pub fn wait(pid: i32, block: bool) -> io::Result<Option<(u8, f64)>> {
+pub fn wait(pid: i32, block: bool, mut measure: bool) -> io::Result<Option<(u8, Option<f64>)>> {
     let mut status = 0;
-    // SAFETY: zero is a valid initial value for all rusage counters.
+    let options = if block { 0 } else { libc::WNOHANG };
+    // SAFETY: zeros are valid for all rusage fields, including unused counters.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     loop {
-        // SAFETY: status is writable and pid is our child.
-        match unsafe {
-            libc::wait4(
-                pid,
-                &mut status,
-                if block { 0 } else { libc::WNOHANG },
-                &mut usage,
-            )
-        } {
+        // SAFETY: pid is our child, and both output buffers are writable.
+        let reaped = unsafe {
+            if measure {
+                libc::wait4(pid, &mut status, options, &mut usage)
+            } else {
+                libc::waitpid(pid, &mut status, options)
+            }
+        };
+        match reaped {
             0 => return Ok(None),
             -1 => {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::Interrupted {
-                    return Err(e);
+                    if !measure {
+                        return Err(e);
+                    }
+                    // A failed usage request must not cost us the exit code.
+                    measure = false;
                 }
             }
             _ => {
-                let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
-                return Ok(Some((
-                    code(ExitStatus::from_raw(status)),
-                    seconds(usage.ru_utime) + seconds(usage.ru_stime),
-                )));
+                let time = measure.then(|| {
+                    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+                    seconds(usage.ru_utime) + seconds(usage.ru_stime)
+                });
+                return Ok(Some((code(ExitStatus::from_raw(status)), time)));
             }
         }
     }
