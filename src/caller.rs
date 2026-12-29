@@ -554,7 +554,7 @@ fn follow(
             match link.receive() {
                 Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
                 Ok(Some(Frame::Cancel(true))) if result.is_none() => {
-                    let _lock = store.lock()?;
+                    let _lock = store.lock();
                     store::file(&dir.join("cancel"))?;
                 }
                 Ok(None | Some(Frame::Cancel(true))) => (),
@@ -563,7 +563,7 @@ fn follow(
             }
         } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
             if result.is_none() {
-                let _lock = store.lock()?;
+                let _lock = store.lock();
                 store::file(&dir.join("cancel"))?;
             }
             cancelled = true;
