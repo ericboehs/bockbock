@@ -79,6 +79,7 @@ impl Task<'_> {
             if self.index(q).is_ok() || store::read(&dir.join("result.json"))?.is_some() {
                 return Ok(());
             }
+            self.job.since = store::now();
             q.counter += 1;
             q.jobs.push(Entry {
                 job: self.job.clone(),

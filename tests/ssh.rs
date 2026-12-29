@@ -337,6 +337,9 @@ fn retry_gets_waiting_job_error() {
         .env("MODE", "follow"),
     );
     let dir = p.dir();
+    let waiting = p.far.find("sh");
+    assert!(waiting["since"].as_u64().unwrap() > 0);
+    assert_eq!(waiting["since"], waiting["queued"]);
     Stopped::new(p.peer()).kill();
     p.reattached();
     p.far.room(10, 12);

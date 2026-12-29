@@ -445,7 +445,7 @@ pub fn serve(
                 if !needs.fits(room) || needs.cpu == 0 || needs.mem_gb == 0 {
                     return Err("job exceeds room".into());
                 }
-                let mut job = Job {
+                let job = Job {
                     uses: o.thing.into_iter().map(|n| (n, None)).collect(),
                     id: id.clone(),
                     project: o.project.ok_or("missing project")?,
@@ -453,7 +453,7 @@ pub fn serve(
                     needs,
                     priority: o.priority,
                     alone: o.alone,
-                    since: store::now(),
+                    since: 0, // Set by the keeper at admission.
                     warm: o.plan.as_ref().map(|p| p.name.clone()),
                 };
                 if !exists {
@@ -474,7 +474,6 @@ pub fn serve(
                     drop(l);
                     link.upload(plan, &cache)?;
                     l = store.look()?;
-                    job.since = store::now();
                     if started.is_some_and(|t| wire::expired(t, store::now())) {
                         return Err("connection too old".into());
                     }
