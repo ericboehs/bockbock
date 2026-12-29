@@ -63,6 +63,10 @@ esac
 for arg do test "$arg" != other-host || exit 255; done
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+ snapshot)
+    touch "$FAR/$MARK"
+    while test -d "$FAR" && ! test -f "$FAR/go"; do sleep .02; done
+    exec perl "$FAR/peer" "$BIN" far;;
  count) tee "$FAR/bytes" | perl "$FAR/peer" "$BIN" far;;
  hold-upload)
     perl "$FAR/peer" "$BIN" far | {
@@ -154,9 +158,16 @@ fn offer(p: &Pair, id: &str, list: Value) -> std::process::Child {
     offer_to(p, id, list, "shop-01234567")
 }
 fn offer_to(p: &Pair, id: &str, list: Value, name: &str) -> std::process::Child {
-    let mut child = p
-        .far
-        .cmd()
+    offer_with(p, id, list, name, &mut p.far.cmd())
+}
+fn offer_with(
+    p: &Pair,
+    id: &str,
+    list: Value,
+    name: &str,
+    cmd: &mut Command,
+) -> std::process::Child {
+    let mut child = cmd
         .env("HOME", &p.far.root)
         .arg("far")
         .stdin(Stdio::piped())

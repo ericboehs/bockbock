@@ -278,7 +278,8 @@ fn busy(stage: &str) {
     let gate = p.far.root.join("gate");
     let block = File::create(&gate).unwrap();
     block.lock().unwrap();
-    let hold = "while test -d \"$HOME\" && ! test -f \"$HOME/go\"; do sleep .02; done";
+    let hold =
+        "touch started; while test -d \"$HOME\" && ! test -f \"$HOME/go\"; do sleep .02; done";
     let mut blocker = if stage == "waiting" {
         let b = p.far.spawn(
             "blocker",
@@ -322,7 +323,8 @@ fn busy(stage: &str) {
     until_named(stage, || match stage {
         "copy" => p.far.root.join("held").exists(),
         "admission" => pending().is_some_and(|d| d.join("admitting").exists()),
-        _ => p.far.find("test")["running"] == (stage == "running"),
+        "running" => work.join("started").exists(),
+        _ => p.far.find("test")["running"] == false,
     });
     let job = pending().unwrap();
     if stage != "admission" {
@@ -358,24 +360,61 @@ fn copying() {
 #[test]
 fn before_admission() {
     busy("admission");
+
+    // Repeat the same confirmed upload while the first keeper is still gated.
+    let p = Pair::new();
+    p.call("true");
+    let target = folders(&p).pop().unwrap();
+    let id = "1234abcd";
+    let dir = p.far.state.join("jobs").join(id);
+    let gate = p.far.root.join("gate");
+    let block = File::create(&gate).unwrap();
+    block.lock().unwrap();
+    let upload = || {
+        let mut far = offer_with(
+            &p,
+            id,
+            json!([]),
+            target.file_name().unwrap().to_str().unwrap(),
+            p.far.cmd().env("BOCK_TEST_ADMIT_GATE", &gate),
+        );
+        far.stdin.take().unwrap().write_all(b"+").unwrap();
+        let out = far.wait_with_output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("need"));
+    };
+    upload();
+    until(|| dir.join("admitting").exists());
+    age(&dir);
+    upload();
+    refused(&p, id);
+    drop(block);
+    until(|| dir.join("result.json").exists());
+    assert!(target.join("work/ran").exists());
 }
 #[test]
 fn concurrent() {
     let p = Pair::new();
-    p.put("src", "same");
     p.call("true");
     std::thread::scope(|scope| {
         for i in 0..20 {
             let p = &p;
+            p.put("src", &i.to_string());
+            let mark = format!("snapshot-{i}");
+            let ready = p.far.root.join(&mark);
             scope.spawn(move || {
-                let mut c = p.run(&[], &format!("cat src; echo {i}"));
+                let mut c = p.run(&[], "cat src");
+                c.env("MODE", "snapshot").env("MARK", mark);
                 let o = check(
                     c.env("BOCK_TEST_SILENCE_MS", "60000")
                         .env("BOCK_TEST_LEASE_MS", "60000"),
                     0,
                 );
-                assert_eq!(o.stdout, format!("same{i}\n").as_bytes());
+                assert_eq!(o.stdout, i.to_string().as_bytes());
             });
+            until(|| ready.exists());
+        }
+        for _ in 0..20 {
+            let p = &p;
             scope.spawn(move || {
                 let o = forget(p)
                     .env("BOCK_TEST_SILENCE_MS", "60000")
@@ -390,5 +429,6 @@ fn concurrent() {
                 }
             });
         }
+        write(&p.far.root.join("go"), "");
     });
 }
