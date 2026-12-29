@@ -44,6 +44,7 @@ bock run --on any ...                                  (step 5)
 - Without `--on`, a job runs on this computer. `--here` says so explicitly.
 - A job that doesn't say what it needs counts as half of the room, rounded down.
 - `--project` defaults to the name of the git repository's main folder, so all worktrees of a repository are one project. `--what` defaults to the name of the program.
+- `--label TEXT` puts a mark on a job for programs that look at the queue, such as which session started it; without it, the variable `BOCK_LABEL` of the caller counts. At most 128 characters, no control characters; an empty one is none. `bock` keeps it and shows it in JSON, and never decides anything by it. Don't put secrets in it.
 - The job's output goes to stdout, with stdout and stderr of the command in one stream, in the order they were written. What `bock` says about a job, and errors, go to stderr and start with `bock: `. The command's stdin is empty.
 - `bock status`, `--help` and `--version` print to stdout.
 
@@ -353,6 +354,7 @@ Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`no
 |---|---|
 | `uses` | the named thing and its number, as in `{"simulator": 2}`; `null` instead of the number while it waits |
 | `warm` | the name of its warm folder |
+| `label` | its label |
 | `place`, `why` | waiting: place in the line, from 1, and what it waits for, in words for people |
 | `held`, `group` | running: the job is over, but its process group still exists |
 
@@ -380,6 +382,16 @@ Waiting and running times are medians. "Used" is the highest of all runs, "asked
 | `ran_s` | median time of the commands that ended by themselves |
 | `cpu`, `mem_gb` | what the last job asked for |
 | `used_cpu`, `used_mem_gb` | the highest measured, with one decimal; missing if nothing was measured |
+
+Beside `jobs` stands `recent`: the finished jobs themselves, newest first, at most 50, from the same 14 days. Never a command, output or folder.
+
+| Key | What |
+|---|---|
+| `id`, `project`, `what` | as in `bock status --json` |
+| `end` | when it ended, in seconds since 1970. Jobs from before `bock` noted this are left out |
+| `ran_s` | how long it ran; 0 if it never started |
+| `outcome` | `passed`: the command ended with 0. `failed`: it ended with another code, or couldn't be started. `stopped`: cancelled, over its time limit, or its caller was gone. `lost`: the computer lost it |
+| `label` | only if it had one |
 
 ## Later
 
