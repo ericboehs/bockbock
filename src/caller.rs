@@ -555,6 +555,7 @@ fn follow(
     let time = Timing::new();
     let mut next = clock();
     let mut look = next;
+    let mut admitted = false;
     let mut dead = None;
     let mut cancelled = false;
     let mut result = None;
@@ -596,6 +597,7 @@ fn follow(
                 None
             };
             if let Some(data) = store::read(&dir.join("result.json"))? {
+                admitted = true;
                 result = Some(serde_json::from_slice(&data)?);
             } else if let Some(l) = l {
                 match store::file(&dir.join("alive"))?.try_lock() {
@@ -619,12 +621,20 @@ fn follow(
             return Ok(Outcome::new(75, "not finished"));
         }
         if clock() >= next {
+            next = clock() + time.beat();
             if !link.far() {
                 lease.set_modified(SystemTime::now())?
             } else if link.empty() {
-                link.send(Frame::Heartbeat(true))?
+                // The first beat tells the caller it can discard the request.
+                if !admitted && result.is_none() {
+                    admitted = store.lock()?.q.jobs.iter().any(|e| e.job.id == r.id);
+                }
+                if admitted {
+                    link.send(Frame::Heartbeat(true))?
+                } else {
+                    next = clock() + time.tick();
+                }
             }
-            next = clock() + time.beat();
         }
         if link.empty() {
             let n = if cancelled { 0 } else { output.read(&mut buf)? };

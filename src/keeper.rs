@@ -62,6 +62,10 @@ impl Task<'_> {
     }
     fn run(&mut self) -> Result<()> {
         let dir = self.store.dir(&self.job.id);
+        if std::env::var_os("BOCK_TEST_ADMIT_GATE").is_some() {
+            store::file(&dir.join("admitting"))?;
+            crate::folders::gate("BOCK_TEST_ADMIT_GATE")?;
+        }
         // Both supervisor processes inherit this open description. Never explicitly unlock it.
         let mut l = self.store.look()?;
         let alive = store::file(&dir.join("alive"))?;

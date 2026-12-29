@@ -46,6 +46,22 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+  admit)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        export BOCK_TEST_ADMIT_GATE="$FAR/gate"
+        {
+            while IFS= read -r line; do
+                printf '%s\n' "$line"
+                if test -f "$BOCK_HOME"/jobs/*/admitting; then
+                    # Give the peer a round trip to send any premature confirmation.
+                    IFS= read -r beat
+                    touch "$FAR/cut"
+                    break
+                fi
+            done
+        } | perl "$FAR/peer" "$BIN" far
+        exit
+    fi;;
   follow)
     if ! mkdir "$FAR/once" 2>/dev/null; then
         perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
@@ -315,6 +331,21 @@ fn cut_waiting_running_and_finished() {
         assert_eq!(prefix, b"firstlast");
         assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
     }
+}
+#[test]
+fn cut_before_admission() {
+    let p = Pair::new();
+    let gate = p.far.root.join("gate");
+    let lock = fs::File::create(&gate).unwrap();
+    lock.lock().unwrap();
+    let mut run = Running::start(p.run("echo once >> count; printf ok").env("MODE", "admit"));
+    let count = p.far.root.join("count");
+    until(|| count.exists() || run.child().try_wait().unwrap().is_some());
+    drop(lock);
+    assert_eq!(run.end(0).stdout, b"ok");
+    assert!(p.connections().len() >= 2);
+    assert!(p.far.root.join("cut").exists());
+    assert_eq!(fs::read(count).unwrap(), b"once\n");
 }
 #[test]
 fn cut_before_answer() {
