@@ -46,6 +46,7 @@ pub struct Link {
     sent: usize,
     scanned: usize,
     interrupted: bool,
+    drain_until: Option<Duration>,
 }
 impl Link {
     pub fn stdio(far: bool) -> Result<Self> {
@@ -66,6 +67,7 @@ impl Link {
             sent: 0,
             scanned: 0,
             interrupted: false,
+            drain_until: None,
         }
     }
     pub fn far(&self) -> bool {
@@ -107,6 +109,23 @@ impl Link {
             Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => Ok(0),
             Err(e) => Err(e.into()),
         }
+    }
+    // Only control frames may be discarded, never a request or copy confirmation.
+    fn flush_control(&mut self, timeout: Duration) -> Result<()> {
+        if let Err(e) = self.flush(timeout) {
+            if !e
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::BrokenPipe)
+            {
+                return Err(e);
+            }
+            self.clear();
+            self.drain_until = Some(clock() + Duration::from_secs(5));
+        }
+        Ok(())
+    }
+    fn drained(&self) -> bool {
+        self.drain_until.is_some_and(|end| clock() >= end)
     }
     fn read(&mut self, timeout: Duration) -> Result<bool> {
         let src = self.input.as_mut().unwrap();
@@ -201,8 +220,9 @@ impl Link {
             };
             let mut left = size;
             let result = (|| -> Result<()> {
-                while left > 0 || !self.empty() {
-                    if clock() - last > time.silence
+                while left > 0 || (send && !self.empty()) {
+                    if self.drained()
+                        || clock() - last > time.silence
                         || if cancelled() {
                             send
                         } else {
@@ -259,6 +279,25 @@ impl Link {
         }
         Ok(())
     }
+}
+
+#[test]
+fn closed_control_pipe() {
+    let (input, mut peer) = io::pipe().unwrap();
+    let (reader, output) = io::pipe().unwrap();
+    drop(reader);
+    peer.write_all(b"{\"end\":{\"code\":3,\"reason\":\"done\"}}\n")
+        .unwrap();
+    let mut link = Link::new(
+        Some(OwnedFd::from(input).into()),
+        OwnedFd::from(output).into(),
+    );
+    link.send(Frame::Heartbeat(true)).unwrap();
+    link.flush_control(Duration::ZERO).unwrap();
+    assert!(link.empty() && !link.drained());
+    assert!(matches!(link.receive().unwrap(), Some(Frame::End(end)) if end.code == 3));
+    link.drain_until = Some(clock());
+    assert!(link.drained());
 }
 
 const MISMATCH: &str = "the two computers have different versions of bock";
@@ -406,7 +445,7 @@ impl Session<'_> {
             if let Some(end) = self.stop() {
                 return Ok(end);
             }
-            if clock() - last >= self.time.silence {
+            if link.drained() || clock() - last >= self.time.silence {
                 return Err("silent connection".into());
             }
             if !ready && !link.empty() {
@@ -425,20 +464,19 @@ impl Session<'_> {
                 if !ready {
                     return Err("interrupted".into());
                 }
-                link.send(Frame::Cancel(true))?;
+                if link.drain_until.is_none() {
+                    link.send(Frame::Cancel(true))?;
+                }
                 cancel = true;
                 stdout.clear();
             }
-            if ready && !uploading && clock() >= next && link.empty() {
+            if ready && !uploading && link.drain_until.is_none() && clock() >= next && link.empty()
+            {
                 link.send(Frame::Heartbeat(true))?;
                 next = clock() + self.time.beat()
             }
-            // A finished peer can close stdin before we drain its final frame.
-            if let Err(e) = link.flush(Duration::ZERO) {
-                if !cancel {
-                    return Err(e);
-                }
-                link.clear();
+            if ready && !uploading {
+                link.flush_control(Duration::ZERO)?;
             }
             if !stdout.empty() {
                 stdout.deliver(self.req, tick)?;
@@ -581,7 +619,11 @@ impl Session<'_> {
                     self.heard = last
                 }
             } else if !link.empty() {
-                link.flush(tick)?;
+                if ready && !uploading {
+                    link.flush_control(tick)?;
+                } else {
+                    link.flush(tick)?;
+                }
             }
         }
     }
