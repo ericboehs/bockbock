@@ -68,9 +68,10 @@ impl Query {
             Self::Pause(_) => return Err("pause must be between 1s and 24h".into()),
             Self::Resume => {
                 let bad = s.paused(store::wall()).is_err();
-                if path.symlink_metadata().is_ok() || bad {
-                    std::fs::remove_file(path)?;
-                    sync = std::fs::File::open(&s.0).and_then(|d| d.sync_all());
+                match std::fs::remove_file(path) {
+                    Ok(()) => sync = std::fs::File::open(&s.0).and_then(|d| d.sync_all()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
                 }
                 if bad {
                     format!("Resumed; removed {BAD}")

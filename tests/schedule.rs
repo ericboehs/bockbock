@@ -202,6 +202,15 @@ fn pause_broken_stdout() {
     }
 }
 #[test]
+fn resume_unremovable_pause() {
+    let h = Home::new();
+    let path = h.state.join("pause.json");
+    std::fs::create_dir(&path).unwrap();
+    let o = h.call(&["resume"], 2);
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("Resumed"));
+    assert!(path.is_dir());
+}
+#[test]
 fn pause_file() {
     let h = Home::new();
     let path = h.state.join("pause.json");
