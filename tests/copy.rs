@@ -201,7 +201,15 @@ limit="30m""#;
     let sub = p.repo.join("sub");
     fs::create_dir(&sub).unwrap();
     let name = "ios-Tests.v2";
-    let args = ["run", name, "--", "two words", "--night"];
+    let args = [
+        "run",
+        name,
+        "--label",
+        "suite-mark",
+        "--",
+        "two words",
+        "--night",
+    ];
     let o = check(p.cmd().current_dir(&sub).args(args), 0);
     assert_eq!(o.stdout, b"2:3:1::two words --night\n");
     assert_eq!(read(p.repo.join("report")), "2:3:1::two words --night\n");
@@ -219,6 +227,7 @@ limit="30m""#;
         .unwrap()
     };
     let first = request(&p.far);
+    assert_eq!(first["label"], "suite-mark");
     assert_eq!(first["what"], "suite");
     assert_eq!(first["priority"], "night");
     assert_eq!(first["alone"], true);

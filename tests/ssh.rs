@@ -354,11 +354,23 @@ fn cut_before_answer() {
         let o = call(
             p.run("echo once >> count; printf ok")
                 .env("MODE", mode)
+                .env("BOCK_LABEL", "retry-mark")
                 .env("BOCK_TEST_SILENCE_MS", "65000")
                 .env("BOCK_TEST_LEASE_MS", "65000"),
             0,
         );
         assert_eq!(o.stdout, b"ok");
+        let line: Value =
+            serde_json::from_slice(&fs::read(p.far.state.join("history.jsonl")).unwrap()).unwrap();
+        let path = p
+            .far
+            .state
+            .join("jobs")
+            .join(line["job"]["id"].as_str().unwrap());
+        let req: Value =
+            serde_json::from_slice(&fs::read(path.join("request.json")).unwrap()).unwrap();
+        assert_eq!(req["label"], "retry-mark");
+        assert_eq!(line["job"]["label"], "retry-mark");
         if mode == "blind" {
             assert!(p.far.root.join("ran-before-retry").exists());
         }
@@ -520,6 +532,21 @@ fn answer(mut r: Running, code: i32) {
     r.end(0);
     let end: Value = serde_json::from_str(data.lines().last().unwrap()).unwrap();
     assert_eq!(end["end"]["code"], code, "{data}");
+}
+#[test]
+fn label_validation() {
+    let p = Pair::new();
+    for label in ["bad\n".to_owned(), "é".repeat(129)] {
+        call(p.run("touch bad").env("BOCK_LABEL", &label), 2);
+        assert!(p.connections().is_empty());
+        let mut r = far_request(&p);
+        let request = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","label":label,"args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
+        writeln!(r.child().stdin.as_mut().unwrap(), "{request}").unwrap();
+        let reply: Value = serde_json::from_slice(&r.end(0).stdout).unwrap();
+        assert_eq!(reply["refused"]["code"], 2, "{reply}");
+        assert!(!p.far.state.join("jobs/abcd1234").exists());
+    }
+    assert!(!p.far.root.join("bad").exists());
 }
 #[test]
 fn things_replay_identity() {

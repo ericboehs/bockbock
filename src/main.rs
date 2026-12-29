@@ -70,6 +70,7 @@ fn dispatch() -> Result<Option<Outcome>> {
 run NAME [OPTIONS] [-- WORDS ...]   append words to a job from .bock.toml at the git root
   [--here | --on NAME] [--no-copy | --bring PATH ...] [--for DURATION] [--env NAME]
   [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night]
+  [--label TEXT]                    mark the job in JSON only (default: BOCK_LABEL)
   [--limit Ns|Nm|Nh] [--use NAME]   reserve one numbered thing from [things] in room.toml
 status [--json] [--on NAME]       show the current room (including [[hours]] in room.toml)
 pause [--on NAME] Ns|Nm|Nh         stop new starts for up to 24h; running jobs continue
