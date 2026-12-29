@@ -308,7 +308,8 @@ pub fn sample(group: i32) -> Option<u64> {
         let member = || unsafe { libc::getpgid(pid) } == group;
         if pid != group && member() {
             match resident(pid).and_then(|n| sum.checked_add(n)) {
-                Some(n) => sum = n,
+                Some(n) if member() => sum = n,
+                Some(_) => (),
                 None => return member(),
             }
         }

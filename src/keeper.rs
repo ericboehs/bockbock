@@ -239,13 +239,13 @@ impl Task<'_> {
         while p::members(group).unwrap_or(true) {
             sleep(self.time.tick())
         }
+        let bytes = peak.load(Ordering::Relaxed);
         p::wait(group, true, false)?;
         let mut end = result.unwrap_or_else(|| Outcome::new(76, "guard lost"));
         if released {
-            if let Ok(bytes) = cpu.try_into() {
-                end.used_cpu = Some(f64::from_ne_bytes(bytes)).filter(|n| n.is_finite());
+            if let Ok(cpu) = cpu.try_into() {
+                end.used_cpu = Some(f64::from_ne_bytes(cpu)).filter(|n| n.is_finite());
             }
-            let bytes = peak.load(Ordering::Relaxed);
             end.used_mem_gb = (bytes > 0).then_some(bytes as f64 / 1073741824.);
         }
         Ok((end, released))
@@ -283,28 +283,28 @@ impl Task<'_> {
         }
         drop(gate);
         // Gate exec on durable identities, even if both supervisors die at once.
-        {
+        let started = {
             let mut l = self.store.lock()?;
             let i = self.index(&l.q)?;
             l.q.jobs[i].guard = Some(p::identify(group, group)?);
             l.q.jobs[i].command = Some(p::identify(child, group)?);
             l.save()?;
             let cancel = self.store.dir(&self.job.id).join("cancel");
-            if !release_unless_cancelled(&cancel, &mut control, &mut go)? {
+            let Some(start) = release_unless_cancelled(&cancel, &mut control, &mut go)? else {
                 return Ok(());
-            }
-        }
-        let started = clock();
+            };
+            start
+        };
         loop {
             if let Some((code, time)) = p::wait(child, false, true)? {
+                let elapsed = (clock() - started).as_secs_f64();
                 let mut message = [0; 13];
                 message[0] = code;
                 let _ = go.read_exact(&mut message[1..5]);
                 // Keep the original five bytes usable on their own even if
                 // measurement failed or the guard dies mid-write.
                 let size = if let Some(time) = time {
-                    message[5..]
-                        .copy_from_slice(&(time / (clock() - started).as_secs_f64()).to_ne_bytes());
+                    message[5..].copy_from_slice(&(time / elapsed).to_ne_bytes());
                     13
                 } else {
                     5
@@ -345,10 +345,10 @@ fn release_unless_cancelled(
     cancel: &std::path::Path,
     control: &mut UnixStream,
     gate: &mut UnixStream,
-) -> Result<bool> {
+) -> Result<Option<Duration>> {
     if cancel.try_exists()? {
         control.write_all(&[0])?;
-        return Ok(false);
+        return Ok(None);
     }
     release(control, gate)
 }
@@ -361,28 +361,29 @@ fn cancel_before_release_keeps_gate_closed() {
     let released = release_unless_cancelled(&marker, &mut control, &mut go).unwrap();
     std::fs::remove_file(marker).unwrap();
     drop((go, control));
-    assert!(!released);
+    assert!(released.is_none());
     assert_eq!(gate.read(&mut [0]).unwrap(), 0);
     let mut b = [1];
     keeper.read_exact(&mut b).unwrap();
     assert_eq!(b, [0]);
 }
-fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<bool> {
+fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<Option<Duration>> {
     control.set_nonblocking(true)?;
     if !matches!(control.read(&mut [0]),Err(e) if e.kind()==ErrorKind::WouldBlock) {
-        return Ok(false);
+        return Ok(None);
     }
     control.set_nonblocking(false)?;
+    let start = clock();
     gate.write_all(&[1])?;
     control.write_all(&[1])?;
-    Ok(true)
+    Ok(Some(start))
 }
 
 #[test]
 fn reports_release() {
     let (mut keeper, mut control) = UnixStream::pair().unwrap();
     let (mut go, mut gate) = UnixStream::pair().unwrap();
-    assert!(release(&mut control, &mut go).unwrap());
+    assert!(release(&mut control, &mut go).unwrap().is_some());
     for stream in [&mut keeper, &mut gate] {
         let mut b = [0];
         stream.read_exact(&mut b).unwrap();
@@ -399,7 +400,7 @@ fn closed_control_blocks_exec() {
         } else {
             drop(keeper)
         }
-        assert!(!release(&mut control, &mut go).unwrap());
+        assert!(release(&mut control, &mut go).unwrap().is_none());
         drop(go);
         assert_eq!(gate.read(&mut [0]).unwrap(), 0);
     }

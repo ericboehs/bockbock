@@ -57,19 +57,20 @@ fn history_summary() {
 #[test]
 fn processor_time() {
     let h = Home::new();
-    h.call(
+    let out = h.call(
         &[
             "run",
             "--",
             "sh",
             "-c",
-            r#"perl -e 'while ((times)[0] < 0.8) { $a++ for 1..10000 }'; exit 0"#,
+            r#"perl -MTime::HiRes=time -e '$t=time; while ((times)[0] < 0.8) { $a++ for 1..10000 } print time()-$t'; exit 0"#,
         ],
         0,
     );
     let end = result(&h);
+    let elapsed: f64 = String::from_utf8(out.stdout).unwrap().parse().unwrap();
     assert!(
-        (0.1..=1.5).contains(&end["used_cpu"].as_f64().unwrap()),
+        (0.3..=1.5).contains(&(elapsed * end["used_cpu"].as_f64().unwrap())),
         "{end}"
     );
 }
@@ -82,7 +83,7 @@ fn group_memory() {
             "--",
             "sh",
             "-c",
-            r#"perl -e 'if(fork){wait;exit} $a="x" x (200*1024*1024);sleep 3' & wait"#,
+            r#"perl -e 'if(fork){wait;exit} $a="x" x (200*1024*1024);sleep 7' & wait"#,
         ],
         0,
     );
