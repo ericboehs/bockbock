@@ -88,3 +88,86 @@ fn daytime_order() {
     h.room(2, 8);
     big.end(2);
 }
+#[test]
+fn pause_race() {
+    let h = Home::new();
+    h.room(4, 4);
+    let mut runs = vec![];
+    for i in 0..20 {
+        runs.push(h.spawn(
+            &format!("load-{i}"),
+            &["--now", "--cpu", "1", "--mem", "1"],
+            "echo ok >> starts; while ! test -f go; do sleep .05; done",
+        ));
+        if i == 10 {
+            let out = h.call(&["pause", "24h"], 0);
+            let n = h.status()["running"].as_array().unwrap().len();
+            assert!(
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .contains(&format!("; {n} still running"))
+            );
+            write(&h.root.join("expected"), &n.to_string());
+        }
+    }
+    until(|| h.queue()["jobs"].as_array().is_some_and(|a| a.len() == 20));
+    let n = fs::read_to_string(h.root.join("expected"))
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    write(&h.root.join("go"), "");
+    until(|| h.status()["running"].as_array().unwrap().is_empty());
+    assert_eq!(h.status()["waiting"].as_array().unwrap().len(), 20 - n);
+    assert_eq!(
+        fs::read(h.root.join("starts")).unwrap_or_default().len(),
+        3 * n
+    );
+    h.call(&["resume"], 0);
+    for mut r in runs {
+        r.end(0);
+    }
+    assert_eq!(fs::read(h.root.join("starts")).unwrap().len(), 60);
+}
+#[test]
+fn pause_inside() {
+    let h = Home::new();
+    let mut outer = h.spawn(
+        "outer",
+        &["--alone"],
+        r#""$BIN" pause 2h && "$BIN" run -- touch inner"#,
+    );
+    outer.end(0);
+    assert!(h.root.join("inner").exists());
+    let mut a = h.spawn("wait", &["--now"], "touch bad");
+    let job = h.find("wait");
+    h.call(&["cancel", job["id"].as_str().unwrap()], 0);
+    a.end(143);
+    h.call(&["pause", "86401s"], 2);
+    h.call(&["pause", "1s"], 0);
+    let mut b = h.spawn("again", &[], "true");
+    b.end(0);
+    assert!(h.status().get("paused_until").is_none());
+    assert!(!h.root.join("bad").exists());
+}
+#[test]
+fn pause_file() {
+    let h = Home::new();
+    let path = h.state.join("pause.json");
+    write(&path, "99999999999");
+    h.call(&["run", "--", "true"], 0);
+    write(&path, "broken");
+    let mut a = h.spawn("now", &["--now"], "echo ok");
+    h.find("now");
+    let s = h.status();
+    assert_eq!(s["waiting"][0]["why"], "paused");
+    assert_eq!(s["pause_error"], "unreadable pause.json");
+    for cmd in ["status", "resume"] {
+        assert!(
+            String::from_utf8(h.call(&[cmd], 0).stdout)
+                .unwrap()
+                .contains("unreadable pause.json")
+        );
+    }
+    assert!(!path.exists());
+    a.end(0);
+}

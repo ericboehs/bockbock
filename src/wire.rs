@@ -265,7 +265,7 @@ const MISMATCH: &str = "the two computers have different versions of bock";
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(4))?;
+    link.send(Frame::Bock(5))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
@@ -278,7 +278,7 @@ pub fn far(mask: u32) -> Result<()> {
             link.read(tick)?;
         }
     };
-    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(4))) {
+    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(5))) {
         return Err(MISMATCH.into());
     }
     let mut req: Request = serde_json::from_slice(&receive()?).map_err(|_| "invalid request")?;
@@ -286,9 +286,9 @@ pub fn far(mask: u32) -> Result<()> {
     let error = if query { 2 } else { 76 };
     let end = (|| -> Result<Outcome> {
         let store = Store::open()?;
-        if let Some(json) = req.status {
+        if let Some(query) = req.status {
             let mut data = vec![];
-            status::show(&store, json, &mut data)?;
+            query.show(&store, &mut data)?;
             let status = String::from_utf8(data)?;
             link.send(Frame::Status(status.lines().map(str::to_owned).collect()))?;
             return Ok(Outcome::new(0, "status"));
@@ -460,8 +460,8 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(4)) => {
-                            link.send(Frame::Bock(4))?;
+                        Ok(Frame::Bock(5)) => {
+                            link.send(Frame::Bock(5))?;
                             link.send(&self.req)?;
                         }
                         Ok(_) => {

@@ -99,24 +99,29 @@ cancel ID
             }
         }
         ("far", []) => wire::far(mask)?,
-        ("status", _) => {
+        ("status" | "pause" | "resume", _) => {
+            use status::Query::*;
             let flags: Vec<_> = rest.iter().map(String::as_str).collect();
-            let (json, on) = match flags.as_slice() {
-                [] => (false, None),
-                ["--json"] => (true, None),
-                ["--on", host] => (false, Some(*host)),
-                ["--json", "--on", host] | ["--on", host, "--json"] => (true, Some(*host)),
-                _ => return Err("invalid status option".into()),
+            let (args, on) = match flags.as_slice() {
+                ["--on", host, args @ ..] | [args @ .., "--on", host] => (args, Some(*host)),
+                args => (args, None),
+            };
+            let query = match (action.as_str(), args) {
+                ("status", []) => Status(false),
+                ("status", ["--json"]) => Status(true),
+                ("pause", [d]) => Pause(caller::duration(d)?.as_secs()),
+                ("resume", []) => Resume,
+                _ => return Err(format!("invalid {action} option").into()),
             };
             if let Some(host) = on {
                 let mut req = caller::Request {
-                    status: Some(json),
+                    status: Some(query),
                     ..Default::default()
                 };
                 let end = wire::remote(host, &mut req, None)?;
                 return Ok((end.code != 0).then_some(end));
             } else {
-                status::show(&Store::open()?, json, &mut io::stdout().lock())?
+                query.show(&Store::open()?, &mut io::stdout().lock())?
             }
         }
         ("wait", args) => {

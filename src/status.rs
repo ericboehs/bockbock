@@ -18,11 +18,66 @@ pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
     Err("unknown job".into())
 }
 
-pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
-    let (q, held, room, things) = {
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy)]
+pub enum Query {
+    Status(bool),
+    Pause(u64),
+    Resume,
+}
+const BAD: &str = "unreadable pause.json";
+impl Store {
+    pub fn paused(&self) -> std::result::Result<Option<u64>, &'static str> {
+        let Some(b) = store::read(&self.0.join("pause.json")).map_err(|_| BAD)? else {
+            return Ok(None);
+        };
+        let end = serde_json::from_slice::<u64>(&b).map_err(|_| BAD)?;
+        Ok((1..=86400)
+            .contains(&end.saturating_sub(store::now()))
+            .then_some(end))
+    }
+}
+impl Query {
+    pub fn show(self, s: &Store, out: &mut impl Write) -> Result<()> {
+        let path = s.0.join("pause.json");
         let l = s.look()?;
+        let msg = match self {
+            Self::Status(json) => return show(l, s, json, out),
+            Self::Pause(d @ 1..=86400) => {
+                let end = store::now() + d;
+                store::save(&path, &end)?;
+                format!(
+                    "Paused until {end}; {} still running",
+                    l.q.running().count()
+                )
+            }
+            Self::Pause(_) => return Err("pause must be between 1s and 24h".into()),
+            Self::Resume => {
+                let bad = s.paused().is_err();
+                if path.symlink_metadata().is_ok() || bad {
+                    std::fs::remove_file(path)?;
+                }
+                if bad {
+                    format!("Resumed; removed {BAD}")
+                } else {
+                    "Resumed".into()
+                }
+            }
+        };
+        drop(l);
+        Ok(writeln!(out, "{msg}")?)
+    }
+}
+fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
+    let (q, held, room, things, pause) = {
+        let locked = l;
         let week = s.room()?;
-        (l.q, l.held, week.current()?, week.things)
+        (
+            locked.q,
+            locked.held,
+            week.current()?,
+            week.things,
+            s.paused(),
+        )
     };
     let line = q.waiting(room, &things);
     let mut totals = json!({});
@@ -43,6 +98,11 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             "{} of {} processors, {} of {} GB in use\n",
             used.cpu, room.cpu, used.mem_gb, room.mem_gb
         )?;
+        match pause {
+            Ok(Some(end)) => writeln!(out, "Paused until {end}")?,
+            Err(e) => writeln!(out, "Paused: {e}")?,
+            _ => (),
+        }
         for (n, v) in totals.as_object().unwrap() {
             writeln!(out, "{n}: {} of {} in use", v["used"], v["gives"])?;
         }
@@ -75,7 +135,9 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
         };
         let (label, detail) = if let Some(i) = line.iter().position(|w| w.id == j.id) {
             let busy = q.busy(j, room, &things).is_some();
-            let why = if i == 0 || busy {
+            let why = if !busy && pause != Ok(None) {
+                "paused".into()
+            } else if i == 0 || busy {
                 q.blocked(j, room, &things)
                     .unwrap_or_else(|| "ready".into())
             } else {
@@ -118,11 +180,16 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
         }
     }
     if json {
-        writeln!(
-            out,
-            "{}",
-            json!({"things":totals,"version":1,"has":process::capacity(),"gives":room,"used":used,"running":running,"waiting":waiting})
-        )?
+        let mut data = json!({"things":totals,"version":1,"has":process::capacity(),"gives":room,"used":used,"running":running,"waiting":waiting});
+        match pause {
+            Ok(Some(end)) => data["paused_until"] = json!(end),
+            Err(e) => {
+                data["paused_until"] = json!(null);
+                data["pause_error"] = json!(e)
+            }
+            _ => (),
+        }
+        writeln!(out, "{data}")?
     }
     Ok(())
 }

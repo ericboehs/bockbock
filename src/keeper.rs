@@ -117,7 +117,8 @@ impl Task<'_> {
                     if !self.room.fits(self.job.needs) {
                         return l.finish(i, Outcome::new(2, "job exceeds room"));
                     }
-                    if l.q.waiting(room, things)[0].id == self.job.id
+                    if self.store.paused() == Ok(None)
+                        && l.q.waiting(room, things)[0].id == self.job.id
                         && l.q.blocked(&self.job, room, things).is_none()
                     {
                         l.q.start(i, store::now());

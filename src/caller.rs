@@ -166,7 +166,7 @@ pub struct Request {
     #[serde(skip)]
     pub followed: bool,
     pub run: Option<Options>,
-    pub status: Option<bool>,
+    pub status: Option<crate::status::Query>,
     #[serde(default)]
     pub cancel: bool,
     #[serde(default)]

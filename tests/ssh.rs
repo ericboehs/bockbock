@@ -56,18 +56,18 @@ case ${MODE:-} in
     # Accept the request before delaying startup. Otherwise a busy host can
     # time out during login, before there is even a submission to resume.
     exec perl "$FAR/peer" sh -ec '
-        echo "{\"bock\":4}"
+        echo "{\"bock\":5}"
         read -r hello; IFS= read -r request
         sleep "$DELAY"
         { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
     ';;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
-  version) echo '{"bock":2}'; exit 0;;
+  version) echo '{"bock":4}'; exit 0;;
   fail) echo 'no route' >&2; exit 255;;
   pending)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":4}'
+        echo '{"bock":5}'
         read -r hello; read -r request
         printf '%s\n' "$request" > "$FAR/request"
         touch "$FAR/sent"
@@ -76,7 +76,7 @@ case ${MODE:-} in
     fi;;
   first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":4}'
+        echo '{"bock":5}'
         read -r hello; read -r request
         if test "$MODE" = blind; then
             printf '%s\n' "$hello" "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
@@ -91,7 +91,7 @@ case ${MODE:-} in
         exit 0
     fi
     test "$MODE" != down || exit 255;;
-  controls) echo '{"bock":4}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
+  controls) echo '{"bock":5}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
 esac
 exec perl "$FAR/peer" "$BIN" far
 "##,
@@ -440,7 +440,7 @@ fn far_request(p: &Pair) -> Running {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":4}\n");
+    assert_eq!(hello, "{\"bock\":5}\n");
     r.child()
         .stdin
         .as_mut()
@@ -481,6 +481,15 @@ fn things_replay_identity() {
     assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
 }
 #[test]
+fn pause_remote() {
+    let p = Pair::new();
+    call(&mut p.cmd(&["pause", "--on", "studio", "2h"]), 0);
+    assert!(p.far.status()["paused_until"].is_u64());
+    assert!(p.local.status().get("paused_until").is_none());
+    call(&mut p.cmd(&["resume", "--on", "studio"]), 0);
+    assert!(p.far.status().get("paused_until").is_none());
+}
+#[test]
 fn things_wire_mismatch() {
     let p = Pair::new();
     let message = "different versions of bock";
@@ -496,11 +505,11 @@ fn things_wire_mismatch() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":4}\n");
+    assert_eq!(hello, "{\"bock\":5}\n");
     let payload = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
     writeln!(
         r.child().stdin.as_mut().unwrap(),
-        "{{\"bock\":3}}\n{payload}"
+        "{{\"bock\":4}}\n{payload}"
     )
     .unwrap();
     says(&r.end(2), message);
@@ -730,7 +739,7 @@ fn teardown_stopped_peer() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":4}\n");
+    assert_eq!(hello, "{\"bock\":5}\n");
     let pid = p.peer();
     let stopped = Stopped::new(pid);
     drop(p);
