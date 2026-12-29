@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     fs::File,
+    io::{BufRead, BufReader},
     time::{Duration, SystemTime},
 };
 
@@ -45,6 +46,65 @@ fn fresh_and_invalid() {
     check(forget(&p).arg("gone/../shop"), 2);
 }
 #[test]
+fn killed_keeper() {
+    let p = Pair::new();
+    p.call("true");
+    p.far.call(&["pause", "1h"], 0);
+    let target = folders(&p).pop().unwrap();
+    let id = "1234abcd";
+    let mut far = offer_to(
+        &p,
+        id,
+        json!([]),
+        target.file_name().unwrap().to_str().unwrap(),
+    );
+    far.stdin.as_mut().unwrap().write_all(b"+").unwrap();
+    let job = p.far.find("test");
+    assert_eq!(job["running"], false);
+    assert!(far.wait().unwrap().success());
+    let pid = job["keeper"].as_i64().unwrap() as i32;
+    signal(pid, libc::SIGKILL);
+    until(|| !live(pid));
+    let result = p.far.state.join("jobs").join(id).join("result.json");
+    assert!(!result.exists());
+    check(&mut forget(&p), 0);
+    assert!(!target.exists());
+    let end: Value = serde_json::from_str(&read(&result)).unwrap();
+    assert_eq!(end["code"], 76);
+    assert_eq!(end["reason"], "never started, safe to run again");
+    assert!(p.far.empty());
+    assert_eq!(serde_json::from_str::<Value>(&read(result)).unwrap(), end);
+}
+#[test]
+fn failed_answer_still_sweeps() {
+    let p = Pair::new();
+    let target = p.far.state.join("folders/shop-1234abcd");
+    fs::create_dir_all(&target).unwrap();
+    private(target.parent().unwrap(), 0o700);
+    private(&target, 0o700);
+    write(&target.join("marker"), "");
+    let mut far = p
+        .far
+        .cmd()
+        .arg("far")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut hello = String::new();
+    BufReader::new(far.stdout.take().unwrap())
+        .read_line(&mut hello)
+        .unwrap();
+    let request = json!({"id":"","offset":0,"status":{"Forget":"1234abcd"}});
+    writeln!(far.stdin.take().unwrap(), "{hello}{request}").unwrap();
+    let out = far.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(!target.exists());
+    let trash = p.far.state.join("trash");
+    until(|| fs::read_dir(&trash).unwrap().next().is_none());
+}
+#[test]
 fn detached_cleanup_and_rebuild() {
     let p = Pair::new();
     let trash = p.far.state.join("trash");
@@ -68,6 +128,9 @@ fn detached_cleanup_and_rebuild() {
         child.try_wait().unwrap().is_some()
     });
     assert!(child.wait().unwrap().success());
+    let peers = read(p.far.root.join("peers"));
+    let peer = peers.lines().last().unwrap().parse().unwrap();
+    until_named("far exited before cleaning", || !live(peer));
     assert!(folders(&p).is_empty());
     let empty = || fs::read_dir(&trash).unwrap().next().is_none();
     assert!(!empty());

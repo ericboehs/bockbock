@@ -308,7 +308,7 @@ pub fn forget(s: &Store, key: &str) -> Result<usize> {
     if !store::valid(key) {
         return Err("invalid folder suffix".into());
     }
-    let lock = s.lock()?;
+    let lock = s.look()?;
     let base = s.0.join("folders");
     let trash = s.0.join("trash");
     directory(&base)?;

@@ -382,14 +382,17 @@ pub fn far(mask: u32) -> Result<()> {
         Ok(end)
     })()
     .unwrap_or_else(|e| Outcome::new(error, &e.to_string()));
-    link.send(if !query && !req.followed && end.code == 2 {
-        Frame::Refused(end)
-    } else {
-        Frame::End(end)
-    })?;
-    while !link.empty() {
-        link.flush(tick)?;
-    }
+    let answer = (|| -> Result<()> {
+        link.send(if !query && !req.followed && end.code == 2 {
+            Frame::Refused(end)
+        } else {
+            Frame::End(end)
+        })?;
+        while !link.empty() {
+            link.flush(tick)?;
+        }
+        Ok(())
+    })();
     if let Some(store) = sweep
         && p::fork()? == 0
     {
@@ -398,7 +401,7 @@ pub fn far(mask: u32) -> Result<()> {
         }
         std::process::exit(0);
     }
-    Ok(())
+    answer
 }
 
 pub fn expired(first: u64, now: u64) -> bool {
