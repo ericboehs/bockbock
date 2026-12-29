@@ -411,12 +411,22 @@ pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
     }
     Err("files keep changing".into())
 }
+// Return true for a directory. Never upgrade an unlink to recursive removal.
+fn unlink_leaf(d: &File, n: &str, seen: rustix::io::Result<FileType>) -> Result<bool> {
+    match seen {
+        Ok(FileType::Directory) => return Ok(true),
+        Err(Errno::NOENT) => (),
+        Err(e) => return Err(e.into()),
+        Ok(_) => unlinkat(d, n, AtFlags::empty())?,
+    }
+    Ok(false)
+}
 pub fn clear(root: &File, path: &str) -> Result<()> {
     let mut d = root.try_clone()?;
     for part in split(path).0.split('/').filter(|p| !p.is_empty()) {
         writable(&d)?;
-        if !matches!(kind(&d, part), Ok(FileType::Directory)) {
-            return remove(&d, part);
+        if !unlink_leaf(&d, part, kind(&d, part))? {
+            return Ok(());
         }
         d = open(&d, part, OFlags::DIRECTORY)?;
     }
@@ -426,12 +436,18 @@ pub fn clear(root: &File, path: &str) -> Result<()> {
 pub fn delete<'a>(root: &File, path: &'a str, dirty: &mut HashSet<&'a str>) -> Result<()> {
     let (mut parent, n) = split(path);
     let Some(d) = walk(root, parent, None, true)? else {
+        while !parent.is_empty() {
+            parent = split(parent).0;
+            if walk(root, parent, None, true)?.is_some() {
+                break;
+            }
+        }
+        dirty.insert(parent);
         return Ok(());
     };
-    if matches!(kind(&d, n), Ok(FileType::Directory)) {
+    if unlink_leaf(&d, n, kind(&d, n))? {
         return Ok(());
     }
-    remove(&d, n)?;
     dirty.insert(parent);
     while !parent.is_empty() {
         let (up, name) = split(parent);
@@ -445,6 +461,34 @@ pub fn delete<'a>(root: &File, path: &'a str, dirty: &mut HashSet<&'a str>) -> R
         parent = up;
     }
     Ok(())
+}
+#[test]
+fn review3_leaf_changed() {
+    let path = std::env::temp_dir().join(random().unwrap());
+    fs::create_dir(&path).unwrap();
+    let d = File::open(&path).unwrap();
+    let cache = path.join("cache");
+    let missing = kind(&d, "cache");
+    fs::write(&cache, "").unwrap();
+    let blocker = kind(&d, "cache");
+    fs::remove_file(&cache).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("product"), "").unwrap();
+    assert!(!unlink_leaf(&d, "cache", missing).unwrap());
+    assert!(unlink_leaf(&d, "cache", blocker).is_err());
+    assert!(cache.join("product").exists());
+    fs::remove_dir_all(path).unwrap();
+}
+#[test]
+fn review3_sync_survivor() {
+    let path = std::env::temp_dir().join(random().unwrap());
+    fs::create_dir_all(path.join("keep")).unwrap();
+    let d = File::open(&path).unwrap();
+    let mut dirty = HashSet::new();
+    delete(&d, "keep/src/lib/a", &mut dirty).unwrap();
+    delete(&d, "src/a", &mut dirty).unwrap();
+    assert_eq!(dirty, ["keep", ""].into());
+    fs::remove_dir_all(path).unwrap();
 }
 #[test]
 fn sync_once() {
