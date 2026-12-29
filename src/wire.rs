@@ -516,7 +516,8 @@ impl Session<'_> {
                     Frame::End(mut end) => {
                         if let Some(list) = results {
                             if p::CANCEL.load(Ordering::Relaxed) {
-                                if self.req.write_error.is_some() && end.reason == "command exited" {
+                                if self.req.write_error.is_some() && end.reason == "command exited"
+                                {
                                     return Ok(end); // invoke reports the output error.
                                 }
                                 let mut msg =

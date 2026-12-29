@@ -235,6 +235,11 @@ fn hashes(list: List) -> HashSet<String> {
 }
 
 pub fn clean(s: &Store) -> Result<()> {
+    let cleaner = store::file(&s.0.join("cleaner"))?;
+    match cleaner.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        other => other?,
+    }
     let cfg = s.config()?;
     let base = s.0.join("folders");
     directory(&base)?;
@@ -299,6 +304,9 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
             idle.push((e.metadata()?.modified()?, p.clone()))
         }
         let blobs = p.join("blobs");
+        if matches!(blobs.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
         store::directory(&blobs)?;
         for b in fs::read_dir(blobs)? {
             let b = b?;
@@ -332,4 +340,49 @@ fn retire(s: &Store, base: &Path, trash: &Path, cfg: &store::Config) -> Result<O
         return Ok(Some(dest));
     }
     Ok(None)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn fixture() -> Store {
+        let s = Store(
+            std::env::temp_dir().join(files::random().unwrap()),
+            String::new(),
+        );
+        for name in ["", "jobs", "folders", "trash", "folders/shop-12345678"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(s.0.join(name))
+                .unwrap();
+        }
+        store::save(&s.0.join("queue.json"), &crate::queue::Queue::empty()).unwrap();
+        fs::write(s.0.join("room.toml"), "keep_days = 0").unwrap();
+        s
+    }
+    #[test]
+    fn review3_missing_blobs() {
+        let s = fixture();
+        clean(&s).unwrap();
+        assert!(!s.0.join("folders/shop-12345678").exists());
+        fs::remove_dir_all(s.0).unwrap();
+    }
+    #[test]
+    fn review3_one_cleaner() {
+        let s = fixture();
+        let folder = s.0.join("folders/shop-12345678");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(folder.join("blobs"))
+            .unwrap();
+        let lock = store::file(&s.0.join("cleaner")).unwrap();
+        lock.lock().unwrap();
+        clean(&s).unwrap();
+        assert!(folder.exists());
+        drop(lock);
+        clean(&s).unwrap();
+        assert!(!folder.exists());
+        fs::remove_dir_all(s.0).unwrap();
+    }
 }
