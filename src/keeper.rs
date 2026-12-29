@@ -177,16 +177,35 @@ impl Task<'_> {
         drop(other);
         let mut result = None;
         let mut released = false;
+        let peak = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut exited = false;
+        let mut cpu = vec![];
         control.set_read_timeout(Some(self.time.look.min(Duration::from_millis(100))))?;
         loop {
             let mut byte = [0];
             match control.read(&mut byte) {
                 Ok(0) => break,
-                Ok(_) if !released && byte[0] == 0 => {
+                Ok(_) if !exited && !released && byte[0] == 0 => {
                     result = Some(Outcome::new(143, "cancelled"));
                     break;
                 }
-                Ok(_) if !released => released = true,
+                Ok(_) if exited => cpu.push(byte[0]),
+                Ok(_) if !released => {
+                    released = true;
+                    // Last fork is behind us. Never join a sampler on the supervision path.
+                    let peak = peak.clone();
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        loop {
+                            sleep(Duration::from_secs(2));
+                            if std::sync::Arc::strong_count(&peak) == 1 {
+                                break;
+                            }
+                            if let Some(n) = p::sample(group) {
+                                peak.fetch_max(n, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
                 Ok(_) => {
                     let mut errno = [0; 4];
                     if control.read_exact(&mut errno).is_err() {
@@ -194,6 +213,7 @@ impl Task<'_> {
                     }
                     let n = i32::from_ne_bytes(errno);
                     released = n == 0;
+                    exited = true;
                     result.get_or_insert_with(|| {
                         if n == 0 {
                             Outcome::command(byte[0])
@@ -220,7 +240,14 @@ impl Task<'_> {
             sleep(self.time.tick())
         }
         p::wait(group, true)?;
-        let end = result.unwrap_or_else(|| Outcome::new(76, "guard lost"));
+        let mut end = result.unwrap_or_else(|| Outcome::new(76, "guard lost"));
+        if released {
+            if let Ok(bytes) = cpu.try_into() {
+                end.used_cpu = Some(f64::from_ne_bytes(bytes)).filter(|n| n.is_finite());
+            }
+            let bytes = peak.load(Ordering::Relaxed);
+            end.used_mem_gb = (bytes > 0).then_some(bytes as f64 / 1073741824.);
+        }
         Ok((end, released))
     }
 
@@ -267,10 +294,14 @@ impl Task<'_> {
                 return Ok(());
             }
         }
+        let started = clock();
         loop {
-            if let Some(code) = p::wait(child, false)? {
-                let mut message = [code, 0, 0, 0, 0];
-                let _ = go.read_exact(&mut message[1..]);
+            if let Some((code, time)) = p::wait(child, false)? {
+                let mut message = [0; 13];
+                message[0] = code;
+                let _ = go.read_exact(&mut message[1..5]);
+                message[5..]
+                    .copy_from_slice(&(time / (clock() - started).as_secs_f64()).to_ne_bytes());
                 let _ = control.write_all(&message);
                 break;
             }

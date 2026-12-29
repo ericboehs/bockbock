@@ -143,6 +143,10 @@ pub struct Outcome {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_cpu: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_mem_gb: Option<f64>,
 }
 impl Outcome {
     pub fn new(code: u8, reason: &str) -> Self {
@@ -150,6 +154,8 @@ impl Outcome {
             code,
             reason: reason.into(),
             delivery: None,
+            used_cpu: None,
+            used_mem_gb: None,
         }
     }
     pub fn failed(name: &str, e: std::io::Error) -> Self {
@@ -419,7 +425,7 @@ impl Locked<'_> {
             save(&path, &result)?;
             let end = now();
             let start = if e.running { e.job.since } else { end };
-            let line = serde_json::json!({"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":result});
+            let line = serde_json::json!({"end":end,"job":e.job,"waited":start.saturating_sub(e.queued),"ran":end.saturating_sub(start),"result":result});
             writeln!(file(&self.store.0.join("history.jsonl"))?, "{line}")?;
         }
         let e = self.q.jobs.remove(i);
