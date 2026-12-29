@@ -137,7 +137,7 @@ cpu = 14
 
 ### Pause
 
-`bock pause 2h` starts nothing new on this computer for two hours, for a measurement or a call; `bock pause --on studio 2h` does it there. Running jobs finish, and so do jobs inside them; everything else waits, `--now` too. When `pause` returns, no further job starts, and it says how many still run. A pause lasts at most 24 hours and ends by itself, so nobody can forget it. A new one replaces the old one, and `bock resume [--on NAME]` ends it at once. It outlives a restart.
+`bock pause 2h` starts nothing new on this computer for two hours, for a measurement or a call; `bock pause --on studio 2h` does it there. Running jobs finish, and so do jobs inside them; everything else waits, `--now` too. When `pause` returns, no further job starts, and it says how many still run. A pause lasts at most 24 hours and ends by itself, so nobody can forget it. A new one replaces the old one, and `bock resume [--on NAME]` ends it at once. It outlives a restart. If the connection to another computer is lost before the answer came, `pause` and `resume` end with 76, because they may have worked; `bock status --on NAME` tells.
 
 It is kept in `pause.json`, as the time when it ends. If that is more than 24 hours away, because somebody changed the clock, it doesn't count.
 
@@ -270,7 +270,7 @@ The queue, the keeper and the guard are on the other computer. What runs here is
 
 - The caller sends a heartbeat every 15 seconds, and only a heartbeat makes the far end renew the lease. The far end sends one too. If the caller hears nothing for 45 seconds, it takes the connection for dead, even if nothing has reported that.
 - When a connection ends, the far end does nothing about the job. The caller connects again, asks for the same job number, and says how much output it already has.
-- If it hears nothing from the computer for 2 minutes in which it was awake itself, it ends with 76 and says so. The job may have finished; `bock wait ID` tells, once the computer can be reached again. The caller never tries another computer for a job that may exist, and never sends a request again that is older than 12 hours, because the far computer forgets a job after a day.
+- If it hears nothing from the computer for 2 minutes in which it was awake itself, it ends with 76 and says so. The job may have finished; `bock wait ID` tells, once the computer can be reached again. The caller never tries another computer for a job that may exist, and never sends a request again more than 12 hours after it last heard that the job exists, because the far computer forgets a job a day after its end.
 - Ctrl-C is passed on as a cancel, and the caller waits until the far end confirms the end of the job. Without a connection it says that the job will be stopped when its lease runs out.
 
 **One job number, one job.** The caller makes the number. If the same request arrives twice, the second finds the first one's job, whether it waits, runs or is over. A request for a number that exists with different contents is refused.
@@ -319,7 +319,7 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 
 **`bock add NAME`** puts the program into `~/.local/bin` there, writes a first `room.toml` if there is none, and runs a small job: start, cut the connection, come back, see that it went on. If the other computer has another system or processor, `--binary FILE` names the right program.
 
-**Updating.** Two computers must have versions of `bock` that speak the same protocol; otherwise a call ends before anything is sent, and says so. Replace the program while the queue of that computer is empty: a job that was started or waits with the old version may be reported as lost (76) once the new one writes something the old one can't read.
+**Updating.** Two computers must have versions of `bock` that speak the same protocol; otherwise a call ends before anything is sent, and says so. Replace the program while the queue of that computer is empty and nobody is sending it a job (a call that is still copying isn't in the queue yet): a job that was started or waits with the old version may be reported as lost (76) once the new one writes something the old one can't read.
 
 No rsync: macOS ships its own, which lacks options this needs, and comparing by content instead of time avoids stale builds.
 
@@ -332,7 +332,7 @@ No rsync: macOS ships its own, which lacks options this needs, and comparing by 
 | `version` | 1 |
 | `has`, `gives`, `used` | `cpu` and `mem_gb` of the computer, of its room at this hour, and what the running jobs together asked for |
 | `things` | for each named thing: `gives` and `used` |
-| `paused_until` | only during a pause: when it ends, in seconds since 1970 |
+| `paused_until` | only during a pause: when it ends, in seconds since 1970. `null` if `pause.json` can't be read, which counts as a pause until `bock resume`; `pause_error` then says why |
 | `running`, `waiting` | lists of jobs, the waiting ones in the order of the line |
 
 Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`now`, `normal`, `night`) and `since`: when it started or, if it waits, when it was put in line, in seconds since 1970. Only if they apply:
