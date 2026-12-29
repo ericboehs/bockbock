@@ -88,11 +88,16 @@ Use `--bring` for each file or folder you want back, even if the tests fail.
 Use a separate, Git-ignored output path. Start with no local file there:
 `bock` won't overwrite a result it didn't bring back itself.
 
-**In development:** `bock forget --on studio [PATH]` will remove the warm folder
-for the current checkout. If you've already removed the worktree, give its old root path.
+Warm folders go after a week without use. `bock forget --on studio` deletes the one for the
+current checkout at once. If you've already removed the worktree, give its old root path:
+`bock forget --on studio PATH`. A folder that a job still needs is left alone.
 
-`--for 9m` limits how long you wait, not how long the job runs. If `bock` exits
-with 75 and prints a `bock wait` command, run that command to pick up where you left off.
+`--for 9m` limits how long you wait, not how long the job runs. If time runs out, `bock` exits
+with 75, and its last line ends with the command that picks up where you left off:
+
+```text
+bock: not finished (75); bock wait --for 540s 7f3a9c2e
+```
 
 A dropped SSH connection doesn't mean the job is lost. `bock` tries to reconnect
 to the same job. Without contact, the other computer stops the job after two minutes,
@@ -131,7 +136,12 @@ bock run --use simulator -- sh -c 'echo "$BOCK_SIMULATOR"'
 
 `bock pause 2h` stops new jobs from starting for two hours. Running jobs continue.
 `bock resume` ends the pause early. Use `bock history` to compare requests with
-measured use over the last 14 days and adjust your estimates.
+measured use over the last 14 days and adjust your estimates. Processes that leave the job's
+group, such as simulators and build daemons, aren't measured.
+
+For your own scripts, `bock status --json` and `bock history --json` print the same as JSON,
+and the history also lists the latest finished jobs. `--label TEXT` or the variable `BOCK_LABEL`
+marks a job there, for example with the session that started it.
 
 ## Name a job
 
