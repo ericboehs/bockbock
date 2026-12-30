@@ -110,6 +110,13 @@ case ${MODE:-} in
         perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
     fi;;
  cutout) if mkdir "$FAR/once" 2>/dev/null; then perl "$FAR/peer" "$BIN" far | { for i in 1 2; do IFS= read -r line; printf '%s\n' "$line"; done; head -c 200000; }; else exec perl "$FAR/peer" "$BIN" far; fi;;
+ blocked-upload)
+    echo '{"bock":8}'; read -r hello; read -r request
+    printf '%s\n' "$REPLY"
+    head -c 1 >/dev/null
+    touch "$FAR/paused"
+    while test -d "$FAR" && ! test -f "$FAR/go"; do sleep .02; done
+    cat >/dev/null;;
  pause) echo '{"bock":8}'; read -r hello; read -r request; touch "$FAR/paused"; cat >/dev/null;;
  slow) echo '{"bock":8}'; read -r hello; read -r request; printf '%s\n' "$REPLY"; sleep 2.5; test "$(head -c 3000001 | tail -c 1)" = +; echo '{"end":{"code":0,"reason":"command exited"}}';;
  disk) echo '{"bock":8}'; read -r hello; read -r request; for d in "$LOCAL"/transfer-*; do mkdir "$d/.part-$PPID"; done; printf '%s\n' "$REPLY"; printf x; echo '{"end":{"code":0,"reason":"command exited"}}';;
@@ -1058,12 +1065,44 @@ fn damaged_results() {
 #[test]
 fn cancel_inventory() {
     let p = Pair::new();
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let o = check(p.run(&[], "false").stdout(writer), 143);
+    p.put("a", "first");
+    let shim = p.local.root.join("git");
+    write(
+        &shim,
+        r#"#!/bin/sh
+export PATH="$ORIGINAL"
+if test "$1" = ls-files; then
+    if test -f "$FAR/listed"; then
+        touch "$FAR/rechecked"
+        exit 1
+    elif test "$3" = --cached; then
+        touch "$FAR/listed"
+        while test -d "$FAR" && ! test -f "$FAR/go"; do sleep .02; done
+    fi
+fi
+exec git "$@"
+"#,
+    );
+    private(&shim, 0o700);
+    let path = std::env::var("PATH").unwrap();
+    let mut job = p
+        .run(&[], "false")
+        .env("ORIGINAL", &path)
+        .env("PATH", format!("{}:{path}", p.local.root.display()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until(|| p.far.root.join("listed").exists());
+    drop(job.stdout.take());
+    // Let the tick since the initial inventory check expire.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    write(&p.far.root.join("go"), "");
+    let o = job.wait_with_output().unwrap();
+    assert!(!p.far.root.join("rechecked").exists());
+    assert_eq!(o.status.code(), Some(143), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("cancelled while copying"));
     assert!(!p.far.root.join("connections").exists());
-    let shim = p.local.root.join("git");
     write(&shim, "#!/bin/sh\nkill -INT $PPID\nexit 1\n");
     private(&shim, 0o700);
     let o = check(
@@ -1243,9 +1282,16 @@ fn disconnect_both_ways() {
 fn cancel_copy() {
     for broken in [true, false] {
         let p = Pair::new();
+        let bytes = vec![1; 3000000];
+        fs::write(p.repo.join("big"), &bytes).unwrap();
         let mut job = p
             .run(&[], "true")
-            .env("MODE", "pause")
+            .env("MODE", "blocked-upload")
+            .env("BOCK_TEST_SILENCE_MS", "30000")
+            .env(
+                "REPLY",
+                json!({"need":{(digest(&bytes)):bytes.len()}}).to_string(),
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1256,7 +1302,12 @@ fn cancel_copy() {
         } else {
             signal(job.id() as i32, libc::SIGTERM);
         }
+        let start = std::time::Instant::now();
+        until(|| job.try_wait().unwrap().is_some() || start.elapsed().as_secs() >= 5);
+        let stopped = job.try_wait().unwrap().is_some();
+        write(&p.far.root.join("go"), "");
         let o = job.wait_with_output().unwrap();
+        assert!(stopped, "upload continued until peer resumed");
         assert_eq!(o.status.code(), Some(143), "{o:?}");
         assert!(
             String::from_utf8_lossy(&o.stderr).contains("cancelled while copying, nothing ran")
@@ -1313,9 +1364,15 @@ while (<$peer>) {
     print;
     if (/^\{"results":/) {
         alarm 60;
-        until (-e "$ENV{FAR}/resume") {
-            select undef, undef, undef, .02;
-        }
+        read($peer, my $first, 1) == 1 or die;
+        print $first;
+        until (-e "$ENV{FAR}/chunk") { select undef, undef, undef, .02; }
+        read($peer, my $chunk, 1048576) == 1048576 or die;
+        print $chunk;
+        open my $sent, '>', "$ENV{FAR}/sent" or die;
+        close $sent;
+        # Hold the last byte and End so the caller cannot leave contents.
+        until (-e "$ENV{FAR}/resume") { select undef, undef, undef, .02; }
         alarm 0;
     }
 }
@@ -1323,7 +1380,7 @@ while (<$peer>) {
         );
         private(&ssh, 0o700);
         let mut job = p
-            .run(&["--bring", "out"], "printf result >out")
+            .run(&["--bring", "out"], "head -c 1048578 /dev/zero >out")
             .stdout(Stdio::piped())
             .env("BOCK_SSH", ssh)
             .env("BOCK_TEST_SILENCE_MS", "65000")
@@ -1332,20 +1389,25 @@ while (<$peer>) {
             .spawn()
             .unwrap();
         let part = format!(".part-{}", job.id());
-        until(|| {
+        let size = || {
             fs::read_dir(&p.local.state)
                 .unwrap()
                 .flatten()
-                .any(|d| d.path().join(&part).exists())
-        });
+                .find_map(|d| fs::metadata(d.path().join(&part)).ok().map(|m| m.len()))
+        };
+        until(|| size() == Some(1));
         if broken {
             drop(job.stdout.take());
             std::thread::sleep(std::time::Duration::from_millis(250));
         } else {
             signal(job.id() as i32, libc::SIGINT);
         }
+        write(&p.far.root.join("chunk"), "");
+        until(|| p.far.root.join("sent").exists());
+        let after = size();
         write(&p.far.root.join("resume"), "");
         let o = job.wait_with_output().unwrap();
+        assert_eq!(after, Some(1), "part grew after cancellation");
         assert_eq!(
             o.status.code(),
             Some(if broken { 76 } else { 143 }),
@@ -1365,7 +1427,7 @@ while (<$peer>) {
         }
         assert!(!p.repo.join("out").exists());
         check(p.cmd().args(["wait", &id]), 0);
-        assert_eq!(read(p.repo.join("out")), "result");
+        assert_eq!(fs::read(p.repo.join("out")).unwrap(), vec![0; 1048578]);
     }
 }
 #[test]
