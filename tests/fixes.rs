@@ -485,7 +485,9 @@ fn exec_errors_are_not_command_output() {
     for (name, code) in [("./missing", 127), ("./blocked", 126)] {
         let o = h.call(&["run", "--", name], code);
         assert!(o.stdout.is_empty());
-        let msg = String::from_utf8(o.stderr).unwrap();
+        let log = String::from_utf8(o.stderr).unwrap();
+        let (start, msg) = log.split_once('\n').unwrap();
+        assert!(start.starts_with("bock: started "), "{log}");
         assert!(
             msg.starts_with(&format!("bock: can't start {name}: "))
                 && msg.trim().ends_with(&format!("({code})")),
