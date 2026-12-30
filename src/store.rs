@@ -334,6 +334,7 @@ impl Store {
                 "request.tmp",
                 "alive",
                 "output",
+                "started",
                 "cancel",
                 "lease",
                 "result.json",
