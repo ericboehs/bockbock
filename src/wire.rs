@@ -186,7 +186,7 @@ impl Link {
                 return Err("silent upload".into());
             }
         }
-        self.contents(cache, &missing, false, None)?;
+        self.contents(cache, &missing, false, None, || {})?;
         last = clock();
         while self.incoming.is_empty() {
             if !self.read(time.tick())? && clock() - last > time.silence {
@@ -204,6 +204,7 @@ impl Link {
         blobs: &BTreeMap<String, u64>,
         send: bool,
         deadline: Option<Duration>,
+        mut check: impl FnMut(),
     ) -> Result<()> {
         let time = Timing::new();
         let mut last = clock();
@@ -223,6 +224,7 @@ impl Link {
             let mut left = size;
             let result = (|| -> Result<()> {
                 while left > 0 || (send && !self.empty()) {
+                    check();
                     if self.drained()
                         || clock() - last > time.silence
                         || if cancelled() {
@@ -383,7 +385,7 @@ pub fn far(mask: u32) -> Result<()> {
                 return Ok(end);
             }
             link.send(Frame::Results(list))?;
-            if link.contents(&cache, &blobs, true, None).is_err() {
+            if link.contents(&cache, &blobs, true, None, || {}).is_err() {
                 std::process::exit(76)
             }
         }
@@ -430,7 +432,10 @@ struct Session<'a> {
     copying: bool,
 }
 impl Session<'_> {
-    fn stop(&self) -> Option<Outcome> {
+    fn stop(&mut self) -> Option<Outcome> {
+        if self.req.status.is_none() && !self.req.cancel {
+            self.req.check_stdout(self.time.tick());
+        }
         if self.copying && p::CANCEL.load(Ordering::Relaxed) {
             return Some(Outcome::new(143, "cancelled while copying, nothing ran"));
         }
@@ -495,7 +500,11 @@ impl Session<'_> {
                 }
                 continue;
             }
-            if p::CANCEL.load(Ordering::Relaxed) && !cancel {
+            // A wait with broken stdout still needs to reach the existing job.
+            if p::CANCEL.load(Ordering::Relaxed)
+                && !cancel
+                && (ready || self.req.run.is_some() || self.req.write_error.is_none())
+            {
                 if !ready {
                     return Err("interrupted".into());
                 }
@@ -558,8 +567,10 @@ impl Session<'_> {
                         if missing.iter().any(|(h, n)| allowed.get(h) != Some(n)) {
                             return Ok(Outcome::new(2, "invalid content request"));
                         }
-                        let cache = &self.req.scratch.as_ref().unwrap().path;
-                        if let Err(e) = link.contents(cache, &missing, true, self.deadline) {
+                        let cache = self.req.scratch.as_ref().unwrap().path.clone();
+                        if let Err(e) = link.contents(&cache, &missing, true, self.deadline, || {
+                            self.req.check_stdout(tick)
+                        }) {
                             return self.transfer_error(&link, e, "copy failed");
                         }
                         self.heard = clock();
@@ -585,8 +596,10 @@ impl Session<'_> {
                             Ok(b) => b,
                             Err(e) => return Ok(Outcome::new(76, &e.to_string())),
                         };
-                        let cache = &self.req.scratch.as_ref().unwrap().path;
-                        if let Err(e) = link.contents(cache, &blobs, false, self.deadline) {
+                        let cache = self.req.scratch.as_ref().unwrap().path.clone();
+                        if let Err(e) = link.contents(&cache, &blobs, false, self.deadline, || {
+                            self.req.check_stdout(tick)
+                        }) {
                             return self.transfer_error(&link, e, "cannot receive results");
                         }
                         results = Some(list);

@@ -35,13 +35,24 @@ pub fn writable(fd: i32, timeout: Duration) -> bool {
     ready(fd, libc::POLLOUT, timeout)
 }
 pub fn ready(fd: i32, events: i16, timeout: Duration) -> bool {
+    events_on(fd, events, timeout) != 0
+}
+
+fn events_on(fd: i32, events: i16, timeout: Duration) -> i16 {
     let mut poll = libc::pollfd {
         fd,
         events,
         revents: 0,
     };
     // SAFETY: poll points to one writable pollfd. ERR/HUP also wake a blocked caller.
-    unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) > 0 }
+    unsafe {
+        libc::poll(&mut poll, 1, timeout.as_millis() as i32);
+    }
+    poll.revents
+}
+
+pub fn hung_up() -> bool {
+    events_on(1, libc::POLLOUT, Duration::ZERO) & (libc::POLLERR | libc::POLLHUP) != 0
 }
 
 pub fn fork() -> io::Result<i32> {

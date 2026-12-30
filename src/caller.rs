@@ -199,6 +199,8 @@ pub struct Request {
     #[serde(skip)]
     pub write_error: Option<String>,
     #[serde(skip)]
+    pub next_poll: Duration,
+    #[serde(skip)]
     pub dest: Option<Destination>,
     #[serde(skip)]
     pub scratch: Option<Scratch>,
@@ -218,18 +220,22 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     o.what.get_or_insert_with(|| name(Path::new(&o.args[0])));
     let id = crate::files::random()?[..8].to_owned();
     let s = Store::open()?;
-    let mut scratch = None;
+    let mut req = Request {
+        id,
+        ..Default::default()
+    };
     let mut dest = None;
     if o.on.is_some() && !o.no_copy {
         p::signals(false);
         let temp = Scratch::new(&s)?;
         let planned = Plan::new(&s, o.project.as_ref().unwrap(), &o.bring, mask, &temp.path);
+        req.check_stdout(Timing::new().tick());
         if p::CANCEL.load(Ordering::Relaxed) {
             return Ok(Outcome::new(143, "cancelled while copying, nothing ran"));
         }
         let (plan, target) = planned?;
         o.plan = Some(plan);
-        scratch = Some(temp);
+        req.scratch = Some(temp);
         dest = Some(target);
     }
     let call = Call {
@@ -238,12 +244,7 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
         offset: 0,
     };
     let budget = o.budget;
-    let req = Request {
-        id,
-        scratch,
-        run: Some(o),
-        ..Default::default()
-    };
+    req.run = Some(o);
     invoke(&s, call, req, mask, start, budget)
 }
 
@@ -571,6 +572,18 @@ pub fn serve(
 }
 
 impl Request {
+    fn failed_output(&mut self, error: String) {
+        self.write_error = Some(error);
+        p::CANCEL.store(true, Ordering::Relaxed);
+    }
+    pub fn check_stdout(&mut self, tick: Duration) {
+        if self.write_error.is_none() && clock() >= self.next_poll {
+            self.next_poll = clock() + tick;
+            if p::hung_up() {
+                self.failed_output(io::Error::from_raw_os_error(libc::EPIPE).to_string());
+            }
+        }
+    }
     pub fn announce(&mut self, link: &mut Link) -> Result<()> {
         if !self.announced {
             self.announced = true;
@@ -610,7 +623,9 @@ fn follow(
             loop {
                 match link.receive() {
                     Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
-                    Ok(Some(Frame::Cancel(true))) if result.is_none() => {
+                    Ok(Some(Frame::Cancel(true)))
+                        if result.is_none() && !dir.join("result.json").exists() =>
+                    {
                         let _lock = store.lock();
                         store::file(&dir.join("cancel"))?;
                     }
@@ -620,8 +635,11 @@ fn follow(
                     _ => std::process::exit(0),
                 }
             }
-        } else if p::CANCEL.load(Ordering::Relaxed) && !cancelled {
-            if result.is_none() {
+        } else {
+            r.check_stdout(time.tick());
+        }
+        if !link.far() && p::CANCEL.load(Ordering::Relaxed) && !cancelled {
+            if result.is_none() && !dir.join("result.json").exists() {
                 let _lock = store.lock();
                 store::file(&dir.join("cancel"))?;
             }
@@ -748,10 +766,7 @@ impl Link {
         match self.flush(tick) {
             Ok(n) => r.offset += n as u64,
             Err(e) if self.far() => return Err(e),
-            Err(e) => {
-                r.write_error = Some(e.to_string());
-                p::CANCEL.store(true, Ordering::Relaxed)
-            }
+            Err(e) => r.failed_output(e.to_string()),
         }
         Ok(())
     }
