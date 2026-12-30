@@ -62,6 +62,8 @@ bock run --on any ...                                  (step 5)
 
 A command may use any of these numbers itself. The last line on stderr always says which it was.
 
+When the command starts, the caller prints one line on stderr: `bock: started 7f3a9c2e`. Each `run` or `wait` prints it at most once, before the first output it shows; a `wait` for a job that has already started prints it right away. So a call that ended with 75 without this line left its job waiting in line. The line means that the command may have begun: a program that then can't be executed (126, 127) has it too. If the computer uses `front`, that command is what started. A job inside a job prints nothing.
+
 If a call can be continued, the command for it stands at the very end of that line, ready to copy: `bock: not finished (75); bock wait --for 540s 7f3a9c2e`.
 
 ## Files
@@ -77,6 +79,7 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `jobs/ID/alive` | locked by keeper and guard as long as one of them lives |
 | `jobs/ID/lease` | an empty file. The caller sets its time to say "I'm still here", which works on a full disk too |
 | `jobs/ID/cancel` | exists when somebody wants the job stopped |
+| `jobs/ID/started` | an empty file, made just before the command is let go. Only for telling the caller; nothing is decided by it |
 | `jobs/ID/output` | written directly by the command |
 | `jobs/ID/result.json` | exit code or reason. When it exists, the job is over and `output` is complete |
 | `history.jsonl` | one line per finished job: project, words, needs, waited, ran, measured use, how it ended. Never the command |
@@ -214,11 +217,14 @@ Every job has a lease of 2 minutes (15 if it was called with `--for`), and the c
 
 Ctrl-C, SIGTERM or SIGHUP to the caller cancels the job at once. The lease is for callers that can't say goodbye.
 
+If nobody can read the caller's stdout any more, because the program or the connection behind it is gone, the caller cancels the job too, within a second and not only when there is more output to print. This needs a stdout that can tell: a pipe, a socket or a terminal. A file or `/dev/null` never counts as gone. So `bock run ... | head -1` ends the job after its first line.
+
 ### What happens when
 
 | Event | Job waits | Job runs | Job is over |
 |---|---|---|---|
 | `cancel`, or the caller gets a signal | leaves the line, 143 | stopped, 143 | nothing |
+| nobody reads the caller's stdout any more | cancelled at once | cancelled at once | nothing |
 | caller dies | after 2 minutes: leaves the line | after 2 minutes: stopped | nothing |
 | time limit (`--limit`, default 1 hour of running) | doesn't count yet | stopped, 143 | nothing |
 | keeper dies | the next look takes it out; 76, "never started" | the guard stops the command; 76 | nothing |
