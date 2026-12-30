@@ -1236,18 +1236,28 @@ fn disconnect_both_ways() {
 }
 #[test]
 fn cancel_copy() {
-    let p = Pair::new();
-    let job = p
-        .run(&[], "true")
-        .env("MODE", "pause")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    until(|| p.far.root.join("paused").exists());
-    signal(job.id() as i32, libc::SIGTERM);
-    let o = job.wait_with_output().unwrap();
-    assert_eq!(o.status.code(), Some(143), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stderr).contains("cancelled while copying, nothing ran"));
+    for broken in [true, false] {
+        let p = Pair::new();
+        let mut job = p
+            .run(&[], "true")
+            .env("MODE", "pause")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        until(|| p.far.root.join("paused").exists());
+        if broken {
+            drop(job.stdout.take());
+        } else {
+            signal(job.id() as i32, libc::SIGTERM);
+        }
+        let o = job.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(143), "{o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("cancelled while copying, nothing ran")
+        );
+        assert!(!String::from_utf8_lossy(&o.stderr).contains("bock: started "));
+    }
 }
 #[test]
 fn long_upload() {
@@ -1284,11 +1294,12 @@ fn disk_error() {
 }
 #[test]
 fn interrupted_return_allows_later_wait() {
-    let p = Pair::new();
-    let ssh = p.local.root.join("pause-results");
-    write(
-        &ssh,
-        r#"#!/usr/bin/perl
+    for broken in [true, false] {
+        let p = Pair::new();
+        let ssh = p.local.root.join("pause-results");
+        write(
+            &ssh,
+            r#"#!/usr/bin/perl
 $| = 1;
 $ENV{BOCK_HOME} = "$ENV{FAR}/state";
 $ENV{HOME} = $ENV{FAR};
@@ -1304,38 +1315,53 @@ while (<$peer>) {
     }
 }
 "#,
-    );
-    private(&ssh, 0o700);
-    let job = p
-        .run(&["--bring", "out"], "printf result >out")
-        .env("BOCK_SSH", ssh)
-        .env("BOCK_TEST_SILENCE_MS", "65000")
-        .env("BOCK_TEST_LEASE_MS", "70000")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let part = format!(".part-{}", job.id());
-    until(|| {
-        fs::read_dir(&p.local.state)
-            .unwrap()
-            .flatten()
-            .any(|d| d.path().join(&part).exists())
-    });
-    signal(job.id() as i32, libc::SIGINT);
-    write(&p.far.root.join("resume"), "");
-    let o = job.wait_with_output().unwrap();
-    assert_eq!(o.status.code(), Some(143), "{o:?}");
-    let id = completed(&p);
-    let msg = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        msg.contains(&format!(
-            "command exited (0); results not brought (143); bock wait {id}"
-        )),
-        "{msg}"
-    );
-    assert!(!p.repo.join("out").exists());
-    check(p.cmd().args(["wait", &id]), 0);
-    assert_eq!(read(p.repo.join("out")), "result");
+        );
+        private(&ssh, 0o700);
+        let mut job = p
+            .run(&["--bring", "out"], "printf result >out")
+            .stdout(Stdio::piped())
+            .env("BOCK_SSH", ssh)
+            .env("BOCK_TEST_SILENCE_MS", "65000")
+            .env("BOCK_TEST_LEASE_MS", "70000")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let part = format!(".part-{}", job.id());
+        until(|| {
+            fs::read_dir(&p.local.state)
+                .unwrap()
+                .flatten()
+                .any(|d| d.path().join(&part).exists())
+        });
+        if broken {
+            drop(job.stdout.take());
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        } else {
+            signal(job.id() as i32, libc::SIGINT);
+        }
+        write(&p.far.root.join("resume"), "");
+        let o = job.wait_with_output().unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(if broken { 76 } else { 143 }),
+            "{o:?}"
+        );
+        let id = completed(&p);
+        let msg = String::from_utf8_lossy(&o.stderr);
+        if broken {
+            assert!(msg.contains("output failed"), "{msg}");
+        } else {
+            assert!(
+                msg.contains(&format!(
+                    "command exited (0); results not brought (143); bock wait {id}"
+                )),
+                "{msg}"
+            );
+        }
+        assert!(!p.repo.join("out").exists());
+        check(p.cmd().args(["wait", &id]), 0);
+        assert_eq!(read(p.repo.join("out")), "result");
+    }
 }
 #[test]
 fn drain_after_cancel() {

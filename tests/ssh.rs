@@ -67,6 +67,21 @@ case ${MODE:-} in
         perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
         exit
     fi;;
+  cut-output|between)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        # Break only far's stdout. Keep its stdin open while the silent
+        # job runs, so checking the wrong fd would really cancel the job.
+        "$BIN" far | while IFS= read -r line; do
+            printf '%s\n' "$line"
+            if test "$line" = '"started"'; then
+                touch "$FAR/cut"
+                break
+            fi
+        done
+        exit
+    fi
+    perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
+    exit;;
   ignored) export BOCK_TEST_FAR_HELPER=1; exec perl "$FAR/peer" "$TEST_EXE" --nocapture --exact far_reaps_with_ignored_sigchld;;
   late)
     # Accept the request before delaying startup. Otherwise a busy host can
@@ -326,7 +341,9 @@ fn cut_waiting_running_and_finished() {
             b.end(143);
         }
         p.release();
-        prefix.extend(run.end(0).stdout);
+        let o = run.end(0);
+        notices(&o, dir.file_name().unwrap().to_str());
+        prefix.extend(o.stdout);
         assert!(p.connections().len() >= 2);
         assert_eq!(prefix, b"firstlast");
         assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
@@ -940,6 +957,194 @@ fn restart() {
     says(&b.end(76), "never started, safe to run again");
     assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"once\n");
 }
+fn notices(o: &Output, id: Option<&str>) {
+    let log = std::str::from_utf8(&o.stderr).unwrap();
+    let lines: Vec<_> = log
+        .lines()
+        .filter_map(|l| l.strip_prefix("bock: started "))
+        .collect();
+    assert_eq!(lines, id.into_iter().collect::<Vec<_>>(), "{log}");
+    assert!(
+        !log.lines().last().unwrap().starts_with("bock: started "),
+        "{log}"
+    );
+}
+
+fn launch(p: &Pair, far: bool) -> Command {
+    let mut c = p.cmd(&["run"]);
+    if far {
+        c.args(["--on", "studio", "--no-copy"]);
+    }
+    c
+}
+#[test]
+fn started_order() {
+    for far in [false, true] {
+        let p = Pair::new();
+        let (mut read, write) = std::io::pipe().unwrap();
+        let code = launch(&p, far)
+            .args(["--", "sh", "-c", "echo $BOCK_JOB; \"$BIN\" run -- true"])
+            .stdout(write.try_clone().unwrap())
+            .stderr(write)
+            .status()
+            .unwrap();
+        assert!(code.success());
+        let mut log = String::new();
+        read.read_to_string(&mut log).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert_eq!(lines[0], format!("bock: started {}", lines[1]));
+        assert_eq!(lines[2], "bock: command exited (0)");
+    }
+}
+#[test]
+fn started_after_pause() {
+    for far in [false, true] {
+        let p = Pair::new();
+        let h = if far { &p.far } else { &p.local };
+        h.call(&["pause", "1m"], 0);
+        let log = h.root.join("err");
+        let mut job = launch(&p, far)
+            .args([
+                "--limit",
+                "10s",
+                "--",
+                "sh",
+                "-c",
+                "while ! test -f go; do sleep .05; done",
+            ])
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let entry = h.find("sh");
+        let id = entry["id"].as_str().unwrap();
+        elapsed(200);
+        assert!(fs::read(&log).unwrap().is_empty());
+        h.call(&["resume"], 0);
+        until(|| fs::metadata(&log).unwrap().len() > 0);
+        let first = fs::read_to_string(&log).unwrap();
+        write(&h.root.join("go"), "");
+        assert!(job.wait().unwrap().success());
+        assert_eq!(first, format!("bock: started {id}\n"));
+    }
+}
+#[test]
+fn started_codes() {
+    for far in [false, true] {
+        let p = Pair::new();
+        let h = if far { &p.far } else { &p.local };
+        for (args, code) in [
+            (&["--", "true"][..], 0),
+            (&["--", "."], 126),
+            (&["--", "./no-such-command"], 127),
+            (&["--limit", "1s", "--", "sleep", "10"], 143),
+            (&["--cpu", "999", "--", "true"], 2),
+        ] {
+            let o = call(launch(&p, far).args(args), code);
+            let log = String::from_utf8_lossy(&o.stderr);
+            let id = log.lines().next().unwrap().strip_prefix("bock: started ");
+            assert_eq!(id.is_some(), code != 2, "{log}");
+            notices(&o, id);
+            if let Some(id) = id {
+                assert!(h.state.join("jobs").join(id).join("started").is_file());
+            }
+        }
+    }
+}
+#[test]
+fn started_reconnect() {
+    let p = Pair::new();
+    let r = Running::start(
+        p.run("while ! test -f go; do sleep .05; done; echo done")
+            .env("MODE", "cut-output")
+            .env("BOCK_TEST_SILENCE_MS", "3000")
+            .env("BOCK_TEST_LEASE_MS", "9000"),
+    );
+    until(|| p.far.root.join("cut").exists());
+    until(|| {
+        fs::read_to_string(p.far.root.join("retry"))
+            .is_ok_and(|s| s.contains("\"started\"") || s.contains("\"end\""))
+    });
+    p.release();
+    let o = r.end(0);
+    assert_eq!(o.stdout, b"done\n");
+    let id = fs::read_dir(p.far.state.join("jobs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    notices(&o, id.to_str());
+}
+#[test]
+fn silent_broken_pipe() {
+    for far in [false, true] {
+        for queued in [false, true] {
+            let p = Pair::new();
+            let h = if far { &p.far } else { &p.local };
+            if queued {
+                h.call(&["pause", "1m"], 0);
+            }
+            let mut r = Running::start(launch(&p, far).env("BOCK_TEST_LEASE_MS", "30000").args([
+                "--limit",
+                "10s",
+                "--",
+                "sh",
+                "-c",
+                "echo $$ >ready; exec sleep 15",
+            ]));
+            let job = h.find("sh");
+            let pid = (!queued).then(|| h.pid("ready"));
+            drop(r.child().stdout.take());
+            let start = Instant::now();
+            until(|| {
+                r.child().try_wait().unwrap().is_some() || start.elapsed() > Duration::from_secs(5)
+            });
+            let quick = r.child().try_wait().unwrap().is_some();
+            if !quick {
+                signal(r.child().id() as i32, libc::SIGTERM);
+            }
+            let o = r.end(143);
+            notices(&o, if queued { None } else { job["id"].as_str() });
+            assert!(quick && h.empty());
+            assert!(!pid.is_some_and(live));
+            assert_eq!(h.root.join("ready").exists(), !queued);
+        }
+    }
+}
+#[test]
+fn closed_during_login() {
+    let p = Pair::new();
+    let mut r = Running::start(
+        p.run("touch bad")
+            .env("MODE", "slow")
+            .env("BOCK_TEST_SILENCE_MS", "15000"),
+    );
+    until(|| !p.connections().is_empty());
+    drop(r.child().stdout.take());
+    let o = r.end(2);
+    says(&o, "interrupted");
+    notices(&o, None);
+    assert!(!p.far.root.join("bad").exists());
+}
+#[test]
+fn closed_between_connections() {
+    let p = Pair::new();
+    let mut r = Running::start(
+        p.run("echo $$ > ready; exec sleep 10")
+            .env("MODE", "between")
+            .env("BOCK_TEST_RETRY_MS", "5000")
+            .env("BOCK_TEST_LEASE_MS", "3200"),
+    );
+    let pid = p.far.pid("ready");
+    until(|| p.far.root.join("cut").exists() && !live(p.connections()[0]));
+    drop(r.child().stdout.take());
+    let o = r.end(76);
+    says(&o, "disconnected; job will stop when lease expires");
+    assert_eq!(p.connections().len(), 1);
+    until(|| p.far.empty());
+    assert!(!live(pid));
+}
 fn number(o: &Output) -> &str {
     std::str::from_utf8(&o.stderr)
         .unwrap()
@@ -952,7 +1157,7 @@ fn number(o: &Output) -> &str {
 }
 #[test]
 fn budget_and_resume() {
-    for (far, queued) in [(false, false), (true, false), (true, true)] {
+    for (far, queued) in [(false, false), (true, false), (true, true), (false, true)] {
         let p = Pair::new();
         let h = if far { &p.far } else { &p.local };
         let mut blocker =
@@ -960,13 +1165,14 @@ fn budget_and_resume() {
         if queued {
             h.pid("held");
         }
-        let mut cmd = p.cmd(&["run", "--for", "2s"]);
+        let mut cmd = p.cmd(&["run", "--for", "1s"]);
         cmd.env("BOCK_TEST_LEASE_MS", "1600");
         if far {
             cmd.args(["--on", "studio", "--no-copy"]);
         }
         let o = call(cmd.args(["--", "sh", "-c", GATE]), 75);
         let id = number(&o);
+        notices(&o, (!queued).then_some(id));
         let lease = h.state.join("jobs").join(id).join("lease");
         elapsed(2100);
         assert!(!lease.parent().unwrap().join("result.json").exists());
@@ -980,9 +1186,15 @@ fn budget_and_resume() {
         h.pid("ready");
         write(&h.root.join("go"), "");
         let mut all = o.stdout.clone();
-        all.extend(w.end(0).stdout);
+        let resumed = w.end(0);
+        notices(&resumed, Some(id));
+        all.extend(resumed.stdout);
         assert_eq!(all, b"firstlast");
-        assert!(call(&mut p.cmd(&["wait", id]), 0).stdout.is_empty());
+        let done = call(&mut p.cmd(&["wait", id]), 0);
+        notices(&done, Some(id));
+        assert!(done.stdout.is_empty());
+        fs::remove_file(lease.parent().unwrap().join("started")).unwrap();
+        notices(&call(&mut p.cmd(&["wait", id]), 0), None);
     }
 }
 #[test]
