@@ -62,7 +62,7 @@ bock run --on any ...                                  (step 5)
 
 A command may use any of these numbers itself. The last line on stderr always says which it was.
 
-When the command starts, the caller prints one line on stderr: `bock: started 7f3a9c2e`. Each `run` or `wait` prints it at most once, before the first output it shows; a `wait` for a job that has already started prints it right away. So a call that ended with 75 without this line left its job waiting in line. The line means that the command may have begun: a program that then can't be executed (126, 127) has it too. If the computer uses `front`, that command is what started. A job inside a job prints nothing.
+When the command starts, the caller prints one line on stderr: `bock: started 7f3a9c2e`. Each `run` or `wait` prints it at most once, before the first output it shows; a `wait` for a job that has already started prints it right away. So a call that ended with 75 without this line has, as a rule, left its job waiting in line. Only the line itself is a proof, not its absence: on a full disk, with a stderr nobody reads or over a connection that just broke, it can be missing. It means that the command may have begun: a program that then can't be executed (126, 127) has it too. If the computer uses `front`, that command is what started. A job inside a job prints nothing.
 
 If a call can be continued, the command for it stands at the very end of that line, ready to copy: `bock: not finished (75); bock wait --for 540s 7f3a9c2e`.
 
