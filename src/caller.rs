@@ -713,10 +713,18 @@ fn follow(
                     link.send(Frame::Heartbeat(true))?
                 } else {
                     next = clock() + time.tick();
+                    if env::var_os("BOCK_TEST_FOLLOW_GATE").is_some() && result.is_none() {
+                        store::file(&dir.join("unconfirmed"))?;
+                        crate::folders::gate("BOCK_TEST_FOLLOW_GATE")?;
+                    }
                 }
             }
         }
         if link.empty() {
+            if link.far() && !admitted && result.is_none() {
+                sleep(time.tick());
+                continue;
+            }
             let n = if cancelled { 0 } else { output.read(&mut buf)? };
             // The guard creates the marker before the command can write.
             // Check after reading, even at EOF with a result already in hand.

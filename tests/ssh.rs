@@ -46,6 +46,18 @@ export HOME="$FAR" BOCK_HOME="$FAR/state"
 unset MESSAGE BOCK_JOB
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+  ordered)
+    if mkdir "$FAR/once" 2>/dev/null; then
+        export BOCK_TEST_ADMIT_GATE="$FAR/gate" BOCK_TEST_FOLLOW_GATE="$FAR/follow"
+        "$BIN" far | while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$FAR/frames"
+            printf '%s\n' "$line"
+            case "$line" in '{"output":'*) break;; esac
+        done
+    else
+        tee "$FAR/retry-request" | perl "$FAR/peer" "$BIN" far | tee "$FAR/retry"
+    fi
+    exit;;
   admit)
     if mkdir "$FAR/once" 2>/dev/null; then
         export BOCK_TEST_ADMIT_GATE="$FAR/gate"
@@ -349,6 +361,48 @@ fn cut_waiting_running_and_finished() {
         assert_eq!(fs::read(p.far.root.join("count")).unwrap(), b"1\n");
     }
 }
+#[test]
+fn admission_before_started_and_output() {
+    let p = Pair::new();
+    let lock = |name| {
+        let f = fs::File::create(p.far.root.join(name)).unwrap();
+        f.lock().unwrap();
+        f
+    };
+    let admit = lock("gate");
+    let follow = lock("follow");
+    let run = Running::start(
+        p.run(GATE)
+            .env("MODE", "ordered")
+            .env("BOCK_TEST_SILENCE_MS", "15000")
+            .env("BOCK_TEST_LEASE_MS", "30000"),
+    );
+    until(|| {
+        fs::read_dir(p.far.state.join("jobs")).is_ok_and(|mut jobs| {
+            jobs.any(|d| d.unwrap().path().join("unconfirmed").exists())
+        })
+    });
+    drop(admit);
+    p.far.pid("ready");
+    let dir = p.dir();
+    until(|| fs::metadata(dir.join("output")).unwrap().len() == 5);
+    drop(follow);
+    p.reattached();
+    p.release();
+    let o = run.end(0);
+    assert_eq!(o.stdout, b"firstlast");
+    let frames = fs::read_to_string(p.far.root.join("frames")).unwrap();
+    let mut lines = frames.lines();
+    assert_eq!(lines.next(), Some(r#"{"bock":8}"#));
+    assert_eq!(lines.next(), Some(r#"{"heartbeat":true}"#), "{frames}");
+    assert!(lines.any(|l| l == r#""started""#), "{frames}");
+    assert!(lines.any(|l| l == r#"{"output":5}"#), "{frames}");
+    let retry = fs::read_to_string(p.far.root.join("retry-request")).unwrap();
+    let req: Value = serde_json::from_str(retry.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(req["id"], dir.file_name().unwrap().to_str().unwrap());
+    assert!(req["run"].is_null());
+}
+
 #[test]
 fn cut_before_admission() {
     let p = Pair::new();
