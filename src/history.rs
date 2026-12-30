@@ -1,5 +1,6 @@
 use crate::{
     Result,
+    caller::valid_program,
     store::{self, Outcome, Store},
 };
 use serde::Deserialize;
@@ -16,6 +17,8 @@ struct Job {
     id: serde_json::Value,
     #[serde(default)]
     label: serde_json::Value,
+    #[serde(default)]
+    program: serde_json::Value,
     project: String,
     what: String,
     cpu: u64,
@@ -53,6 +56,8 @@ struct Recent {
     outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    program: Option<String>,
 }
 
 fn median(v: &mut [u64]) -> u64 {
@@ -138,6 +143,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
                         cpu: job.cpu,
                         mem_gb: job.mem_gb,
                         outcome: outcome(&result),
+                        program: job.program.as_str().filter(|s| valid_program(s)).map(clean),
                         label: job.label.as_str().filter(|s| !s.is_empty()).map(clean),
                     },
                 );

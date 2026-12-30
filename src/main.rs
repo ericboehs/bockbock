@@ -71,6 +71,7 @@ run NAME [OPTIONS] [-- WORDS ...]   append words to a job from .bock.toml at the
   [--here | --on NAME] [--no-copy | --bring PATH ...] [--for DURATION] [--env NAME]
   [--project NAME] [--what WORDS] [--cpu N] [--mem GB] [--alone] [--now | --night]
   [--label TEXT]                    mark the job in JSON only (default: BOCK_LABEL)
+  [--program NAME]                  name in JSON only (empty disables guessing)
   [--limit Ns|Nm|Nh] [--use NAME]   reserve one numbered thing from [things] in room.toml
 status [--json] [--on NAME]       show the current room (including [[hours]] in room.toml)
 pause [--on NAME] Ns|Nm|Nh         stop new starts for up to 24h; running jobs continue
@@ -107,7 +108,7 @@ cancel ID
             }
         }
         ("far", []) => wire::far(mask)?,
-        ("status" | "output" | "history" | "pause" | "resume" | "forget", _) => {
+        ("status" | "output" | "history" | "recent" | "pause" | "resume" | "forget", _) => {
             use status::Query::*;
             let mut args: Vec<_> = rest.iter().map(String::as_str).collect();
             let on = args
@@ -119,7 +120,7 @@ cancel ID
             let query = match (action.as_str(), args) {
                 ("output", _) => status::output(args)?,
                 ("history", []) => History(false),
-                ("history", ["--json"]) => History(true),
+                ("history" | "recent", ["--json"]) => History(true),
                 ("status", []) => Status(false),
                 ("status", ["--json"]) => Status(true),
                 ("pause", [d]) => Pause(caller::duration(d)?.as_secs()),

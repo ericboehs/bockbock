@@ -37,6 +37,8 @@ pub struct Options {
     what: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    program: Option<String>,
     cpu: Option<u64>,
     mem: Option<u64>,
     #[serde(rename = "use")]
@@ -48,20 +50,27 @@ pub struct Options {
 }
 
 impl Options {
+    fn check_program(&mut self) -> Result<()> {
+        self.program = self.program.take().filter(|s| !s.is_empty());
+        if self.program.as_deref().is_some_and(|s| !valid_program(s)) {
+            return Err("program must start with a letter or digit and use 1-40 characters from A-Z a-z 0-9 . _ + -".into());
+        }
+        Ok(())
+    }
     fn check_label(&mut self) -> Result<()> {
-        if let Some(s) = &self.label {
-            if s.contains(char::is_control) || s.chars().count() > 128 {
-                return Err("label must be at most 128 characters without controls".into());
-            }
-            if s.is_empty() {
-                self.label = None;
-            }
+        self.label = self.label.take().filter(|s| !s.is_empty());
+        if let Some(s) = &self.label
+            && (s.contains(char::is_control) || s.chars().count() > 128)
+        {
+            return Err("label must be at most 128 characters without controls".into());
         }
         Ok(())
     }
 }
 
 mod named;
+mod program;
+pub use program::valid_program;
 pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     let mut name = None;
     let args = if let Some(sep) = rest.iter().position(|s| s == "--") {
@@ -96,6 +105,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
                 );
             }
             Long("project") => o.project = Some(parser.value()?.string()?),
+            Long("program") => o.program = Some(parser.value()?.string()?),
             Long("label") => o.label = Some(parser.value()?.string()?),
             Long("what") => o.what = Some(parser.value()?.string()?),
             Long("cpu") => o.cpu = Some(parser.value()?.parse()?),
@@ -114,6 +124,8 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     } else if o.args.first().is_none_or(String::is_empty) {
         return Err("expected -- PROGRAM".into());
     }
+    o.program = o.program.or_else(|| program::program(&o.args));
+    o.check_program()?;
     if o.label.is_none() {
         o.label = env::var_os("BOCK_LABEL").map(|s| s.string()).transpose()?;
     }
@@ -454,17 +466,21 @@ pub fn serve(
                 return Ok(Outcome::failed(&o.args[0], err));
             }
 
+            o.check_program()?;
             o.check_label()?;
             let mut request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
             if let Some(n) = &o.thing {
                 request["use"] = n.clone().into();
             }
-            if let Some(label) = &o.label {
-                request["label"] = label.clone().into();
-            }
-            if let Some(token) = &r.token {
-                request["token"] = token.clone().into();
+            for (key, value) in [
+                ("label", &o.label),
+                ("program", &o.program),
+                ("token", &r.token),
+            ] {
+                if let Some(s) = value {
+                    request[key] = s.clone().into();
+                }
             }
             if let Some(key) = copy {
                 request["copy"] = key.into()
@@ -506,6 +522,7 @@ pub fn serve(
                     alone: o.alone,
                     since: 0, // Set by the keeper at admission.
                     label: o.label,
+                    program: o.program,
                     warm: o.plan.as_ref().map(|p| p.name.clone()),
                 };
                 if !exists {
