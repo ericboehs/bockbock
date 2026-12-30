@@ -604,13 +604,81 @@ fn answer(mut r: Running, code: i32) {
     assert_eq!(end["end"]["code"], code, "{data}");
 }
 #[test]
+fn program_metadata() {
+    for remote in [false, true] {
+        let p = Pair::new();
+        let (home, on) = if remote {
+            (&p.far, &["--on", "studio"][..])
+        } else {
+            (&p.local, &[][..])
+        };
+        let query = |action| {
+            let out = call(&mut p.cmd(&[&[action, "--json"][..], on].concat()), 0);
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let run = |opts: &[&str]| {
+            p.cmd(
+                &[
+                    &["run"][..],
+                    on,
+                    opts,
+                    &["--", "sh", "-c", "TOKEN=abc123 exec sleep 60"],
+                ]
+                .concat(),
+            )
+        };
+        for bad in ["-test", ".test", "a/b", "bad name", "é", &"a".repeat(41)] {
+            says(&call(&mut run(&["--program", bad]), 2), "program");
+        }
+        assert!(p.connections().is_empty());
+        for (opts, want) in [
+            (&[][..], Some("sleep")),
+            (&["--program", "Shop.1_+-"][..], Some("Shop.1_+-")),
+            (&["--program", ""][..], None),
+        ] {
+            home.call(&["pause", "1h"], 0);
+            let job = Running::start(&mut run(opts));
+            let entry = home.find("sh");
+            let expected = want.map(Value::from);
+            assert_eq!(entry.get("program"), expected.as_ref());
+            assert_eq!(
+                query("status")["waiting"][0].get("program"),
+                expected.as_ref()
+            );
+            home.call(&["resume"], 0);
+            until(|| home.status()["running"][0]["id"] == entry["id"]);
+            assert_eq!(
+                query("status")["running"][0].get("program"),
+                expected.as_ref()
+            );
+            call(&mut p.cmd(&["cancel", entry["id"].as_str().unwrap()]), 0);
+            job.end(143);
+            let history = fs::read_to_string(home.state.join("history.jsonl")).unwrap();
+            let last: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+            assert_eq!(last["job"].get("program"), expected.as_ref());
+            for action in ["recent", "history"] {
+                let row = &query(action)["recent"][0];
+                assert_eq!(row["id"], entry["id"]);
+                assert_eq!(row.get("program"), expected.as_ref());
+            }
+        }
+    }
+}
+
+#[test]
 fn label_validation() {
     let p = Pair::new();
-    for label in ["bad\n".to_owned(), "é".repeat(129)] {
-        call(p.run("touch bad").env("BOCK_LABEL", &label), 2);
+    for (field, label) in [
+        ("label", "bad\n".to_owned()),
+        ("label", "é".repeat(129)),
+        ("program", "bad/name".to_owned()),
+    ] {
+        if field == "label" {
+            call(p.run("touch bad").env("BOCK_LABEL", &label), 2);
+        }
         assert!(p.connections().is_empty());
         let mut r = far_request(&p);
-        let request = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","label":label,"args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
+        let request = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test",(field):label,"args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
         writeln!(r.child().stdin.as_mut().unwrap(), "{request}").unwrap();
         let reply: Value = serde_json::from_slice(&r.end(0).stdout).unwrap();
         assert_eq!(reply["refused"]["code"], 2, "{reply}");

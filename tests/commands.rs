@@ -3,6 +3,27 @@ use common::*;
 use std::{fs, os::unix::fs::symlink, process::Stdio};
 
 #[test]
+fn named_program() {
+    let h = Home::new();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&h.root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    write(
+        &h.root.join(".bock.toml"),
+        "[jobs.shop]\nrun=['env','TOKEN=abc123','true']",
+    );
+    h.call(&["run", "shop"], 0);
+    let history: serde_json::Value =
+        serde_json::from_slice(&h.call(&["history", "--json"], 0).stdout).unwrap();
+    assert_eq!(history["recent"][0]["program"], "true");
+}
+
+#[test]
 fn labels() {
     let max = "é🦀".repeat(64);
     for (var, option, want) in [
