@@ -188,6 +188,8 @@ pub struct Request {
     pub token: Option<String>,
     #[serde(skip)]
     pub followed: bool,
+    #[serde(skip)]
+    pub announced: bool,
     pub run: Option<Options>,
     pub status: Option<crate::status::Query>,
     #[serde(default)]
@@ -568,6 +570,21 @@ pub fn serve(
     }))
 }
 
+impl Request {
+    pub fn announce(&mut self, link: &mut Link) -> Result<()> {
+        if !self.announced {
+            self.announced = true;
+            if link.far() {
+                link.send(Frame::Started)?;
+            } else if p::writable(2, Duration::ZERO) {
+                let line = format!("bock: started {}\n", self.id);
+                let _ = io::stderr().write_all(line.as_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
 fn follow(
     store: &Store,
     r: &mut Request,
@@ -582,6 +599,7 @@ fn follow(
     let time = Timing::new();
     let mut next = clock();
     let mut look = next;
+    let marker = dir.join("started");
     let mut admitted = false;
     let mut dead = None;
     let mut cancelled = false;
@@ -644,6 +662,9 @@ fn follow(
             && deadline.is_some_and(|t| clock() >= t)
             && (result.is_none() || !link.empty())
         {
+            if !r.announced && marker.exists() {
+                r.announce(link)?;
+            }
             lease.set_modified(SystemTime::now())?;
             return Ok(Outcome::retry(75, "not finished", &r.id));
         }
@@ -665,6 +686,11 @@ fn follow(
         }
         if link.empty() {
             let n = if cancelled { 0 } else { output.read(&mut buf)? };
+            // The guard creates the marker before the command can write.
+            // Check after reading, even at EOF with a result already in hand.
+            if !r.announced && marker.exists() {
+                r.announce(link)?;
+            }
             if n != 0 {
                 if link.far() {
                     link.send(Frame::Output(n))?
@@ -673,7 +699,7 @@ fn follow(
             } else if let Some(end) = result {
                 r.followed = true;
                 return Ok(end);
-            } else {
+            } else if link.empty() {
                 sleep(time.tick());
                 continue;
             }

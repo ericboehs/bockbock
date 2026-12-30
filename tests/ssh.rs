@@ -72,7 +72,7 @@ case ${MODE:-} in
     # Accept the request before delaying startup. Otherwise a busy host can
     # time out during login, before there is even a submission to resume.
     exec perl "$FAR/peer" sh -ec '
-        echo "{\"bock\":7}"
+        echo "{\"bock\":8}"
         read -r hello; IFS= read -r request
         sleep "$DELAY"
         { printf "%s\n" "$hello" "$request"; cat; } | "$BIN" far | { read -r hello; cat; }
@@ -88,7 +88,7 @@ case ${MODE:-} in
         exit
     fi;;
   long|unconfirmed)
-    echo '{"bock":7}'
+    echo '{"bock":8}'
     read -r hello; read -r request
     echo "$request" >> "$FAR/requests"
     read -r beat
@@ -104,11 +104,11 @@ case ${MODE:-} in
     exit;;
   slow) exec sleep 10;;
   banner) echo welcome; echo greeting;;
-  version) echo '{"bock":6}'; exit 0;;
+  version) echo '{"bock":7}'; exit 0;;
   fail) echo 'no route' >&2; exit 255;;
   pending)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":7}'
+        echo '{"bock":8}'
         read -r hello; read -r request
         printf '%s\n' "$request" > "$FAR/request"
         touch "$FAR/sent"
@@ -117,7 +117,7 @@ case ${MODE:-} in
     fi;;
   first|blind|junk|down)
     if mkdir "$FAR/once" 2>/dev/null; then
-        echo '{"bock":7}'
+        echo '{"bock":8}'
         read -r hello; read -r request
         if test "$MODE" = blind; then
             printf '%s\n' "$hello" "$request" | perl "$FAR/peer" "$BIN" far >/dev/null
@@ -132,7 +132,7 @@ case ${MODE:-} in
         exit 0
     fi
     test "$MODE" != down || exit 255;;
-  controls) echo '{"bock":7}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
+  controls) echo '{"bock":8}'; read -r hello; read -r request; echo '{"end":{"code":3,"reason":"a\u001bb"}}'; exit 0;;
 esac
 exec perl "$FAR/peer" "$BIN" far
 "##,
@@ -508,7 +508,7 @@ fn far_request(p: &Pair) -> Running {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":7}\n");
+    assert_eq!(hello, "{\"bock\":8}\n");
     r.child()
         .stdin
         .as_mut()
@@ -766,11 +766,11 @@ fn things_wire_mismatch() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":7}\n");
+    assert_eq!(hello, "{\"bock\":8}\n");
     let payload = json!({"id":"abcd1234","offset":0,"run":{"project":"shop","what":"test","args":["touch","bad"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
     writeln!(
         r.child().stdin.as_mut().unwrap(),
-        "{{\"bock\":6}}\n{payload}"
+        "{{\"bock\":7}}\n{payload}"
     )
     .unwrap();
     says(&r.end(2), message);
@@ -1000,7 +1000,7 @@ fn teardown_stopped_peer() {
     BufReader::new(r.child().stdout.as_mut().unwrap())
         .read_line(&mut hello)
         .unwrap();
-    assert_eq!(hello, "{\"bock\":7}\n");
+    assert_eq!(hello, "{\"bock\":8}\n");
     let pid = p.peer();
     let stopped = Stopped::new(pid);
     drop(p);

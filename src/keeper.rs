@@ -293,8 +293,8 @@ impl Task<'_> {
             l.q.jobs[i].guard = Some(p::identify(group, group)?);
             l.q.jobs[i].command = Some(p::identify(child, group)?);
             l.save()?;
-            let cancel = self.store.dir(&self.job.id).join("cancel");
-            let Some(start) = release_unless_cancelled(&cancel, &mut control, &mut go)? else {
+            let dir = self.store.dir(&self.job.id);
+            let Some(start) = release_unless_cancelled(&dir, &mut control, &mut go)? else {
                 return Ok(());
             };
             start
@@ -346,24 +346,26 @@ fn retry(k: ErrorKind) -> bool {
     )
 }
 fn release_unless_cancelled(
-    cancel: &std::path::Path,
+    dir: &std::path::Path,
     control: &mut UnixStream,
     gate: &mut UnixStream,
 ) -> Result<Option<Duration>> {
-    if cancel.try_exists()? {
+    if dir.join("cancel").try_exists()? {
         control.write_all(&[0])?;
         return Ok(None);
     }
-    release(control, gate)
+    release(control, gate, &dir.join("started"))
 }
 #[test]
 fn cancel_before_release_keeps_gate_closed() {
     let marker = std::env::temp_dir().join(crate::files::random().unwrap());
-    File::create_new(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    File::create_new(marker.join("cancel")).unwrap();
     let (mut keeper, mut control) = UnixStream::pair().unwrap();
     let (mut go, mut gate) = UnixStream::pair().unwrap();
     let released = release_unless_cancelled(&marker, &mut control, &mut go).unwrap();
-    std::fs::remove_file(marker).unwrap();
+    assert!(!marker.join("started").exists());
+    std::fs::remove_dir_all(marker).unwrap();
     drop((go, control));
     assert!(released.is_none());
     assert_eq!(gate.read(&mut [0]).unwrap(), 0);
@@ -371,12 +373,17 @@ fn cancel_before_release_keeps_gate_closed() {
     keeper.read_exact(&mut b).unwrap();
     assert_eq!(b, [0]);
 }
-fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<Option<Duration>> {
+fn release(
+    control: &mut UnixStream,
+    gate: &mut UnixStream,
+    marker: &std::path::Path,
+) -> Result<Option<Duration>> {
     control.set_nonblocking(true)?;
     if !matches!(control.read(&mut [0]),Err(e) if e.kind()==ErrorKind::WouldBlock) {
         return Ok(None);
     }
     control.set_nonblocking(false)?;
+    let _ = File::create_new(marker);
     let start = clock();
     gate.write_all(&[1])?;
     control.write_all(&[1])?;
@@ -387,7 +394,9 @@ fn release(control: &mut UnixStream, gate: &mut UnixStream) -> Result<Option<Dur
 fn reports_release() {
     let (mut keeper, mut control) = UnixStream::pair().unwrap();
     let (mut go, mut gate) = UnixStream::pair().unwrap();
-    assert!(release(&mut control, &mut go).unwrap().is_some());
+    let marker = std::env::temp_dir().join(crate::files::random().unwrap());
+    assert!(release(&mut control, &mut go, &marker).unwrap().is_some());
+    std::fs::remove_file(marker).unwrap();
     for stream in [&mut keeper, &mut gate] {
         let mut b = [0];
         stream.read_exact(&mut b).unwrap();
@@ -404,7 +413,11 @@ fn closed_control_blocks_exec() {
         } else {
             drop(keeper)
         }
-        assert!(release(&mut control, &mut go).unwrap().is_none());
+        assert!(
+            release(&mut control, &mut go, &std::env::temp_dir())
+                .unwrap()
+                .is_none()
+        );
         drop(go);
         assert_eq!(gate.read(&mut [0]).unwrap(), 0);
     }

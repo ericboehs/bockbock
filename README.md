@@ -54,6 +54,7 @@ bock run --cpu 2 --mem 4 --what tests -- make test
 
 Put your command after `--`. By default it runs here, in the current folder.
 `bock` prints the output and returns the command's exit code.
+`run` and `wait` print `bock: started ID` on stderr before the command’s first output.
 
 - `--cpu 2 --mem 4` asks for two processors and 4 GB of memory. Omit either to ask for half the current allowance for that resource, rounded down but at least one.
 - `--what tests` labels the job in status and history. `--project shop` sets whose turn it uses. Git worktrees normally share the main folder's name.

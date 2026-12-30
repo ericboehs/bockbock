@@ -29,6 +29,7 @@ pub enum Frame {
     Bock(u32),
     Heartbeat(bool),
     Cancel(bool),
+    Started,
     Output(usize),
     Status(Vec<String>),
     Text(String),
@@ -305,7 +306,7 @@ const MISMATCH: &str = "the two computers have different versions of bock";
 pub fn far(mask: u32) -> Result<()> {
     let started = crate::store::now();
     let mut link = Link::stdio(true)?;
-    link.send(Frame::Bock(7))?;
+    link.send(Frame::Bock(8))?;
     let tick = Timing::new().tick();
     while !link.empty() {
         link.flush(tick)?;
@@ -318,7 +319,7 @@ pub fn far(mask: u32) -> Result<()> {
             link.read(tick)?;
         }
     };
-    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(7))) {
+    if !matches!(serde_json::from_slice(&receive()?), Ok(Frame::Bock(8))) {
         return Err(MISMATCH.into());
     }
     let mut req: Request = serde_json::from_slice(&receive()?).map_err(|_| "invalid request")?;
@@ -532,8 +533,8 @@ impl Session<'_> {
             {
                 if !ready {
                     match serde_json::from_slice::<Frame>(&line) {
-                        Ok(Frame::Bock(7)) => {
-                            link.send(Frame::Bock(7))?;
+                        Ok(Frame::Bock(8)) => {
+                            link.send(Frame::Bock(8))?;
                             link.send(&self.req)?;
                         }
                         Ok(_) => {
@@ -590,6 +591,9 @@ impl Session<'_> {
                         }
                         results = Some(list);
                         last = clock();
+                    }
+                    Frame::Started if self.req.status.is_none() && !self.req.cancel => {
+                        self.req.announce(&mut stdout)?
                     }
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
                         raw = n
