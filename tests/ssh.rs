@@ -656,11 +656,9 @@ fn program_metadata() {
             let history = fs::read_to_string(home.state.join("history.jsonl")).unwrap();
             let last: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
             assert_eq!(last["job"].get("program"), expected.as_ref());
-            for action in ["recent", "history"] {
-                let row = &query(action)["recent"][0];
-                assert_eq!(row["id"], entry["id"]);
-                assert_eq!(row.get("program"), expected.as_ref());
-            }
+            let row = &query("history")["recent"][0];
+            assert_eq!(row["id"], entry["id"]);
+            assert_eq!(row.get("program"), expected.as_ref());
         }
     }
 }

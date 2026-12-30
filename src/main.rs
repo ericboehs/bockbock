@@ -108,7 +108,7 @@ cancel ID
             }
         }
         ("far", []) => wire::far(mask)?,
-        ("status" | "output" | "history" | "recent" | "pause" | "resume" | "forget", _) => {
+        ("status" | "output" | "history" | "pause" | "resume" | "forget", _) => {
             use status::Query::*;
             let mut args: Vec<_> = rest.iter().map(String::as_str).collect();
             let on = args
@@ -120,7 +120,7 @@ cancel ID
             let query = match (action.as_str(), args) {
                 ("output", _) => status::output(args)?,
                 ("history", []) => History(false),
-                ("history" | "recent", ["--json"]) => History(true),
+                ("history", ["--json"]) => History(true),
                 ("status", []) => Status(false),
                 ("status", ["--json"]) => Status(true),
                 ("pause", [d]) => Pause(caller::duration(d)?.as_secs()),
