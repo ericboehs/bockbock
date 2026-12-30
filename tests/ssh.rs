@@ -623,6 +623,46 @@ fn answer(mut r: Running, code: i32) {
     assert_eq!(end["end"]["code"], code, "{data}");
 }
 #[test]
+fn program_repeated_flags() {
+    let h = Home::new();
+    for opts in [
+        &["--program=bad/name", "--program", "shop"][..],
+        &["--program", "bad/name", "--program="],
+        &["--program=shop", "--program=bad/name"],
+    ] {
+        let args = [&["run"], opts, &["--", "true"]].concat();
+        says(&h.call(&args, 2), "program");
+    }
+}
+
+#[test]
+fn program_replay() {
+    let p = Pair::new();
+    for (id, name) in [
+        ("abcd1234", None),
+        ("abcd1235", Some("shop")),
+        ("abcd1236", Some("")),
+    ] {
+        let mut request = json!({"id":id,"offset":0,"run":{"project":"shop","what":"test","args":["true"],"priority":"normal","alone":false,"limit":{"secs":10,"nanos":0},"env":{}}});
+        if let Some(s) = name {
+            request["run"]["program"] = s.into();
+        }
+        for _ in 0..2 {
+            let mut r = far_request(&p);
+            writeln!(r.child().stdin.as_mut().unwrap(), "{request}").unwrap();
+            answer(r, 0);
+            let expected = name.filter(|s| !s.is_empty()).map(Value::from);
+            assert_eq!(saved_request(&p.far, id).get("program"), expected.as_ref());
+        }
+    }
+}
+
+fn saved_request(home: &Home, id: &str) -> Value {
+    let path = home.state.join("jobs").join(id).join("request.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
 fn program_metadata() {
     for remote in [false, true] {
         let p = Pair::new();
@@ -654,12 +694,16 @@ fn program_metadata() {
             (&[][..], Some("sleep")),
             (&["--program", "Shop.1_+-"][..], Some("Shop.1_+-")),
             (&["--program", ""][..], None),
+            (&["--program=shop", "--program="][..], None),
+            (&["--program=", "--program=7"][..], Some("7")),
         ] {
             home.call(&["pause", "1h"], 0);
             let job = Running::start(&mut run(opts));
             let entry = home.find("sh");
             let expected = want.map(Value::from);
             assert_eq!(entry.get("program"), expected.as_ref());
+            let request = saved_request(home, entry["id"].as_str().unwrap());
+            assert_eq!(request.get("program"), expected.as_ref());
             assert_eq!(
                 query("status")["waiting"][0].get("program"),
                 expected.as_ref()

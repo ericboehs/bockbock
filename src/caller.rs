@@ -50,9 +50,11 @@ pub struct Options {
 }
 
 impl Options {
-    fn check_program(&mut self) -> Result<()> {
-        self.program = self.program.take().filter(|s| !s.is_empty());
-        if self.program.as_deref().is_some_and(|s| !valid_program(s)) {
+    fn check_program(&self) -> Result<()> {
+        if let Some(s) = &self.program
+            && !s.is_empty()
+            && !valid_program(s)
+        {
             return Err("program must start with a letter or digit and use 1-40 characters from A-Z a-z 0-9 . _ + -".into());
         }
         Ok(())
@@ -105,7 +107,10 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
                 );
             }
             Long("project") => o.project = Some(parser.value()?.string()?),
-            Long("program") => o.program = Some(parser.value()?.string()?),
+            Long("program") => {
+                o.program = Some(parser.value()?.string()?);
+                o.check_program()?;
+            }
             Long("label") => o.label = Some(parser.value()?.string()?),
             Long("what") => o.what = Some(parser.value()?.string()?),
             Long("cpu") => o.cpu = Some(parser.value()?.parse()?),
@@ -124,8 +129,10 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     } else if o.args.first().is_none_or(String::is_empty) {
         return Err("expected -- PROGRAM".into());
     }
-    o.program = o.program.or_else(|| program::program(&o.args));
-    o.check_program()?;
+    o.program = o
+        .program
+        .or_else(|| program::program(&o.args))
+        .filter(|s| !s.is_empty());
     if o.label.is_none() {
         o.label = env::var_os("BOCK_LABEL").map(|s| s.string()).transpose()?;
     }
@@ -467,6 +474,7 @@ pub fn serve(
             }
 
             o.check_program()?;
+            o.program = o.program.filter(|s| !s.is_empty());
             o.check_label()?;
             let mut request = serde_json::json!({"project":o.project,"what":o.what,"cpu":o.cpu,"mem":o.mem,"alone":o.alone,"priority":o.priority,
             "command":o.args,"folder":cwd,"limit":o.limit,"env":o.env.keys().collect::<Vec<_>>()});
