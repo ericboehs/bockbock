@@ -373,12 +373,18 @@ fn pinned_stamp() {
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(saved).unwrap();
 }
-pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
+pub fn project(
+    root: &Path,
+    cache: Option<&Path>,
+    mut proceed: impl FnMut() -> Result<()>,
+) -> Result<List> {
+    proceed()?;
     for attempt in 1..=3 {
         let mut list = vec![];
         let mut seen = HashMap::new();
         let mut changed = false;
         let mut visit = |d: &File, p: &str| {
+            proceed()?;
             let read = (|| {
                 seen.insert(p.to_owned(), stamp(d, p)?);
                 snapshot(d, p, &mut list, cache, false)
@@ -397,6 +403,7 @@ pub fn project(root: &Path, cache: Option<&Path>) -> Result<List> {
         };
         git(root, "", &mut visit, attempt > 1)?;
         let mut recheck = |d: &File, p: &str| {
+            proceed()?;
             changed |= seen.remove(p) != stamp(d, p).ok();
             Ok(())
         };

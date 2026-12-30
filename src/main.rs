@@ -87,7 +87,7 @@ cancel ID
         )?,
         ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
         ("files", []) => {
-            for (path, _) in files::project(&folders::root()?, None)? {
+            for (path, _) in files::project(&folders::root()?, None, || Ok(()))? {
                 writeln!(io::stdout(), "{path}")?
             }
         }

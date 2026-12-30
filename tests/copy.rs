@@ -1058,6 +1058,11 @@ fn damaged_results() {
 #[test]
 fn cancel_inventory() {
     let p = Pair::new();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let o = check(p.run(&[], "false").stdout(writer), 143);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cancelled while copying"));
+    assert!(!p.far.root.join("connections").exists());
     let shim = p.local.root.join("git");
     write(&shim, "#!/bin/sh\nkill -INT $PPID\nexit 1\n");
     private(&shim, 0o700);

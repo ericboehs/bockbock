@@ -45,10 +45,11 @@ fn events_on(fd: i32, events: i16, timeout: Duration) -> i16 {
         revents: 0,
     };
     // SAFETY: poll points to one writable pollfd. ERR/HUP also wake a blocked caller.
-    unsafe {
-        libc::poll(&mut poll, 1, timeout.as_millis() as i32);
+    if unsafe { libc::poll(&mut poll, 1, timeout.as_millis() as i32) } > 0 {
+        poll.revents
+    } else {
+        0
     }
-    poll.revents
 }
 
 pub fn hung_up() -> bool {

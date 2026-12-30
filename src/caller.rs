@@ -228,8 +228,22 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     if o.on.is_some() && !o.no_copy {
         p::signals(false);
         let temp = Scratch::new(&s)?;
-        let planned = Plan::new(&s, o.project.as_ref().unwrap(), &o.bring, mask, &temp.path);
-        req.check_stdout(Timing::new().tick());
+        let tick = Timing::new().tick();
+        let planned = Plan::new(
+            &s,
+            o.project.as_ref().unwrap(),
+            &o.bring,
+            mask,
+            &temp.path,
+            || {
+                req.check_stdout(tick);
+                if p::CANCEL.load(Ordering::Relaxed) {
+                    return Err("copy interrupted".into());
+                }
+                Ok(())
+            },
+        );
+        req.check_stdout(tick);
         if p::CANCEL.load(Ordering::Relaxed) {
             return Ok(Outcome::new(143, "cancelled while copying, nothing ran"));
         }

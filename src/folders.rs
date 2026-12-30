@@ -105,6 +105,7 @@ impl Plan {
         bring: &[String],
         mask: u32,
         cache: &Path,
+        check: impl FnMut() -> Result<()>,
     ) -> Result<(Self, Destination)> {
         let called = SystemTime::now();
         let root = root()?;
@@ -144,7 +145,7 @@ impl Plan {
             name,
             sub: sub.into(),
             bring: bring.clone(),
-            list: files::project(&root, Some(cache))?,
+            list: files::project(&root, Some(cache), check)?,
             mask,
         };
         plan.check()?;
