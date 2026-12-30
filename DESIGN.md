@@ -362,9 +362,12 @@ Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`no
 | `uses` | the named thing and its number, as in `{"simulator": 2}`; `null` instead of the number while it waits |
 | `warm` | the name of its warm folder |
 | `label` | its label |
+| `program` | the name of the program it runs, as in `cargo`, if known |
 | `place`, `why` | waiting: place in the line, from 1, and what it waits for, in words for people |
 | `starts_in_s` | waiting: about how many seconds until it starts, as far as that can be guessed |
 | `held`, `group` | running: the job is over, but its process group still exists |
+
+**`program`** is only a name, 1 to 40 characters of `A-Z a-z 0-9 . _ + -`, starting with a letter or digit; never an argument, a path or the command line. `--program NAME` says it; a NAME that breaks this rule ends the call with 2, an empty one means none. Without the option `bock` takes the last path part of the command. For a wrapper it takes the program behind it: `env`, `nice`, `nohup`, `time`, `timeout`, `caffeinate`, `xcrun`, `npx`, `bundle exec`, `mise exec ... --`, and a shell with `-c` and a single simple command. When that isn't plain to see, for instance because of an option `bock` doesn't know, there is no `program`: better none than a wrong one, or part of an argument. It changes nothing about the job and isn't shown to people in `bock status`.
 
 **`starts_in_s`** is a guess. `bock` plays the queue forward by its own rule and lets every job take the median time of its kind (the same project and `what`) from the history, if at least three of that kind ended by themselves in the last 14 days. A job without such a median, one that already runs longer than it, or one that is held is taken as never ending. What can't start under these assumptions gets no guess; nor does anything during a pause, or after the next change of the room by the hour. New jobs, `--now` and whatever else delays a job aren't foreseen.
 
