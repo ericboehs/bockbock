@@ -560,8 +560,27 @@ fn disconnect_is_not_cancel() {
         let p = Pair::new();
         let r = Running::start(&mut p.run(GATE));
         p.far.pid("ready");
-        signal(p.peer(), sig);
-        until(|| p.connections().len() > 1);
+        // A silence timeout may already have replaced the first connection.
+        let mut before = 0;
+        until(|| {
+            let peers = p.ids("peers");
+            let Some(&pid) = peers.last() else {
+                return false;
+            };
+            before = p.connections().len();
+            if before != peers.len() || !live(pid) {
+                return false;
+            }
+            assert!(pid > 1);
+            // SAFETY: positive PID of the newest peer in this fixture.
+            if unsafe { libc::kill(pid, sig) } == 0 {
+                return true;
+            }
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+            false
+        });
+        until(|| p.connections().len() > before);
         p.release();
         assert_eq!(r.end(0).stdout, b"firstlast");
     }
