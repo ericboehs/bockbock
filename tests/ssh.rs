@@ -378,9 +378,8 @@ fn admission_before_started_and_output() {
             .env("BOCK_TEST_LEASE_MS", "30000"),
     );
     until(|| {
-        fs::read_dir(p.far.state.join("jobs")).is_ok_and(|mut jobs| {
-            jobs.any(|d| d.unwrap().path().join("unconfirmed").exists())
-        })
+        fs::read_dir(p.far.state.join("jobs"))
+            .is_ok_and(|mut jobs| jobs.any(|d| d.unwrap().path().join("unconfirmed").exists()))
     });
     drop(admit);
     p.far.pid("ready");
@@ -1226,20 +1225,29 @@ fn budget_and_resume() {
         }
         let o = call(cmd.args(["--", "sh", "-c", GATE]), 75);
         let id = number(&o);
-        notices(&o, (!queued).then_some(id));
+        if queued {
+            notices(&o, None);
+        } else if !o.stdout.is_empty()
+            || String::from_utf8_lossy(&o.stderr).contains("bock: started ")
+        {
+            notices(&o, Some(id));
+        }
         let lease = h.state.join("jobs").join(id).join("lease");
         elapsed(2100);
         assert!(!lease.parent().unwrap().join("result.json").exists());
         assert_eq!(h.find("sh")["id"], id);
-        let w = Running::start(&mut p.cmd(&["wait", &id[..7]]));
         assert_eq!(fs::metadata(&lease).unwrap().len(), 1);
         if let Some(ref mut b) = blocker {
             signal(b.child.id() as i32, libc::SIGTERM);
             b.end(143);
         }
         h.pid("ready");
+        let running = call(&mut p.cmd(&["wait", "--for", "1s", id]), 75);
+        notices(&running, Some(id));
+        let w = Running::start(&mut p.cmd(&["wait", &id[..7]]));
         write(&h.root.join("go"), "");
         let mut all = o.stdout.clone();
+        all.extend(running.stdout);
         let resumed = w.end(0);
         notices(&resumed, Some(id));
         all.extend(resumed.stdout);
