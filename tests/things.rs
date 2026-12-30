@@ -189,10 +189,13 @@ fn things_order_status_and_version() {
     h.call(&["resume"], 0);
     // The room changes briefly, then changes back before the estimated start.
     write(&h.root.join("minute"), "0");
+    let temp = h.root.join("new-room");
     write(
-        &h.state.join("room.toml"),
+        &temp,
         "cpu=10\nmem_gb=10\n[things]\nsimulator=1\nphone=1\n[[hours]]\nfrom='00:01'\nto='00:02'\ncpu=9",
     );
+    // Never in place: a waiting job could see an empty file, without its thing.
+    fs::rename(temp, h.state.join("room.toml")).unwrap();
     assert_eq!(read(), status);
     room(&h, 1);
     fs::remove_file(&history).unwrap();
