@@ -631,18 +631,20 @@ fn follow(
     let mut dead = None;
     let mut cancelled = false;
     let mut result = None;
+    let mark_cancel = || -> Result<()> {
+        let _lock = store.lock();
+        if !dir.join("result.json").exists() {
+            store::file(&dir.join("cancel"))?;
+        }
+        Ok(())
+    };
     let mut buf = [0; 16384];
     loop {
         if link.far() {
             loop {
                 match link.receive() {
                     Ok(Some(Frame::Heartbeat(true))) => lease.set_modified(SystemTime::now())?,
-                    Ok(Some(Frame::Cancel(true)))
-                        if result.is_none() && !dir.join("result.json").exists() =>
-                    {
-                        let _lock = store.lock();
-                        store::file(&dir.join("cancel"))?;
-                    }
+                    Ok(Some(Frame::Cancel(true))) if result.is_none() => mark_cancel()?,
                     Ok(None) => break,
                     Ok(Some(Frame::Cancel(true))) => (),
                     // A dead peer may still hold the output pipe open. Don't flush into it.
@@ -653,9 +655,8 @@ fn follow(
             r.check_stdout(time.tick());
         }
         if !link.far() && p::CANCEL.load(Ordering::Relaxed) && !cancelled {
-            if result.is_none() && !dir.join("result.json").exists() {
-                let _lock = store.lock();
-                store::file(&dir.join("cancel"))?;
+            if result.is_none() {
+                mark_cancel()?;
             }
             cancelled = true;
             link.clear();
