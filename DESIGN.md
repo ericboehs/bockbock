@@ -1,10 +1,10 @@
 # Design
 
-Bock Bock (`bock`) runs heavy commands, such as builds, tests and simulators, and makes them wait for their turn. Every computer has exactly one queue, kept in files on that computer, so all people, scripts and coding agents who use it stand in the same line. A job says what it needs and starts when that much is free. Projects take turns. Over ssh, `bock` can copy your working folder to another computer, run the command there in a warm build folder, and bring back the output, the exit code and the files you named.
+Bock Bock (`bock`) runs heavy commands, such as builds, tests and simulators, and makes them wait for their turn. People, scripts and coding agents using the same account and state folder on a computer share one queue, kept in files there. A job says what it needs and starts when that much is free. Projects take turns. Over ssh, `bock` can copy your working folder to another computer, run the command there in a warm build folder, and bring back the output, the exit code and the files you named.
 
 It is one program for macOS and Linux. It needs no server, no account, no admin rights and no background service.
 
-This file says how it works and why. The parts marked *(step N)* are not built yet; see [Steps](#steps).
+This file says how it works and why.
 
 ## Words
 
@@ -27,23 +27,22 @@ bock run --limit 2h ...
 bock status [--json]
 bock cancel 7f3a9c2e
 
-bock run --for 9m ...                                  (step 2)
-bock wait --for 9m 7f3a9c2e                            (step 2)
-bock run --on studio --bring build/report.xml ...      (step 2 and 3)
-bock add studio                                        (step 3)
-bock files                                             (step 3)
+bock run --for 9m ...
+bock wait --for 9m 7f3a9c2e
+bock run --on studio --bring build/report.xml ...
+bock add studio
+bock files
 bock forget --on studio [PATH]
-bock run ios-tests          named jobs in .bock.toml   (step 4)
-bock run --use simulator ...                           (step 4)
+bock run ios-tests          named jobs in .bock.toml
+bock run --use simulator ...
 bock pause [--on studio] 2h
 bock resume [--on studio]
 bock history [--json] [--on studio]
 bock output [--json] [--tail BYTES] [--on studio] ID
-bock run --on any ...                                  (step 5)
 ```
 
 - Without `--on`, a job runs on this computer. `--here` says so explicitly.
-- A job that doesn't say what it needs counts as half of the room, rounded down.
+- A job that doesn't say what it needs gets half of each resource, rounded down but at least one.
 - `--project` defaults to the name of the git repository's main folder, so all worktrees of a repository are one project. `--what` defaults to the name of the program.
 - `--label TEXT` puts a mark on a job for programs that look at the queue, such as which session started it; without it, the variable `BOCK_LABEL` of the caller counts. At most 128 characters, no control characters; an empty one is none. `bock` keeps it and shows it in JSON, and never decides anything by it. Don't put secrets in it.
 - The job's output goes to stdout, with stdout and stderr of the command in one stream, in the order they were written. What `bock` says about a job, and errors, go to stderr and start with `bock: `. The command's stdin is empty.
@@ -55,7 +54,7 @@ bock run --on any ...                                  (step 5)
 |---|---|
 | the command's own | the command ended. A command killed by signal N gives 128+N |
 | 2 | nothing ran: `bock` was called wrongly, its files can't be used, or the job asks for more than the computer gives |
-| 75 | not finished yet: run the `bock wait` that the last line names *(step 2)* |
+| 75 | not finished yet: run the `bock wait` that the last line names |
 | 76 | the computer lost the job, or `bock` can't tell what became of it |
 | 126, 127 | the program may not be executed, or doesn't exist |
 | 143 | `bock` stopped the job: cancelled, over its time limit, or its caller was gone |
@@ -84,8 +83,8 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `jobs/ID/result.json` | exit code or reason. When it exists, the job is over and `output` is complete |
 | `history.jsonl` | one line per finished job: project, words, needs, waited, ran, measured use, how it ended. Never the command |
 | `pause.json` | until when nothing new starts |
-| `calls/ID.json` | for `wait` and `cancel`: on which computer the job is, how much of its output was shown *(step 2)* |
-| `folders/` | warm build folders *(step 3)* |
+| `calls/ID.json` | for `wait` and `cancel`: on which computer the job is, how much of its output was shown |
+| `folders/` | warm build folders |
 
 `queue.json` and `result.json` are replaced whole (write a new file, sync, rename), so a reader never sees half of one. `queue.json` has a format number, 2 while a job in it uses a named thing and otherwise 1, so an older program can't lose who has which. A program that finds a newer one, or a file that is missing or that it can't read, stops with an error and never starts over with an empty queue.
 
@@ -93,7 +92,7 @@ An error about one job never harms the others: that job keeps its place until th
 
 A finished job's folder is deleted after a day. If `bock` dies between two steps of finishing a job, its line in the history may be missing.
 
-**Job numbers** are 8 random hex digits, made by the caller. Asking twice with the same number and the same request finds the same job. The same number with a different request is refused. Commands accept the beginning of a number if only one job fits.
+**Job numbers** are 8 random hex digits, made by the caller. Asking twice with the same number and the same request finds the same job. The same number with a different request is refused. `wait` and `cancel` accept the beginning of a number if only one job fits.
 
 ## Room
 
@@ -176,7 +175,7 @@ simulator = 3
 2. then the project whose last start is longest ago; one that never started comes first;
 3. then who came first.
 
-Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder is in use, or whose named thing is, isn't in line until it is free, and one that is too big for the present hour isn't in line until it fits; see [Copying](#copying-step-3), [Named things](#named-things) and [Hours](#hours).) So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
+Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder is in use, or whose named thing is, isn't in line until it is free, and one that is too big for the present hour isn't in line until it fits; see [Copying](#copying), [Named things](#named-things) and [Hours](#hours).) So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
 
 "Last start" and "came first" are counters in `queue.json`, not times, so changing the clock doesn't change the order.
 
@@ -225,7 +224,7 @@ If nobody can read the caller's stdout any more, because the program or the conn
 |---|---|---|---|
 | `cancel`, or the caller gets a signal | leaves the line, 143 | stopped, 143 | nothing |
 | nobody reads the caller's stdout any more | cancelled at once | cancelled at once | nothing |
-| caller dies | after 2 minutes: leaves the line | after 2 minutes: stopped | nothing |
+| caller dies (without `--for`) | after 2 minutes: leaves the line | after 2 minutes: stopped | nothing |
 | time limit (`--limit`, default 1 hour of running) | doesn't count yet | stopped, 143 | nothing |
 | keeper dies | the next look takes it out; 76, "never started" | the guard stops the command; 76 | nothing |
 | guard dies | – | the keeper stops the group; 76 | nothing |
@@ -233,8 +232,8 @@ If nobody can read the caller's stdout any more, because the program or the conn
 | the computer sleeps | everything stands still, the lease too | the same | nothing |
 | the computer restarts | 76, "never started, safe to run again" | lost, 76; **never started again by itself**, because nobody knows what it had already done | the result stays |
 | disk full | can't start; the caller gets an error | if the result can't be written: 76 | – |
-| same request sent again *(step 2)* | finds the job | finds the job | gets the result |
-| `--for` runs out *(step 2)* | 75, the job stays in line | 75, the job goes on | the result |
+| same request sent again | finds the job | finds the job | gets the result |
+| `--for` runs out | 75, the job stays in line | 75, the job goes on | the result |
 
 ### A job inside a job
 
@@ -271,9 +270,9 @@ limit = "30m"
 - Names consist of letters, digits, `_`, `-` and `.`, and don't begin with `-` or `.`.
 - A computer's name in `on` is as public as the repository. Leave it out there and say `--on`.
 
-## Over ssh *(step 2)*
+## Over ssh
 
-`--on NAME` uses `ssh NAME`, with whatever your ssh settings say about that name. On the other side it starts `~/.local/bin/bock` and talks to it through that one connection. It opens no port, makes no keys, asks no questions (`BatchMode`), and passes on no agent and no environment variables except those named with `--env`.
+`--on NAME` uses `ssh NAME`, with whatever your ssh settings say about that name. On the other side it starts `~/.local/bin/bock` and talks to it through that one connection. It opens no port, makes no keys, asks no questions (`BatchMode`), and asks ssh not to forward the agent. `bock` itself sends only the variables named with `--env`; ssh may also send variables according to its settings.
 
 The queue, the keeper and the guard are on the other computer. What runs here is only a caller: it passes on output, says "I'm still here", and waits.
 
@@ -294,7 +293,7 @@ The queue, the keeper and the guard are on the other computer. What runs here is
 
 On a Linux system set to end all of a user's processes at logout (`KillUserProcesses=yes`), keepers die with the connection, and jobs are lost with 76. `bock add` checks for this.
 
-## Copying *(step 3)*
+## Copying
 
 With `--on`, `bock` copies the project before the job stands in line: the files git tracks plus new files git doesn't ignore, from the top of the repository, as they are on disk, committed or not. The command runs in the same subfolder the caller is in. Outside a git repository, `--on` needs `--no-copy`; the command then runs in the far home folder.
 
@@ -322,7 +321,7 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 - Output and results of finished jobs aren't touched, so `bock wait` still brings them.
 - If the connection is lost before the answer came, it ends with 76. Asking again does no harm.
 
-**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Ignored files aren't sent either, until `.bock.toml` can name them *(later)*. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
+**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Untracked files that git ignores aren't sent either. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
 
 **Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole. Before the job starts, these paths are removed from the warm folder, so an old result can't come back as a new one.
 
@@ -422,14 +421,14 @@ Beside `jobs` stands `recent`: the finished jobs themselves, newest first, at mo
 ## Later
 
 - In `.bock.toml`: ignored files to send, and files never to send.
-- *(step 5)* `--on any`: ask all candidates, drop those that are away or can't do the job, take one that can start now, best of all one with a warm folder, else the one with the least work ahead. The job then stays there. It never stands in two lines.
+- `--on any`: ask all candidates, drop those that are away or can't do the job, take one that can start now, best of all one with a warm folder, else the one with the least work ahead. The job then stays there. It never stands in two lines.
 
 ## Safety
 
 - **Who may run what:** ssh and the user account decide, nothing else. Whoever can log in as you can already run anything.
 - **Jobs aren't protected from each other.** They run as the same user. Code from strangers belongs in a virtual machine.
 - **Private:** commands and output can be read only by the user and are deleted after a day. Status and history show project and words, never the command. `bock output` shows what a job printed to whoever can log in as that user, so a job shouldn't print secrets.
-- **What `bock` deletes:** only folders it made itself, inside its own state folder, with a name it could have made, never through a link.
+- **What `bock` replaces outside its state folder:** `--bring` can replace a result it brought back before. Keep those paths for results alone.
 
 ## What it doesn't do
 
@@ -443,16 +442,12 @@ No containers, pipelines, timers or "run B after A". No splitting of one build o
 | [sccache](https://github.com/mozilla/sccache) | spreads single compiler calls, knows no tests or simulators; works well inside a job |
 | [xq](https://github.com/freddi-kit/xq), [agentlanes](https://github.com/stazlabs/agentlanes) | the closest in spirit; one computer only, no copying |
 
-## Steps
+## Tests
 
-Each step ends with a program that is useful by itself.
-
-| Step | Built | Shown by |
-|---|---|---|
-| 1 | the queue of one computer: `run`, `status`, `cancel`, needs, order, lease | 50 jobs at once on macOS and Linux: never more than the room, order as the rule says; killed callers, keepers and guards free their place and leave nothing running |
-| 2 | ssh: `--on NAME`, `--for`, `wait`, reconnecting | cut the connection, stop the caller, kill everything as a restart would: no job lost without a word, none run twice |
-| 3 | copying, warm folders, `--bring`, `add`, `front` | changed, new, deleted, renamed and secret files; an unchanged folder rebuilds nothing |
-| 4 | `.bock.toml`, named things, hours, `pause`, measured use | clock set to day and night; two jobs never get the same simulator |
-| 5 | `--on any` | one computer away, one full, one warm; the answer to a request gets lost |
+- Start 50 jobs together. Check that they fit the room, that projects take turns and that no two jobs hold the same simulator.
+- Kill callers, keepers and guards. Check that the place comes free and nothing stays running.
+- Cut the connection and imitate a restart. Check that a job never runs twice and a lost job is reported.
+- Change, add, delete and rename files. Check which names stay behind and that Cargo rebuilds nothing on an unchanged copy.
+- Set the clock to day and night and check which jobs can start.
 
 Tests use a temporary `$BOCK_HOME` and never touch a real queue.
