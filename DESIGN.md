@@ -43,7 +43,7 @@ bock output [--json] [--tail BYTES] [--on studio] ID
 
 - Without `--on`, a job runs on this computer. `--here` says so explicitly.
 - A job that doesn't say what it needs gets half of each resource, rounded down but at least one.
-- `--project` defaults to the name of the git repository's main folder, so all worktrees of a repository are one project. `--what` defaults to the name of the program.
+- `--project` defaults to the name of the git repository's main folder, so all worktrees of a repository are one project. `--what` defaults to the name of the program. Each may have at most 128 characters; longer defaults are cut at 128. Text listings escape control characters in names.
 - `--label TEXT` puts a mark on a job for programs that look at the queue, such as which session started it; without it, the variable `BOCK_LABEL` of the caller counts. At most 128 characters, no control characters; an empty one is none. `bock` keeps it and shows it in JSON, and never decides anything by it. Don't put secrets in it.
 - The job's output goes to stdout, with stdout and stderr of the command in one stream, in the order they were written. What `bock` says about a job, and errors, go to stderr and start with `bock: `. The command's stdin is empty.
 - `bock status`, `--help` and `--version` print to stdout.
@@ -71,7 +71,7 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 
 | File | What |
 |---|---|
-| `lock` | held (`flock`) for a few milliseconds by whoever looks at or changes the queue |
+| `lock` | usually held (`flock`) for a few milliseconds by whoever looks at or changes the queue |
 | `queue.json` | the one truth about what waits and runs: jobs with needs, order and state; when each project last had a turn |
 | `room.toml` | what this computer gives. Written by a person, only read by `bock` |
 | `jobs/ID/request.json` | the command, folder, needs. Never changed |
@@ -79,9 +79,9 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `jobs/ID/lease` | an empty file. The caller sets its time to say "I'm still here", which works on a full disk too |
 | `jobs/ID/cancel` | exists when somebody wants the job stopped |
 | `jobs/ID/started` | an empty file, made just before the command is let go. Only for telling the caller; nothing is decided by it |
-| `jobs/ID/output` | written directly by the command |
+| `jobs/ID/output` | written directly by the command, with no size limit. One job can fill the disk |
 | `jobs/ID/result.json` | exit code or reason. When it exists, the job is over and `output` is complete |
-| `history.jsonl` | one line per finished job: project, words, needs, waited, ran, measured use, how it ended. Never the command |
+| `history.jsonl` | one line per finished job: project, words, needs, waited, ran, measured use, how it ended. Never the command. The file grows without trimming; only the last 8 MiB are read |
 | `pause.json` | until when nothing new starts |
 | `calls/ID.json` | for `wait` and `cancel`: on which computer the job is, how much of its output was shown |
 | `folders/` | warm build folders |
@@ -103,7 +103,7 @@ cpu = 12       # processors for jobs
 mem_gb = 24    # memory for jobs
 ```
 
-Without the file, a computer gives three quarters of its processors and memory.
+Without the file, a computer gives three quarters of its processors and memory. This counts the host, not container or CPU set limits. Set smaller numbers in a container.
 
 A job starts when what it asks for fits in the room, minus what running jobs asked for. These are **declared needs, not measured load**:
 
@@ -172,12 +172,12 @@ simulator = 3
 **Nobody overtakes the first in line.** First is:
 
 1. `--now` before normal before `--night`;
-2. then the project whose last start is longest ago; one that never started comes first;
+2. then the project whose last start is longest ago; if it has no recorded turn, the arrival of its first job counts as a start;
 3. then who came first.
 
-Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder is in use, or whose named thing is, isn't in line until it is free, and one that is too big for the present hour isn't in line until it fits; see [Copying](#copying), [Named things](#named-things) and [Hours](#hours).) So a big job always gets its turn. Another project can go ahead of it, but only once, because after that its own last start is the more recent one. (Unless the big job's own project starts a `--now` job in the meantime, which counts as its turn.) The price is that a small job sometimes waits although it would fit; the history shows how often.
+Only the first job may start. If it doesn't fit, everybody waits. (A job whose warm folder is in use, or whose named thing is, isn't in line until it is free, and one that is too big for the present hour isn't in line until it fits; see [Copying](#copying), [Named things](#named-things) and [Hours](#hours).) At the same priority, newcomers don't pass a big job. A quieter project can pass it once, until the big job's own project starts another job. Higher priorities can still delay it indefinitely. The price is that a small job sometimes waits although it would fit; the history shows how often.
 
-"Last start" and "came first" are counters in `queue.json`, not times, so changing the clock doesn't change the order.
+"Last start" and "came first" are counters in `queue.json`, not times, so changing the clock doesn't change the order. After each start, `bock` keeps the turns of all projects in the queue and the 100 most recent other turns.
 
 `--now` is for when a person waits for the result. A steady stream of `--now` jobs holds up everything else, and `--night` may wait for ever on a busy computer. Running jobs are never paused or stopped for more important ones.
 
@@ -190,7 +190,7 @@ Only the first job may start. If it doesn't fit, everybody waits. (A job whose w
 5. When the command ends, whatever is left of its process group is stopped. Then the keeper takes `lock`, writes `result.json`, takes the job out of `queue.json` and adds a line to the history.
 6. The caller has been printing `output` as it grows. It sees `result.json`, prints the rest and leaves with the exit code.
 
-`lock` is never held while waiting for anything: not for a process to end, not for the network.
+`bock` drops `lock` before waiting for a process or the network. Cleaning up after a copied job can hold it longer: `bock` reads file lists and removes unused copies under the lock.
 
 **Marking before starting** is what keeps a job from running twice. After a crash the queue may say "running" for a command that never began, never the other way round.
 
@@ -200,9 +200,9 @@ Kernel locks answer the question "is this job still alive?", not process numbers
 
 The guard holds the reading end of a pipe from the keeper. If the keeper dies, the pipe closes, and the guard stops the whole group, itself last. Only then is `alive` free, so **a place is never given away while the command still runs in it.**
 
-Stopping always means: SIGTERM to the process group, up to 10 seconds of patience, then SIGKILL.
+Normally the group gets SIGTERM, then SIGKILL after up to 10 seconds. If the guard dies, the keeper sends SIGKILL at once. Recovery also uses SIGKILL without waiting.
 
-If somebody kills keeper *and* guard, the next look finds `alive` free while the command may still run. It compares the process number **and start time** of guard and command with those in `queue.json`. If one of them matches and is in the recorded group, the group gets SIGKILL, and the place is freed by a later look, once the kernel says that the group no longer exists. If neither matches, nothing is killed: `bock` never sends a signal to a process it can't identify. If the group still exists then, the job keeps its place, and `bock status` shows it as held, with the group's number, for a person to look at.
+If somebody kills keeper *and* guard, the next look finds `alive` free while the command may still run. It compares the process number **and start time** of guard and command with those in `queue.json`. If one of them matches and is in the recorded group, the group gets SIGKILL, and the place is freed by a later look, once the kernel says that the group no longer exists. If neither matches, nothing is killed: `bock` never sends a signal to a process it can't identify. If a live process has the guard's number but a different start time, the old group is gone: the job ends with 76 and nothing is signalled. Otherwise, if the group still exists, the job keeps its place, and `bock status` shows it as held, with the group's number, for a person to look at.
 
 Between this check and the signal lie two system calls. For the signal to reach a stranger, the group would have to end and its number be used again in that moment.
 
@@ -272,6 +272,8 @@ limit = "30m"
 
 ## Over ssh
 
+`NAME` may contain only ASCII letters, digits and `._-@:[]%`, and cannot start with `-`. When `.bock.toml` chooses the computer, `bock` names it on stderr before sending anything.
+
 `--on NAME` uses `ssh NAME`, with whatever your ssh settings say about that name. On the other side it starts `~/.local/bin/bock` and talks to it through that one connection. It opens no port, makes no keys, asks no questions (`BatchMode`), and asks ssh not to forward the agent. `bock` itself sends only the variables named with `--env`; ssh may also send variables according to its settings.
 
 The queue, the keeper and the guard are on the other computer. What runs here is only a caller: it passes on output, says "I'm still here", and waits.
@@ -297,7 +299,9 @@ On a Linux system set to end all of a user's processes at logout (`KillUserProce
 
 With `--on`, `bock` copies the project before the job stands in line: the files git tracks plus new files git doesn't ignore, from the top of the repository, as they are on disk, committed or not. The command runs in the same subfolder the caller is in. Outside a git repository, `--on` needs `--no-copy`; the command then runs in the far home folder.
 
-First `bock` sends a list: path, size, checksum, whether it may be executed, or where a link points. The far end answers which contents it lacks, and only those are sent. The copy is one state of the folder, from the moment you asked, whatever you change while the job waits. If files change while `bock` reads them, it starts over, at most three times; after that it takes what it has and says so.
+Checked-out submodules are copied. Untracked nested repositories are left out with a note. A non-UTF-8 name or a `.git` part in any letter case in the list stops the copy.
+
+First `bock` sends a list: path, size, checksum, whether it may be executed, or where a link points. The far end asks only for contents missing or of the wrong size. It checks the hash as the bytes arrive and again when copying them into `work/`. If the stored copy fails that check, `bock` removes it and stops before running the command. Run again to send a fresh copy. The copy is one state of the folder, from the moment you asked, whatever you change while the job waits. If files change while `bock` reads them, it starts over, at most three times; after that it takes what it has and says so.
 
 **Warm folders.** Every working folder of every caller has its own warm folder on the target:
 
@@ -321,22 +325,22 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 - Output and results of finished jobs aren't touched, so `bock wait` still brings them.
 - If the connection is lost before the answer came, it ends with 76. Asking again does no harm.
 
-**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, in any folder, in upper or lower case. `bock` names what it left out on stderr. Untracked files that git ignores aren't sent either. A secret in an ordinary file **would** be sent. `bock files` prints the exact list and sends nothing.
+**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, names made of `.bock-` and 32 hex digits, in any folder, in upper or lower case. `bock` names what it left out on stderr. Untracked files that git ignores aren't sent either. A secret in an ordinary file **would** be sent. `bock files` prints one path per line and sends nothing. It escapes names containing control characters and says how many on stderr.
 
 **Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole. Before the job starts, these paths are removed from the warm folder, so an old result can't come back as a new one.
 
-- Only paths inside the project, never through a link that leads out of it, in both directions.
+- Only paths inside the project, never through any link, in both directions.
 - Never a path that is, or contains, a file that was sent. Results belong into `.gitignore`.
 - Something that exists at such a path is replaced only if `bock` itself brought it. Otherwise nothing is sent and nothing runs. Results of an older call never replace those of a newer one.
 - If results can't be collected or put in place, `bock` ends with 76 and names the job's own exit code.
 - A path that doesn't exist after the job is reported and changes nothing, not even the exit code.
 - `bock wait` brings them too, up to two hours after the job ended.
 
-**The far environment.** `ssh` starts `bock` through your login shell there, so commands find the same programs as when you log in. Nothing else is set up.
+**The far environment.** `ssh` starts `bock` through your login shell there, so commands find the same programs as when you log in. The login shell on the other computer must accept `-lc` (bash, zsh and fish do; csh and tcsh don't).
 
 **`front`** in `room.toml` is a command put in front of every job: `front = ["nice", "-n", "10"]` runs jobs at low priority. It is also how a computer can keep honouring an older lock or queue while moving to this one.
 
-**`bock add NAME`** puts the program into `~/.local/bin` there, writes a first `room.toml` if there is none, and runs a small job: start, cut the connection, come back, see that it went on. If the other computer has another system or processor, `--binary FILE` names the right program.
+**`bock add NAME`** puts the program into `~/.local/bin` there, writes a first `room.toml` if there is none, and runs a small job: wait for the start notice, cut the connection, come back, see that it went on. If the other computer has another system or processor, `--binary FILE` names the right program.
 
 **Updating.** Two computers must have versions of `bock` that speak the same protocol; otherwise a call ends before anything is sent, and says so. Replace the program while the queue of that computer is empty and nobody is sending it a job (a call that is still copying isn't in the queue yet): a job that was started or waits with the old version may be reported as lost (76) once the new one writes something the old one can't read.
 
@@ -370,7 +374,7 @@ Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`no
 
 **`starts_in_s`** is a guess. `bock` plays the queue forward by its own rule and lets every job take the median time of its kind (the same project and `what`) from the history, if at least three of that kind ended by themselves in the last 14 days. A job without such a median, one that already runs longer than it, or one that is held is taken as never ending. What can't start under these assumptions gets no guess; nor does anything during a pause, or after the next change of the room by the hour. New jobs, `--now` and whatever else delays a job aren't foreseen.
 
-**`bock output [--json] [--tail BYTES] [--on NAME] ID`** gives the last bytes of what a job printed, 65536 if nothing else is said and at most 262144, also while it runs. ID is the whole number. It only reads: it changes nothing about the job, nor what `bock wait` shows. `--json` prints one line:
+**`bock output [--json] [--tail BYTES] [--on NAME] ID`** gives the last bytes of what a job printed, 65536 if nothing else is said and at most 262144, also while it runs. ID is the whole number. It doesn't change what `bock wait` shows. Like `status`, it looks at the queue and can recover dead jobs, including killing a group it can identify. `--json` prints one line:
 
 | Key | What |
 |---|---|
@@ -400,7 +404,7 @@ Waiting and running times are medians. "Used" is the highest of all runs, "asked
 | Key | What |
 |---|---|
 | `project`, `what` | as given by the callers |
-| `runs`, `failed`, `stopped` | all jobs; those whose command ended with another code than 0; those that didn't end by themselves (cancelled, over the limit, lost, not started) |
+| `runs`, `failed`, `stopped` | all jobs; those whose command failed or couldn't start (126 or 127); the rest that didn't finish by themselves (cancelled, over the limit, lost, never released) |
 | `waited_s`, `waited_max_s` | time in line: median and longest |
 | `ran_s` | median time of the commands that ended by themselves |
 | `cpu`, `mem_gb` | what the last job asked for |

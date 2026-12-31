@@ -1,6 +1,6 @@
 <h1><img src="docs/images/banner.webp" alt="Bock Bock: a pecking order for builds and tests across machines" width="100%"></h1>
 
-`bock` gives your projects and coding agents one shared queue for heavy commands on each computer.
+`bock` gives your projects and coding agents one shared queue for heavy commands per account and state folder on each computer.
 It can also send a job over SSH to wait its turn on another one.
 
 One build runs fine. Start three more from other terminals and even typing slows down.
@@ -68,6 +68,7 @@ Put your command after `--`. By default it runs here, in the current folder.
 ## Run on another computer
 
 Choose a computer you can reach over SSH without a prompt. Install the tools your project needs there.
+The login shell on the other computer must accept `-lc` (bash, zsh and fish do; csh and tcsh don't).
 From your Git checkout:
 
 ```sh
@@ -80,6 +81,7 @@ bock run --on studio --for 9m --bring build/report.xml -- make test
 For a different OS or processor, use `bock add studio --binary FILE` with a build for that computer.
 
 **Check `bock files` before the first remote run.** It lists what would go without sending it.
+Names with control characters are shown escaped, one path per line.
 `--on studio` copies tracked files as they are on disk, including uncommitted edits,
 plus new files Git doesn't ignore. It skips `.git` and never sends `.env*`, `*.pem`,
 `*.key`, `*.p8`, `*.p12`, `*.jks` or `*.keystore`, regardless of case.
@@ -182,6 +184,8 @@ belongs to the command. Otherwise, for bock run:
 ## When not to use it
 
 - Jobs run as the same user, with no protection from each other. Don't run untrusted code.
+- Job output has no size limit and can fill the disk. History grows too; `bock` reads only the last 8 MiB.
+- The default room doesn't account for container limits. Set `room.toml` to match them.
 - `bock` sees only jobs started through it in the same queue. CPU and memory requests are promises, not limits. Set your build's worker count accordingly.
 - Keep versions in sync on all computers. Their protocol versions must match.
 - A secret in an ordinary project file **will travel with the file**. The filename filters don't inspect contents.
