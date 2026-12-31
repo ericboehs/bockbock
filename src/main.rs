@@ -177,6 +177,7 @@ cancel ID
                 [flag, d, id] if flag == "--for" => (id, Some(caller::duration(d)?)),
                 _ => return Err("expected wait [--for DURATION] ID".into()),
             };
+            caller::check_number(id)?;
             return Ok(Some(
                 caller::resume(id, false, budget)
                     .unwrap_or_else(|e| Outcome::new(76, &e.to_string())),

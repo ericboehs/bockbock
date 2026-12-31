@@ -159,44 +159,47 @@ fn full_nonblocking_output_is_no_cancel() {
     assert_eq!(all.len(), 1048576);
 }
 #[test]
-fn wrong_start_is_not_signalled() {
+fn fix1_reused_guard() {
     let h = Home::new();
-    let (other, mut run, mut q) = shadow(&h);
-    write(
-        &other.state.join("room.toml"),
-        "cpu=6\nmem_gb=8\n[things]\nsimulator=1",
-    );
-    q["version"] = json!(2);
-    q["jobs"][0]["uses"] = json!({"simulator":1});
-    q["jobs"][0]["warm"] = json!("shop-12345678");
-    let group = q["jobs"][0]["guard"]["pid"].clone();
-    for who in ["command", "guard"] {
-        q["jobs"][0][who]["start"] = json!(0);
-    }
+    let (other, _run, mut q) = shadow(&h);
+    let entry = &mut q["jobs"][0];
+    entry["guard"]["start"] = json!(0);
+    entry["command"] = json!(null);
     write(&other.state.join("queue.json"), &q.to_string());
-    let status = other.status();
-    assert_eq!(status["running"][0]["held"], true);
-    let entry = &q["jobs"][0];
-    assert_eq!(
-        status["running"][0],
-        json!({"id":entry["id"],"project":entry["project"],"what":"anchor","since":entry["since"],"cpu":3,"mem_gb":4,"priority":"normal","alone":false,"held":true,"group":group,"warm":"shop-12345678","uses":{"simulator":1}})
-    );
-    let mut next = other.spawn("next", &["--use", "simulator"], "test $BOCK_SIMULATOR = 1");
-    other.find("next");
-    assert!(
-        other.status()["waiting"][0]["why"]
-            .as_str()
-            .unwrap()
-            .contains("simulator")
-    );
-    let o = other.call(&["status"], 0);
-    let text = String::from_utf8(o.stdout).unwrap();
-    assert!(text.contains("HELD") && text.contains(&format!("group {group}")));
+    assert!(other.empty());
+    other.call(&["wait", q["jobs"][0]["id"].as_str().unwrap()], 76);
     assert!(live(h.pid("ready")));
-    signal(run.child.id() as i32, libc::SIGTERM);
-    run.end(143);
-    next.end(0);
+}
+#[test]
+fn leaderless_group_stays_held() {
+    let h = Home::new();
+    let (other, _run, mut q) = shadow(&h);
+    let mut leader = Command::new("cat")
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = leader.id() as i32;
+    let mut member = Command::new("cat")
+        .stdin(Stdio::piped())
+        .process_group(group)
+        .spawn()
+        .unwrap();
+    leader.wait().unwrap();
+    q["jobs"][0]["guard"]["pid"] = json!(group);
+    q["jobs"][0]["command"] = json!(null);
+    write(&other.state.join("queue.json"), &q.to_string());
+    assert_eq!(other.status()["running"][0]["held"], true);
+    assert!(
+        String::from_utf8_lossy(&other.call(&["status"], 0).stdout)
+            .contains(&format!("ps -g {group}"))
+    );
+    assert!(member.wait().unwrap().success());
     until(|| other.empty());
+}
+#[test]
+fn fix1_wait_number() {
+    Home::new().call(&["wait", "zz"], 2);
 }
 #[test]
 fn unread_pipe_renews_and_interrupts() {

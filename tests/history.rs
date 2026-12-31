@@ -107,7 +107,7 @@ fn recent_outcomes() {
     expected[..3].reverse();
     assert_eq!(
         history(&h),
-        json!({"version":1,"recent":expected,"jobs":[{"project":"shop ","what":"unit tests","runs":10,"failed":2,"stopped":3,"cpu":2,"mem_gb":3,"waited_s":2,"waited_max_s":2,"ran_s":1}]})
+        json!({"version":1,"recent":expected,"jobs":[{"project":"shop ","what":"unit tests","runs":10,"failed":3,"stopped":2,"cpu":2,"mem_gb":3,"waited_s":2,"waited_max_s":2,"ran_s":1}]})
     );
 }
 fn history(h: &Home) -> Value {

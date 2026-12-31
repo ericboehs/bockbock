@@ -266,6 +266,10 @@ pub fn identify(pid: i32, group: i32) -> io::Result<Identity> {
         .ok_or_else(|| io::Error::other("cannot identify process"))
 }
 
+pub fn reused(id: Identity) -> bool {
+    matches!(info(id.pid),Ok(Some((_,start))) if start!=id.start)
+}
+
 pub fn matches(id: Identity, group: i32) -> bool {
     info(id.pid).ok().flatten() == Some((group, id.start))
 }
@@ -380,7 +384,15 @@ fn visit(_group: i32, mut live: impl FnMut(i32) -> bool) -> io::Result<bool> {
 
 #[cfg(target_os = "linux")]
 pub fn boot() -> io::Result<String> {
-    fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().into())
+    let path = "/proc/sys/kernel/random/boot_id";
+    fs::read_to_string(path)
+        .map(|s| s.trim().into())
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot read {path}: {e}; bock needs /proc"),
+            )
+        })
 }
 #[cfg(target_os = "macos")]
 pub fn boot() -> io::Result<String> {

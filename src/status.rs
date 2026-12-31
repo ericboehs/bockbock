@@ -300,7 +300,7 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
                 value["group"] = json!(group);
                 (
                     "HELD",
-                    format!("group {group} still exists; cannot identify a member"),
+                    format!("group {group} still exists; check ps -g {group} before stopping it"),
                 )
             } else {
                 ("RUNS", age)

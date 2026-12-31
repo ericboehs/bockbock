@@ -84,6 +84,10 @@ fn local(path: &Path) -> Result<()> {
             | 0x65735546
             | 0x01021997
             | 0x00c36400
+            | 0x5346414f | 0x6b414653 // AFS
+            | 0x0bd00bd0 | 0x47504653 // Lustre, GPFS
+            | 0x7461636f | 0x01161970 // OCFS2, GFS2
+            | 0x19830326 | 0x564c // BeeGFS, NCP
     );
     if remote {
         return Err(format!(
@@ -430,7 +434,9 @@ impl Locked<'_> {
             let path = self.store.dir(&e.job.id).join("alive");
             let alive = open(&path, false)?.ok_or("missing alive")?;
             alive.try_lock()?;
-            if let Some(g) = e.guard {
+            if let Some(g) = e.guard
+                && !process::reused(g)
+            {
                 if process::matches(g, g.pid)
                     || e.command.is_some_and(|c| process::matches(c, g.pid))
                 {

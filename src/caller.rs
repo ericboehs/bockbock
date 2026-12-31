@@ -298,11 +298,15 @@ fn pin(s: &Store, id: &str) -> Result<fs::File> {
     f.try_lock_shared()?;
     Ok(f)
 }
+pub fn check_number(prefix: &str) -> Result<()> {
+    if prefix.is_empty() || prefix.len() > 8 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid job number; expected 1 to 8 hex digits".into());
+    }
+    Ok(())
+}
 pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Outcome> {
     let start = clock();
-    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid number".into());
-    }
+    check_number(prefix)?;
     let s = Store::open()?;
     let l = s.look()?;
     let matches = |id: &str| store::valid(id) && id.starts_with(prefix);

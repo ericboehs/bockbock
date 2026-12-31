@@ -161,12 +161,17 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
     for ((project, what), group) in groups {
         let (mut waits, mut times) = (vec![], vec![]);
         let mut failed = 0;
+        let mut stopped = 0;
         let mut peak = [None::<f64>; 2];
         for (_, _, waited, ran, r) in &group {
             waits.push(*waited);
             if r.reason == "command exited" {
                 times.push(*ran);
                 failed += usize::from(r.code != 0);
+            } else if matches!(r.code, 126 | 127) && r.reason.starts_with("can't start ") {
+                failed += 1;
+            } else {
+                stopped += 1;
             }
             for (p, v) in peak.iter_mut().zip([r.used_cpu, r.used_mem_gb]) {
                 if let Some(n) = v.filter(|n| *n >= 0. && *n <= u64::MAX as f64) {
@@ -175,7 +180,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             }
         }
         let runs = group.len();
-        let stopped = runs - times.len();
+
         let (cpu, mem_gb, ..) = group.last().unwrap();
         let wait = median(&mut waits);
         let max = waits[runs - 1];
