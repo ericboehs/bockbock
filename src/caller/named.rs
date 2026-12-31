@@ -63,8 +63,14 @@ fn load(name: &str) -> Result<Definition> {
         if d.thing.as_deref().is_some_and(|n| !thing(n)) {
             return Err(format!("jobs.{key}.use: invalid thing name").into());
         }
+        if d.what.as_ref().is_some_and(|w| w.chars().count() > 128) {
+            return Err(format!("jobs.{key}.what: at most 128 characters").into());
+        }
+        if let Some(host) = &d.on {
+            wire::check_host(host).map_err(|e| format!("jobs.{key}.on: {e}"))?;
+        }
         if let Some(limit) = &d.limit {
-            duration(limit).map_err(|e| format!("jobs.{key}.limit: {e}"))?;
+            duration("limit", limit).map_err(|e| format!("jobs.{key}.limit: {e}"))?;
         }
         if key == name {
             selected = Some(d);
@@ -84,7 +90,6 @@ pub(super) fn apply(o: &mut Options, name: String, here: bool) -> Result<()> {
         && o.on.is_none()
         && let Some(host) = d.on
     {
-        wire::check_host(&host)?;
         eprintln!("bock: sending to {host}, named in .bock.toml");
         o.on = Some(host);
     }
@@ -106,7 +111,7 @@ pub(super) fn apply(o: &mut Options, name: String, here: bool) -> Result<()> {
     if o.limit.is_zero()
         && let Some(limit) = d.limit
     {
-        o.limit = duration(&limit)?;
+        o.limit = duration("limit", &limit)?;
     }
     d.run.append(&mut o.args);
     o.args = d.run;

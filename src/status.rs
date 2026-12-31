@@ -5,6 +5,9 @@ use crate::{
 use serde_json::json;
 use std::{io::Write, time::Duration};
 
+pub fn missing(id: &str) -> String {
+    format!("no job {id} here (finished jobs are kept a day); bock status lists the jobs")
+}
 pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
     let _l = s.look()?;
     if s.dir(id).try_exists()? {
@@ -15,7 +18,7 @@ pub fn cancel(s: &Store, id: &str) -> Result<Outcome> {
         store::file(&s.dir(id).join("cancel"))?;
         return Ok(Outcome::new(0, "cancel requested"));
     }
-    Err("unknown job".into())
+    Err(missing(id).into())
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -35,7 +38,10 @@ pub fn output(args: &[&str]) -> Result<Query> {
         match arg {
             "--json" if !json => json = true,
             "--tail" if tail.is_none() => {
-                let n = args.next().ok_or("missing byte count")?.parse::<usize>()?;
+                let value = args.next().ok_or("--tail: expected a number of bytes")?;
+                let n = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("--tail {value}: expected a number of bytes"))?;
                 if n > MAX {
                     return Err("tail exceeds 262144 bytes".into());
                 }
@@ -267,10 +273,11 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
         .map(|e| e.job.what.chars().count())
         .max()
         .unwrap_or(0);
+    let clean = |s: &str| crate::display_name(s, json);
     for j in q.running().chain(line.iter().copied()) {
         let mut row = j.clone();
-        row.project = row.project.replace(char::is_control, " ");
-        row.what = row.what.replace(char::is_control, " ");
+        row.project = clean(&row.project);
+        row.what = clean(&row.what);
         let mut value = json!(row);
         let seconds = now.as_secs().saturating_sub(j.since);
         let age = crate::history::age(seconds);
@@ -283,7 +290,7 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
             } else {
                 format!("waits for {}: {}", line[0].project, line[0].what)
             };
-            let why = why.replace(char::is_control, " ");
+            let why = clean(&why);
             if let Some(t) = guesses.get(&j.id) {
                 value["starts_in_s"] = json!(t);
             }

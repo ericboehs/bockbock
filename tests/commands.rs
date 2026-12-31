@@ -182,6 +182,61 @@ fn room_and_nesting() {
 }
 
 #[test]
+fn long_defaults() {
+    let h = Home::new();
+    let name = "a".repeat(120) + &"水".repeat(20);
+    let root = h.root.join(&name);
+    fs::create_dir(&root).unwrap();
+    symlink("/bin/sh", root.join(&name)).unwrap();
+    let o = h
+        .cmd()
+        .current_dir(root)
+        .args(["run", "--", &format!("./{name}"), "-c", "true"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let history: serde_json::Value =
+        serde_json::from_slice(&h.call(&["history", "--json"], 0).stdout).unwrap();
+    for field in ["project", "what"] {
+        assert_eq!(
+            history["recent"][0][field],
+            name.chars().take(128).collect::<String>()
+        );
+    }
+}
+#[test]
+fn usage_errors() {
+    let h = Home::new();
+    for (args, word) in [
+        ("", "missing command"),
+        ("oops", "oops"),
+        ("status --jsno", "--json"),
+        ("pause", "24h"),
+        ("pause --on", "NAME"),
+        ("run --limit 1.5h -- true", "whole"),
+        ("run --limit 90 -- true", "90m"),
+        ("run --for 0h -- true", "--for"),
+        ("run --cpu 0 -- true", "--cpu"),
+        ("run --mem 99 -- true", "8 GB"),
+        ("run --use sim -- true", "[things]"),
+        ("output --tail x 01234567", "bytes"),
+        ("wait zz", "number"),
+        ("cancel 1234", "no job 1234"),
+        ("cancel zz", "number"),
+    ] {
+        let o = h.call(&args.split_whitespace().collect::<Vec<_>>(), 2);
+        let message = String::from_utf8(o.stderr).unwrap();
+        assert!(
+            message.contains(word) && message.ends_with("(2)\n"),
+            "{args}: {message}"
+        );
+    }
+    for option in ["--project", "--what"] {
+        h.call(&["run", option, &"é".repeat(129), "--", "true"], 2);
+        h.call(&["run", option, &"é".repeat(128), "--", "true"], 0);
+    }
+}
+#[test]
 fn reject_invalid_state_and_options() {
     let h = Home::new();
     for args in [

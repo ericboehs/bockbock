@@ -62,6 +62,14 @@ fn clean(s: &str) -> String {
     }
 }
 
+fn display_name(s: &str, json: bool) -> String {
+    if json {
+        s.replace(char::is_control, " ")
+    } else {
+        clean(s)
+    }
+}
+
 fn dispatch() -> Result<Option<Outcome>> {
     let mut args = env::args_os()
         .skip(1)
@@ -128,10 +136,12 @@ cancel ID
         ("status" | "output" | "history" | "pause" | "resume" | "forget", _) => {
             use status::Query::*;
             let mut args: Vec<_> = rest.iter().map(String::as_str).collect();
+            if args.last() == Some(&"--on") {
+                return Err(format!("{action}: expected --on NAME").into());
+            }
             let on = args
                 .iter()
                 .position(|a| *a == "--on")
-                .filter(|i| i + 1 < args.len())
                 .map(|i| args.drain(i..i + 2).nth(1).unwrap());
             if let Some(host) = on {
                 wire::check_host(host)?;
@@ -143,13 +153,14 @@ cancel ID
                 ("history", ["--json"]) => History(true),
                 ("status", []) => Status(false),
                 ("status", ["--json"]) => Status(true),
-                ("pause", [d]) => Pause(caller::duration(d)?.as_secs()),
+                ("pause", [d]) => Pause(caller::duration("pause", d)?.as_secs()),
+                ("pause", _) => {
+                    return Err("pause: expected a time such as 2h (at most 24h)".into());
+                }
                 ("resume", []) => Resume,
                 ("forget", [] | [_]) if on.is_some() => {
                     let path = args.first().copied();
-                    if path.is_some_and(|p| p.is_empty() || p.starts_with('-'))
-                        || on.is_some_and(|h| h.is_empty() || h.starts_with('-'))
-                    {
+                    if path.is_some_and(|p| p.is_empty() || p.starts_with('-')) {
                         return Err("expected forget --on NAME [PATH]".into());
                     }
                     let Some(key) = folders::identity(path)? else {
@@ -158,7 +169,17 @@ cancel ID
                     };
                     Forget(key)
                 }
-                _ => return Err(format!("invalid {action} option").into()),
+                _ => {
+                    let usage = match action.as_str() {
+                        "status" | "history" => "[--json] [--on NAME]",
+                        "forget" => "--on NAME [PATH]",
+                        _ => "[--on NAME]",
+                    };
+                    return Err(format!(
+                        "{action}: unexpected arguments {args:?}; expected {action} {usage}"
+                    )
+                    .into());
+                }
             };
             if let Some(host) = on {
                 let mut req = caller::Request {
@@ -174,7 +195,7 @@ cancel ID
         ("wait", args) => {
             let (id, budget) = match args {
                 [id] => (id, None),
-                [flag, d, id] if flag == "--for" => (id, Some(caller::duration(d)?)),
+                [flag, d, id] if flag == "--for" => (id, Some(caller::duration("--for", d)?)),
                 _ => return Err("expected wait [--for DURATION] ID".into()),
             };
             caller::check_number(id)?;
@@ -189,7 +210,7 @@ cancel ID
                 return Ok(Some(end));
             }
             if end.reason.ends_with("already over") {
-                let reason = end.reason.replace(char::is_control, " ");
+                let reason = clean(&end.reason);
                 writeln!(io::stderr(), "bock: {reason}")?
             }
         }
@@ -197,7 +218,15 @@ cancel ID
             let opts = caller::parse(rest)?;
             return Ok(Some(caller::run(opts, mask, false)?));
         }
-        _ => return Ok(Some(Outcome::new(2, "invalid command; try --help"))),
+        ("", _) => return Err("missing command; bock --help lists them".into()),
+        ("cancel" | "files" | "add" | "--version" | "--help" | "-h", _) => {
+            return Err(format!("{action}: wrong arguments; see bock --help").into());
+        }
+        _ => {
+            let commands =
+                "run, wait, cancel, status, output, history, pause, resume, files, forget, add";
+            return Err(format!("unknown command {action:?}; try {commands} (bock --help)").into());
+        }
     }
     Ok(None)
 }

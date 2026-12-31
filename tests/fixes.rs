@@ -405,8 +405,8 @@ fn readable_sanitized_status() {
         "NEXT",
         "WAITS",
         "3 of 6 processors",
-        "sh op",
-        "a run",
+        "sh\\top",
+        "a\\nrun",
         "waits for",
     ] {
         assert!(text.contains(expected), "{text}");

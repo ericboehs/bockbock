@@ -345,6 +345,8 @@ fn named_errors() {
         ("for='1h'", "for"),
         ("bring=[1]", "bring"),
         ("on=false", "on"),
+        ("on='bad host'", "on"),
+        (&format!("what='{}'", "é".repeat(129)), "what"),
         ("what=[]", "what"),
         ("", "run"),
     ] {
@@ -1137,7 +1139,7 @@ fn retry_refusal_before_copy_confirmation() {
     );
     let first: Value = serde_json::from_str(&read(p.far.root.join("refusal"))).unwrap();
     assert_eq!(first["refused"]["code"], 2);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown thing simulator"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--use simulator"));
     assert_eq!(read(p.far.root.join("connections")).lines().count(), 2);
 }
 

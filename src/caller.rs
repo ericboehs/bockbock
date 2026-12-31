@@ -119,8 +119,8 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
             Long("alone") => o.alone = true,
             Long("now") if o.priority == Priority::Normal => o.priority = Priority::Now,
             Long("night") if o.priority == Priority::Normal => o.priority = Priority::Night,
-            Long("limit") => o.limit = duration(&parser.value()?.string()?)?,
-            Long("for") => o.budget = Some(duration(&parser.value()?.string()?)?),
+            Long("limit") => o.limit = duration("--limit", &parser.value()?.string()?)?,
+            Long("for") => o.budget = Some(duration("--for", &parser.value()?.string()?)?),
             _ => return Err(arg.unexpected().into()),
         }
     }
@@ -152,7 +152,7 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
         return Err("invalid thing name".into());
     }
     if o.cpu == Some(0) || o.mem == Some(0) {
-        return Err("needs and limit must be positive".into());
+        return Err("--cpu and --mem must be at least 1".into());
     }
     if (o.on.is_none() && (o.no_copy || !o.bring.is_empty())) || (o.no_copy && !o.bring.is_empty())
     {
@@ -161,18 +161,23 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     Ok(o)
 }
 
-pub fn duration(value: &str) -> Result<Duration> {
+pub fn duration(option: &str, value: &str) -> Result<Duration> {
     let (n, m) = ["s", "m", "h"]
         .into_iter()
         .zip([1, 60, 3600])
         .find_map(|(u, m)| value.strip_suffix(u).map(|s| (s, m)))
-        .ok_or("expected seconds, minutes or hours")?;
-    Ok(Duration::from_secs(
-        n.parse::<u64>()?
-            .checked_mul(m)
-            .filter(|n| *n > 0)
-            .ok_or("invalid duration")?,
-    ))
+        .ok_or_else(|| format!("{option} {value}: add a unit: {value}s, {value}m or {value}h"))?;
+    let secs = n
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| v.checked_mul(m))
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            format!(
+                "{option} {value}: expected positive whole seconds, minutes or hours, such as 90m"
+            )
+        })?;
+    Ok(Duration::from_secs(secs))
 }
 
 fn name(path: &Path) -> String {
@@ -343,8 +348,12 @@ pub fn resume(prefix: &str, cancel: bool, budget: Option<Duration>) -> Result<Ou
         }
     }
     let id = match found.len() {
-        0 if cancel => return Err("unknown job".into()),
-        0 => return Ok(unknown()),
+        0 => {
+            return Ok(Outcome::new(
+                if cancel { 2 } else { 76 },
+                &crate::status::missing(prefix),
+            ));
+        }
         1 => found.pop().unwrap(),
         _ => return Err(format!("ambiguous job number: {}", found.join(", ")).into()),
     };
@@ -386,8 +395,21 @@ fn invoke(
         if path.try_exists()? || s.dir(&req.id).try_exists()? {
             return Err("job number collision".into());
         }
-        _pin = pin(s, &req.id)?;
-        store::save(&path, &call)?;
+        let space = |e: Box<dyn std::error::Error>| {
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::StorageFull)
+            {
+                format!(
+                    "disk full at {}; nothing ran; free some space and run again",
+                    s.0.display()
+                )
+                .into()
+            } else {
+                e
+            }
+        };
+        _pin = pin(s, &req.id).map_err(space)?;
+        store::save(&path, &call).map_err(space)?;
     }
     let mut end = if let Some(host) = &call.on {
         wire::remote(host, &mut req, deadline)?
@@ -526,14 +548,14 @@ pub fn serve(
                 if let Some(n) = &o.thing
                     && !week.things.contains_key(n)
                 {
-                    return Err(format!("unknown thing {n}").into());
+                    return Err(week.missing(n).into());
                 }
                 let needs = Room {
                     cpu: o.cpu.unwrap_or((room.cpu / 2).max(1)),
                     mem_gb: o.mem.unwrap_or((room.mem_gb / 2).max(1)),
                 };
                 if !week.fits(needs) || needs.cpu == 0 || needs.mem_gb == 0 {
-                    return Err("job exceeds room".into());
+                    return Err(week.exceeds(needs, &store.0).into());
                 }
                 let job = Job {
                     uses: o.thing.into_iter().map(|n| (n, None)).collect(),
@@ -723,7 +745,7 @@ fn follow(
                         let since = *dead.get_or_insert_with(clock);
                         let queued = l.q.jobs.iter().any(|e| e.job.id == r.id);
                         if !queued || clock() - since > time.patience + Duration::from_secs(5) {
-                            result = Some(Outcome::new(76, "keeper lost"));
+                            result = Some(Outcome::lost("keeper"));
                         }
                     }
                     Err(fs::TryLockError::WouldBlock) => dead = None,

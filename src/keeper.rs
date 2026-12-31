@@ -116,10 +116,12 @@ impl Task<'_> {
                     if let Some(n) = self.job.uses.keys().next()
                         && !things.contains_key(n)
                     {
-                        return l.finish(i, Outcome::new(2, &format!("unknown thing {n}")));
+                        return l.finish(i, Outcome::new(2, &self.room.missing(n)));
                     }
                     if !self.room.fits(self.job.needs) {
-                        return l.finish(i, Outcome::new(2, "job exceeds room"));
+                        let why = self.room.exceeds(self.job.needs, &self.store.0);
+                        let msg = format!("room.toml changed while it waited: {why}");
+                        return l.finish(i, Outcome::new(2, &msg));
                     }
                     if pause == Ok(None)
                         && l.q.waiting(room, things)[0].id == self.job.id
@@ -170,6 +172,15 @@ impl Task<'_> {
     }
 
     fn supervise(&self, lease: &mut Lease) -> Result<(Outcome, bool)> {
+        let seconds = self.limit.as_secs();
+        let (n, u) = if seconds.is_multiple_of(3600) {
+            (seconds / 3600, "h")
+        } else if seconds.is_multiple_of(60) {
+            (seconds / 60, "m")
+        } else {
+            (seconds, "s")
+        };
+        let limit = format!("stopped after --limit {n}{u} of running");
         let start = clock();
         let (mut control, other) = UnixStream::pair()?;
         let group = p::fork()?;
@@ -231,7 +242,7 @@ impl Task<'_> {
             }
             if result.is_none()
                 && let Some(reason) = (clock() - start >= self.limit)
-                    .then_some("time limit")
+                    .then_some(limit.as_str())
                     .or_else(|| self.stop_reason(lease).unwrap_or(Some("cancelled")))
             {
                 result = Some(Outcome::new(143, reason));
@@ -245,7 +256,7 @@ impl Task<'_> {
         }
         let bytes = peak.load(Ordering::Relaxed);
         p::wait(group, true, false)?;
-        let mut end = result.unwrap_or_else(|| Outcome::new(76, "guard lost"));
+        let mut end = result.unwrap_or_else(|| Outcome::lost("guard"));
         if released {
             if let Ok(cpu) = cpu.try_into() {
                 end.used_cpu = Some(f64::from_ne_bytes(cpu)).filter(|n| n.is_finite());

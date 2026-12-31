@@ -480,7 +480,7 @@ fn retry_gets_waiting_job_error() {
     Stopped::new(p.peer()).kill();
     p.reattached();
     p.far.room(10, 12);
-    says(&run.end(2), "unknown thing simulator");
+    says(&run.end(2), "--use simulator");
     assert!(dir.join("result.json").exists());
     assert!(!p.far.root.join("bad").exists());
     signal(blocker.child.id() as i32, libc::SIGTERM);
@@ -1550,7 +1550,10 @@ fn budget_disconnected_and_expiry() {
     }
     p.local.call(&["status"], 0);
     assert!(!path.exists() && !tmp.exists());
-    says(&p.local.call(&["wait", "1234abcd"], 76), "not known there");
+    says(
+        &p.local.call(&["wait", "1234abcd"], 76),
+        "no job 1234abcd here",
+    );
 }
 fn clean(path: &Path, needle: &str) {
     for f in fs::read_dir(path).unwrap() {

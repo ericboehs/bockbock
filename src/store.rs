@@ -42,16 +42,15 @@ pub fn mask(mode: u32) -> u32 {
 
 fn check(path: &Path, meta: fs::Metadata, dir: bool) -> Result<()> {
     // SAFETY: geteuid takes no arguments.
-    let why = if meta.uid() != unsafe { libc::geteuid() } {
-        "wrong owner"
-    } else if dir && (!meta.is_dir() || meta.mode() & 0o777 != 0o700) {
-        "expected a real directory with mode 0700"
-    } else if !dir && (!meta.is_file() || meta.nlink() != 1) {
-        "expected a regular file with one link"
-    } else {
-        return Ok(());
-    };
-    Err(format!("{}: {why}", path.display()).into())
+    let own = meta.uid() == unsafe { libc::geteuid() };
+    let p = path.display();
+    if dir && (!own || !meta.is_dir() || meta.mode() & 0o777 != 0o700) {
+        return Err(format!("{p} must be a private folder of your own; chmod 700 {p} or set BOCK_HOME to another folder").into());
+    }
+    if !dir && (!own || !meta.is_file() || meta.nlink() != 1) {
+        return Err(format!("{p}: expected a regular file of yours with one link").into());
+    }
+    Ok(())
 }
 pub fn directory(path: &Path) -> Result<()> {
     check(
@@ -114,6 +113,14 @@ pub fn open(path: &Path, create: bool) -> Result<Option<File>> {
         .open(path)
     {
         Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) && path.ends_with("room.toml") => {
+            return Err(format!(
+                "{} is a link; copy your regular file there instead of linking it",
+                path.display()
+            )
+            .into());
+        }
+        Err(e) if e.kind() == ErrorKind::StorageFull => return Err(e.into()),
         r => r.map_err(|e| format!("{}: {e}", path.display()))?,
     };
     check(path, f.metadata()?, false)?;
@@ -173,6 +180,14 @@ impl Outcome {
             used_mem_gb: None,
         }
     }
+    pub fn lost(who: &str) -> Self {
+        Self::new(
+            76,
+            &format!(
+                "{who} lost: the job watcher ended; the job may have done part of its work; check bock status"
+            ),
+        )
+    }
     pub fn retry(code: u8, reason: &str, id: &str) -> Self {
         let mut end = Self::new(code, reason);
         end.wait = Some(id.into());
@@ -221,16 +236,18 @@ impl Store {
         } else {
             let state = match env::var_os("XDG_STATE_HOME") {
                 Some(p) => PathBuf::from(p),
-                None => {
-                    PathBuf::from(env::var_os("HOME").ok_or("missing HOME")?).join(".local/state")
-                }
+                None => PathBuf::from(env::var_os("HOME").ok_or("set HOME or BOCK_HOME")?)
+                    .join(".local/state"),
             };
             state.join("bock")
         };
         // Strip trailing slashes so lstat cannot follow a final symlink.
         let home: PathBuf = home.components().collect();
         if !home.is_absolute() {
-            return Err("state directory must be absolute".into());
+            return Err(format!(
+                "BOCK_HOME (or XDG_STATE_HOME) must be an absolute path: {home:?}"
+            )
+            .into());
         }
         Ok(home)
     }
@@ -389,10 +406,20 @@ impl Store {
                 path.display()
             )
         })?;
-        let mut q: Queue =
-            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let damaged = |why: String| {
+            format!(
+                "{} is damaged ({why}); bock won't guess. When no jobs run, move {} aside and run bock again",
+                path.display(),
+                self.0.display()
+            )
+        };
+        let mut q: Queue = serde_json::from_slice(&bytes).map_err(|e| damaged(e.to_string()))?;
         if !matches!(q.version, 1 | 2) {
-            return Err(format!("{}: unsupported queue version", path.display()).into());
+            return Err(format!(
+                "{} was written by a newer bock; use that version or let its jobs finish first",
+                path.display()
+            )
+            .into());
         }
         for e in &q.jobs {
             // Older queues only recorded projects that had started.
@@ -404,7 +431,7 @@ impl Store {
                 || !valid(&e.job.id)
                 || e.guard.is_some_and(|g| g.pid <= 1)
             {
-                return Err("invalid queue entry".into());
+                return Err(damaged(format!("invalid queue entry {:?}", e.job.id)).into());
             }
         }
         Ok(Locked {

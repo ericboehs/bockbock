@@ -122,7 +122,7 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
         end,
     } in lines(&tail(s)?, now)
     {
-        let clean = |s: &str| s.replace(char::is_control, " ");
+        let clean = |s: &str| crate::display_name(s, json);
         let project = clean(&job.project);
         let what = clean(&job.what);
         if json

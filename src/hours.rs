@@ -73,6 +73,23 @@ impl Week {
     fn at(&self, m: usize) -> Room {
         self.rooms[m % self.rooms.len()]
     }
+    pub fn missing(&self, n: &str) -> String {
+        let names = self.things.keys().cloned().collect::<Vec<_>>().join(", ");
+        format!(
+            "--use {n}: room.toml has no [things] entry {n:?} (available: {})",
+            if names.is_empty() { "none" } else { &names }
+        )
+    }
+    pub fn exceeds(&self, n: Room, state: &std::path::Path) -> String {
+        let cpu = self.rooms.iter().map(|r| r.cpu).max().unwrap();
+        let mem = self.rooms.iter().map(|r| r.mem_gb).max().unwrap();
+        format!(
+            "job needs {} processors and {} GB; no hour fits both (maxima: {cpu} processors, {mem} GB); lower --cpu/--mem or raise cpu/mem_gb in {}/room.toml",
+            n.cpu,
+            n.mem_gb,
+            state.display()
+        )
+    }
     pub fn fits(&self, needs: Room) -> bool {
         self.rooms.iter().any(|r| needs.fits(*r))
     }

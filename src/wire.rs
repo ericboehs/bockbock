@@ -745,22 +745,13 @@ mv -f "$t" bock'"#,
     {
         return Err("install failed; check --binary".into());
     }
-    let args = [
-        "--on",
-        host,
-        "--no-copy",
-        "--cpu",
-        "1",
-        "--mem",
-        "1",
-        "--now",
-        "--project",
-        "bock",
-        "--",
-        "sleep",
-        "2",
-    ];
-    let probe = caller::run(caller::parse(args.map(String::from).into())?, 0o077, true)?;
+    let mut args = vec!["--on".to_owned(), host.to_owned()];
+    args.extend(
+        "--no-copy --cpu 1 --mem 1 --now --project bock -- sleep 2"
+            .split_whitespace()
+            .map(String::from),
+    );
+    let probe = caller::run(caller::parse(args)?, 0o077, true)?;
     let id = probe
         .wait
         .filter(|_| probe.code == 75)
