@@ -2,7 +2,7 @@
 
 Bock Bock (`bock`) runs heavy commands, such as builds, tests and simulators, and makes them wait for their turn. People, scripts and coding agents using the same account and state folder on a computer share one queue, kept in files there. A job says what it needs and starts when that much is free. Projects take turns. Over ssh, `bock` can copy your working folder to another computer, run the command there in a warm build folder, and bring back the output, the exit code and the files you named.
 
-It is one program for macOS and Linux. It needs no server, no account, no admin rights and no background service.
+It is one program for macOS and Linux. It needs no admin rights, separate account or service of its own. Remote jobs need ssh access.
 
 This file says how it works and why.
 
@@ -90,7 +90,7 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 
 An error about one job never harms the others: that job keeps its place until the matter is clear, and the look goes on. A mistake in `room.toml` is reported to whoever calls `bock`, and waiting jobs go on with the last room they could read.
 
-A finished job's folder is deleted after a day. If `bock` dies between two steps of finishing a job, its line in the history may be missing.
+When `bock` opens the queue it cleans up finished jobs older than a day and results kept for `--bring` older than two hours. With no further calls, they can stay on disk longer. If `bock` dies between two steps of finishing a job, its line in the history may be missing.
 
 **Job numbers** are 8 random hex digits, made by the caller. Asking twice with the same number and the same request finds the same job. The same number with a different request is refused. `wait` and `cancel` accept the beginning of a number if only one job fits.
 
@@ -427,7 +427,7 @@ Beside `jobs` stands `recent`: the finished jobs themselves, newest first, at mo
 
 - **Who may run what:** ssh and the user account decide, nothing else. Whoever can log in as you can already run anything.
 - **Jobs aren't protected from each other.** They run as the same user. Code from strangers belongs in a virtual machine.
-- **Private:** commands and output can be read only by the user and are deleted after a day. Status and history show project and words, never the command. `bock output` shows what a job printed to whoever can log in as that user, so a job shouldn't print secrets.
+- **Private:** the state folder keeps commands and output private to the user. They are due for cleanup after a day. Status and history show project and words, never the command. `bock output` shows what a job printed to whoever can log in as that user, so a job shouldn't print secrets.
 - **What `bock` replaces outside its state folder:** `--bring` can replace a result it brought back before. Keep those paths for results alone.
 
 ## What it doesn't do
@@ -447,7 +447,7 @@ No containers, pipelines, timers or "run B after A". No splitting of one build o
 - Start 50 jobs together. Check that they fit the room, that projects take turns and that no two jobs hold the same simulator.
 - Kill callers, keepers and guards. Check that the place comes free and nothing stays running.
 - Cut the connection and imitate a restart. Check that a job never runs twice and a lost job is reported.
-- Change, add, delete and rename files. Check which names stay behind and that Cargo rebuilds nothing on an unchanged copy.
+- Change, add, delete and rename files. Check that names such as `.env` and `*.pem` stay behind and that Cargo rebuilds nothing on an unchanged copy.
 - Set the clock to day and night and check which jobs can start.
 
 Tests use a temporary `$BOCK_HOME` and never touch a real queue.
