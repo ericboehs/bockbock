@@ -2,6 +2,11 @@
 name = "bockbock"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+repository = "https://github.com/ericboehs/bockbock"
+readme = "README.md"
+keywords = ["queue", "scheduler", "build", "ssh", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 description = "A pecking order for builds and tests across machines"
 license = "MIT"
 publish = false

@@ -31,12 +31,16 @@ NEXT   f68b467a  studio  tests    3 cpu    4 GB   waits 1s: needs 3 processors, 
 
 ## Install
 
-On macOS or Linux, install from a source checkout with Cargo:
-
-<!-- Repository address goes here. -->
+On macOS or Linux, use Rust 1.95 or newer:
 
 ```sh
-cargo install --path .
+cargo install --locked --git https://github.com/ericboehs/bockbock
+```
+
+Or from a checkout:
+
+```sh
+cargo install --locked --path .
 ```
 
 By default, Cargo puts `bock` in `~/.cargo/bin`. Make sure that's on your `PATH`.
@@ -188,7 +192,8 @@ or sccache to cache individual compiler calls.
 ## Status
 
 Early, in daily use on macOS and Linux. Formats may still change.
-See [DESIGN.md](DESIGN.md) for the details.
+See [DESIGN.md](DESIGN.md) for the details, [CONTRIBUTING.md](CONTRIBUTING.md) to help
+and [SECURITY.md](SECURITY.md) to report a security problem privately.
 
 ## License
 
