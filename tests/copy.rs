@@ -58,11 +58,13 @@ export BOCK_HOME="$FAR/state" HOME="$FAR"
 for command do :; done
 case "$command" in
  'exec $SHELL -lc '*) ;;
- *) exec sh -c "$command";;
+ "sh -c '"*) exec sh -c "$command";;
+ *) exit 1;;
 esac
 for arg do test "$arg" != other-host || exit 255; done
 echo $$ >> "$FAR/connections"
 case ${MODE:-} in
+ slowlogin) sleep 1.5; exec perl "$FAR/peer" "$BIN" far;;
  snapshot)
     touch "$FAR/$MARK"
     while test -d "$FAR" && ! test -f "$FAR/go"; do sleep .02; done
@@ -218,6 +220,12 @@ limit="30m""#;
         "--night",
     ];
     let o = check(p.cmd().current_dir(&sub).args(args), 0);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr)
+            .matches("bock: sending to studio, named in .bock.toml")
+            .count(),
+        1
+    );
     assert_eq!(o.stdout, b"2:3:1::two words --night\n");
     assert_eq!(read(p.repo.join("report")), "2:3:1::two words --night\n");
     assert!(!p.repo.join("other").exists());
@@ -1497,6 +1505,69 @@ fn repositories() {
         fs::read_dir(p.far.state.join("folders")).unwrap().count(),
         2
     );
+}
+#[test]
+fn fix1_slow_login() {
+    let p = Pair::new();
+    check(
+        p.cmd()
+            .env("MODE", "slowlogin")
+            .args(["add", "studio", "--binary", BIN]),
+        0,
+    );
+    assert_eq!(read(p.far.root.join("connections")).lines().count(), 2);
+}
+#[test]
+fn host_names() {
+    let p = Pair::new();
+    for host in ["a b", "shop/", "-shop", "shop;", "a\nb", ""] {
+        check(p.cmd().args(["status", "--on", host]), 2);
+    }
+    assert!(!p.far.root.join("connections").exists());
+    check(p.cmd().args(["status", "--on", "shop@[fe80::1%en_0]"]), 0);
+    let o = check(p.cmd().args(["status", "--on", "other-host"]), 2);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("login shell"));
+}
+#[test]
+fn fix1_files() {
+    let p = Pair::new();
+    p.put("plain", "a");
+    p.put("two\nlines", "b");
+    p.put("hide\x1b[2K\r", "c");
+    let o = check(p.cmd().arg("files"), 0);
+    let list = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(list.lines().count(), 3);
+    assert!(
+        list.lines().any(|s| s == "plain")
+            && list.contains("\\n")
+            && !list.contains(['\r', '\x1b'])
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("2 names"));
+}
+#[test]
+fn fix1_warm_upload() {
+    let p = Pair::new();
+    p.put("file", "good");
+    p.call("true");
+    let blob = fs::read_dir(p.work().parent().unwrap().join("blobs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    write(&blob, "oops");
+    // A valid work file needs no copy. Rehashing before Need would replace this blob.
+    p.call("test $(cat file) = good");
+    assert_eq!(read(&blob), "oops");
+    fs::remove_file(p.work().join("file")).unwrap();
+    let o = p.run(&[], "touch ran").output().unwrap();
+    assert!(
+        !o.status.success() && !p.work().join("ran").exists() && !blob.exists(),
+        "{o:?}"
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("run again"));
+    p.call("test $(cat file) = good");
+    assert_eq!(read(blob), "good");
 }
 #[test]
 fn prefix_and_install() {

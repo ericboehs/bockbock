@@ -80,8 +80,13 @@ fn load(name: &str) -> Result<Definition> {
 }
 pub(super) fn apply(o: &mut Options, name: String, here: bool) -> Result<()> {
     let mut d = load(&name).map_err(|e| format!(".bock.toml jobs.{name}: {e}"))?;
-    if !here {
-        o.on = o.on.take().or(d.on);
+    if !here
+        && o.on.is_none()
+        && let Some(host) = d.on
+    {
+        wire::check_host(&host)?;
+        eprintln!("bock: sending to {host}, named in .bock.toml");
+        o.on = Some(host);
     }
     if o.on.is_some() && !o.no_copy && o.bring.is_empty() {
         o.bring = d.bring;

@@ -54,6 +54,14 @@ impl Timing {
     }
 }
 
+fn clean(s: &str) -> String {
+    if s.contains(char::is_control) {
+        s.escape_debug().to_string()
+    } else {
+        s.into()
+    }
+}
+
 fn dispatch() -> Result<Option<Outcome>> {
     let mut args = env::args_os()
         .skip(1)
@@ -88,8 +96,17 @@ cancel ID
         )?,
         ("--version", []) => writeln!(io::stdout(), "{}", env!("CARGO_PKG_VERSION"))?,
         ("files", []) => {
+            let mut escaped = 0;
             for (path, _) in files::project(&folders::root()?, None, || Ok(()))? {
-                writeln!(io::stdout(), "{path}")?
+                if path.contains(char::is_control) {
+                    writeln!(io::stdout(), "{path:?}")?;
+                    escaped += 1;
+                } else {
+                    writeln!(io::stdout(), "{path}")?
+                }
+            }
+            if escaped > 0 {
+                eprintln!("bock: {escaped} names contain control characters; shown escaped");
             }
         }
         ("add", [host]) => wire::add(host, env::current_exe()?)?,
@@ -116,6 +133,9 @@ cancel ID
                 .position(|a| *a == "--on")
                 .filter(|i| i + 1 < args.len())
                 .map(|i| args.drain(i..i + 2).nth(1).unwrap());
+            if let Some(host) = on {
+                wire::check_host(host)?;
+            }
             let args = args.as_slice();
             let query = match (action.as_str(), args) {
                 ("output", _) => status::output(args)?,
@@ -174,7 +194,7 @@ cancel ID
         }
         ("run", _) => {
             let opts = caller::parse(rest)?;
-            return Ok(Some(caller::run(opts, mask)?));
+            return Ok(Some(caller::run(opts, mask, false)?));
         }
         _ => return Ok(Some(Outcome::new(2, "invalid command; try --help"))),
     }
@@ -192,7 +212,7 @@ fn main() {
     if !process::CANCEL.load(std::sync::atomic::Ordering::Relaxed)
         || process::writable(2, Duration::from_millis(100))
     {
-        let reason = end.reason.replace(char::is_control, " ");
+        let reason = clean(&end.reason);
         let wait = end
             .wait
             .map(|a| format!("; bock wait {a}"))

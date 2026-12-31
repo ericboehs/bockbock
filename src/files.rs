@@ -55,7 +55,7 @@ pub fn check(list: &List, roots: Option<&[String]>) -> Result<BTreeMap<String, u
             let dir = p != path || *k == Kind::Dir;
             let (original, is_dir, explicit) = seen.entry(key).or_insert((p, dir, false));
             if *original != p || *is_dir != dir || (*explicit && p == path) {
-                return Err(format!("conflicting paths {original} and {path}").into());
+                return Err(format!("conflicting paths {original:?} and {path:?}").into());
             }
             *explicit |= p == path;
         }
@@ -562,7 +562,8 @@ pub fn apply(root: &File, path: &str, k: &Kind, cache: &Path, mask: u32) -> Resu
             .into();
             let mut input = store::required(&cache.join(h))?;
             if hash(&mut input, &mut out)? != (h.clone(), *size) {
-                return Err("damaged blob".into());
+                fs::remove_file(cache.join(h))?;
+                return Err("stored copy was damaged and removed; run again".into());
             }
             fchmod(
                 &out,

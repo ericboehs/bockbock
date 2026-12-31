@@ -136,7 +136,8 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     if o.label.is_none() {
         o.label = env::var_os("BOCK_LABEL").map(|s| s.string()).transpose()?;
     }
-    if o.on.is_some() {
+    if let Some(host) = &o.on {
+        wire::check_host(host)?;
         o.check_label()?;
     }
     if o.limit.is_zero() {
@@ -209,6 +210,8 @@ pub struct Request {
     pub followed: bool,
     #[serde(skip)]
     pub announced: bool,
+    #[serde(skip)]
+    pub probe: bool,
     pub run: Option<Options>,
     pub status: Option<crate::status::Query>,
     #[serde(default)]
@@ -232,7 +235,7 @@ struct Call {
     offset: u64,
 }
 
-pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
+pub fn run(mut o: Options, mask: u32, probe: bool) -> Result<Outcome> {
     let start = clock();
     let cwd = env::current_dir()?;
     o.project.get_or_insert_with(|| project(&cwd));
@@ -241,6 +244,7 @@ pub fn run(mut o: Options, mask: u32) -> Result<Outcome> {
     let s = Store::open()?;
     let mut req = Request {
         id,
+        probe,
         ..Default::default()
     };
     let mut dest = None;
@@ -362,7 +366,7 @@ fn invoke(
     if !req.cancel && req.dest.is_some() && req.scratch.is_none() {
         req.scratch = Some(Scratch::new(s)?);
     }
-    req.long = budget.is_some();
+    req.long = budget.is_some() || req.probe;
     let deadline = budget.and_then(|d| start.checked_add(d));
     let path = s.0.join(format!("calls/{}.json", req.id));
     let _pin;
@@ -391,7 +395,7 @@ fn invoke(
         }
         if let Err(e) = s.lock().and_then(|_lock| store::save(&path, &call)) {
             let warning = format!("cannot save call {id}: {e}; wait may show output again");
-            let _ = writeln!(io::stderr(), "bock: {warning}");
+            let _ = writeln!(io::stderr(), "bock: {}", crate::clean(&warning));
         }
         // A cancelled results transfer suggests a plain wait, without a budget.
         if end.code != 143

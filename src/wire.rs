@@ -7,6 +7,7 @@ use crate::{
     store::{self, Outcome, Store},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env,
@@ -173,8 +174,7 @@ impl Link {
         let mut missing = files::check(&plan.list, None)?;
         missing.retain(|h, n| {
             !store::required(&cache.join(h))
-                .and_then(|mut f| files::hash(&mut f, io::sink()))
-                .is_ok_and(|(hash, size)| hash == *h && size == *n)
+                .is_ok_and(|f| f.metadata().is_ok_and(|m| m.len() == *n))
         });
         self.send(Frame::Need(missing.clone()))?;
         let time = Timing::new();
@@ -221,6 +221,7 @@ impl Link {
                 let _ = fs::remove_file(&temp);
                 Some(File::create_new(&temp)?)
             };
+            let mut hash = Sha256::new();
             let mut left = size;
             let result = (|| -> Result<()> {
                 while left > 0 || (send && !self.empty()) {
@@ -260,6 +261,7 @@ impl Link {
                         }
                         let n = left.min(self.incoming.len() as u64) as usize;
                         if !cancelled() {
+                            hash.update(&self.incoming[..n]);
                             f.as_mut().unwrap().write_all(&self.incoming[..n])?;
                         }
                         self.incoming.drain(..n);
@@ -269,7 +271,7 @@ impl Link {
                 }
                 if !send && !cancelled() {
                     drop(f);
-                    if files::hash(&mut store::required(&temp)?, io::sink())? != (h.clone(), size) {
+                    if format!("{:x}", hash.finalize()) != *h {
                         return Err("wrong checksum or size".into());
                     }
                     fs::rename(&temp, path)?;
@@ -606,6 +608,9 @@ impl Session<'_> {
                         last = clock();
                     }
                     Frame::Started if self.req.status.is_none() && !self.req.cancel => {
+                        if self.req.probe {
+                            return Ok(Outcome::retry(75, "probe started", &self.req.id));
+                        }
                         self.req.announce(&mut stdout)?
                     }
                     Frame::Output(n @ 1..=MAX) if self.req.status.is_none() && !self.req.cancel => {
@@ -667,7 +672,7 @@ impl Session<'_> {
                     }
                     Frame::Status(lines) if self.req.status.is_some() => {
                         for s in lines {
-                            writeln!(io::stdout(), "{}", s.replace(char::is_control, " "))?
+                            writeln!(io::stdout(), "{}", crate::clean(&s))?
                         }
                     }
                     _ => return Err("unexpected frame".into()),
@@ -675,7 +680,15 @@ impl Session<'_> {
                 self.heard = clock();
                 continue;
             }
-            if link.read(if link.empty() { tick } else { Duration::ZERO })? {
+            let incoming = link.read(if link.empty() { tick } else { Duration::ZERO });
+            if !ready
+                && incoming
+                    .as_ref()
+                    .is_err_and(|e| e.to_string() == "connection closed")
+            {
+                return Err(format!("connection closed before reply; check the login shell accepts -lc and run bock add {host}").into());
+            }
+            if incoming? {
                 last = clock();
                 if raw > 0 {
                     self.heard = last
@@ -691,10 +704,19 @@ impl Session<'_> {
     }
 }
 
-fn ssh(host: &str, command: &str) -> Result<Command> {
-    if host.is_empty() || host.starts_with('-') {
+pub fn check_host(host: &str) -> Result<()> {
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-@:[%]".contains(&b))
+    {
         return Err("invalid host".into());
     }
+    Ok(())
+}
+fn ssh(host: &str, command: &str) -> Result<Command> {
+    check_host(host)?;
     let mut c = Command::new(env::var_os("BOCK_SSH").unwrap_or_else(|| "ssh".into()));
     c.args("-T -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ServerAliveInterval=15 -o ServerAliveCountMax=3 --".split_whitespace()).args([host,command]);
     Ok(c)
@@ -702,46 +724,48 @@ fn ssh(host: &str, command: &str) -> Result<Command> {
 pub fn add(host: &str, path: std::path::PathBuf) -> Result<()> {
     let binary = File::open(path)?;
     let script = format!(
-        r#"set -eu
+        r#"sh -c 'set -eu
 umask 077
 mkdir -p ~/.local/bin
 cd ~/.local/bin
 t=$(mktemp .bock.XXXXXXXX)
-trap 'rm -f "$t"' EXIT
+trap "rm -f \"$t\"" EXIT
 cat > "$t"
 test "$(wc -c < "$t")" -eq {}
 chmod 700 "$t"
 "./$t" init-room
 test ! -d bock
-mv -f "$t" bock"#,
+mv -f "$t" bock'"#,
         binary.metadata()?.len()
     );
-    if !ssh(host, &script)?.stdin(binary).status()?.success() {
+    if !ssh(host, &script.replace('\n', "; "))?
+        .stdin(binary)
+        .status()?
+        .success()
+    {
         return Err("install failed; check --binary".into());
     }
-    let exe = env::current_exe()?;
-    let probe = Command::new(&exe)
-        .args(["run", "--on", host, "--no-copy", "--for", "1s"])
-        .args([
-            "--cpu",
-            "1",
-            "--mem",
-            "1",
-            "--now",
-            "--project",
-            "bock",
-            "--",
-            "sleep",
-            "2",
-        ])
-        .output()?;
-    let log = String::from_utf8_lossy(&probe.stderr);
-    let id = log
-        .split_whitespace()
-        .next_back()
-        .filter(|id| store::valid(id) && probe.status.code() == Some(75))
-        .ok_or_else(|| format!("probe failed: {log}"))?;
-    if !Command::new(exe).args(["wait", id]).status()?.success() {
+    let args = [
+        "--on",
+        host,
+        "--no-copy",
+        "--cpu",
+        "1",
+        "--mem",
+        "1",
+        "--now",
+        "--project",
+        "bock",
+        "--",
+        "sleep",
+        "2",
+    ];
+    let probe = caller::run(caller::parse(args.map(String::from).into())?, 0o077, true)?;
+    let id = probe
+        .wait
+        .filter(|_| probe.code == 75)
+        .ok_or_else(|| format!("probe failed: {}", probe.reason))?;
+    if caller::resume(&id, false, None)?.code != 0 {
         return Err("job did not survive disconnect; check KillUserProcesses".into());
     }
     Ok(())
