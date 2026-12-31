@@ -428,7 +428,7 @@ Beside `jobs` stands `recent`: the finished jobs themselves, newest first, at mo
 - **Who may run what:** ssh and the user account decide, nothing else. Whoever can log in as you can already run anything.
 - **Jobs aren't protected from each other.** They run as the same user. Code from strangers belongs in a virtual machine.
 - **Private:** the state folder keeps commands and output private to the user. They are due for cleanup after a day. Status and history show project and words, never the command. `bock output` shows what a job printed to whoever can log in as that user, so a job shouldn't print secrets.
-- **What `bock` replaces outside its state folder:** `--bring` can replace a result it brought back before. Keep those paths for results alone.
+- **What `bock` deletes:** only folders it made itself, inside its own state folder, with a name it could have made, never through a link. Outside it, `--bring` replaces only a result it brought back before; keep those paths for results alone.
 
 ## What it doesn't do
 
