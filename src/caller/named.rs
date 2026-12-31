@@ -91,7 +91,11 @@ pub(super) fn apply(o: &mut Options, name: String, here: bool) -> Result<()> {
     if o.on.is_some() && !o.no_copy && o.bring.is_empty() {
         o.bring = d.bring;
     }
-    o.what = o.what.take().or(d.what).or(Some(name));
+    o.what = o
+        .what
+        .take()
+        .or(d.what)
+        .or_else(|| Some(name.chars().take(128).collect()));
     o.cpu = o.cpu.or(d.cpu);
     o.mem = o.mem.or(d.mem_gb);
     o.thing = o.thing.take().or(d.thing);

@@ -385,12 +385,14 @@ impl Store {
                 path.display()
             )
         })?;
-        let q: Queue =
+        let mut q: Queue =
             serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         if !matches!(q.version, 1 | 2) {
             return Err(format!("{}: unsupported queue version", path.display()).into());
         }
         for e in &q.jobs {
+            // Older queues only recorded projects that had started.
+            q.turns.entry(e.job.project.clone()).or_insert(e.arrival);
             if e.job.uses.len() > 1
                 || e.job.uses.iter().any(|(n, v)| {
                     q.version != 2 || !thing(n) || v.is_some() != e.running || *v == Some(0)

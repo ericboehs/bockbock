@@ -119,6 +119,13 @@ impl Queue {
         }
     }
 
+    pub fn enqueue(&mut self, entry: Entry) {
+        self.turns
+            .entry(entry.job.project.clone())
+            .or_insert(entry.arrival);
+        self.jobs.push(entry);
+    }
+
     pub fn start(&mut self, index: usize, now: u64) {
         if let Some(name) = self.jobs[index].job.uses.keys().next().cloned() {
             let number =
@@ -130,6 +137,20 @@ impl Queue {
         entry.job.since = now;
         self.counter += 1;
         self.turns.insert(entry.job.project.clone(), self.counter);
+        if self.turns.len() > 100 {
+            let active: std::collections::BTreeSet<_> =
+                self.jobs.iter().map(|e| &e.job.project).collect();
+            let mut idle: Vec<_> = self
+                .turns
+                .iter()
+                .filter(|(p, _)| !active.contains(p))
+                .map(|(p, t)| (*t, p.clone()))
+                .collect();
+            idle.sort_unstable();
+            for (_, p) in idle.into_iter().rev().skip(100) {
+                self.turns.remove(&p);
+            }
+        }
     }
 
     pub fn busy(&self, j: &Job, room: Room, things: &Things) -> Option<String> {
@@ -259,7 +280,7 @@ mod tests {
     const FULL: Room = Room { cpu: 8, mem_gb: 8 };
     fn add(q: &mut Queue, project: &str, priority: Priority, cpu: u64) {
         q.counter += 1;
-        q.jobs.push(Entry {
+        q.enqueue(Entry {
             job: Job {
                 id: q.counter.to_string(),
                 project: project.into(),
@@ -520,6 +541,35 @@ mod tests {
         assert_eq!(q.waiting(FULL, &things)[0].id, "3");
     }
     #[test]
+    fn quiet_and_pruned() {
+        let mut q = Queue::empty();
+        for i in 0..105 {
+            add(&mut q, &format!("p{i}"), Priority::Normal, 1);
+            q.start(0, 0);
+            q.jobs.clear();
+        }
+        assert_eq!(q.turns.len(), 101);
+        assert!(!q.turns.contains_key("p3"));
+        add(&mut q, "shop", Priority::Normal, 1);
+        add(&mut q, "p4", Priority::Normal, 1);
+        assert_eq!(q.waiting(FULL, &Things::new())[0].project, "p4");
+        q.start(0, 0);
+        assert_eq!(q.turns.len(), 102);
+        assert!(q.turns.contains_key("p4"));
+    }
+    #[test]
+    fn fix1_newcomers() {
+        let mut q = Queue::empty();
+        add(&mut q, "shop", Priority::Normal, 1);
+        q.start(0, 0);
+        add(&mut q, "shop", Priority::Normal, 8);
+        for i in 0..999 {
+            add(&mut q, &format!("p{i}"), Priority::Normal, 1);
+            assert_eq!(q.waiting(FULL, &Things::new())[0].project, "shop");
+            q.jobs.pop();
+        }
+    }
+    #[test]
     fn turns_and_priority() {
         use Priority::*;
         let mut q = Queue::empty();
@@ -528,7 +578,7 @@ mod tests {
         add(&mut q, "shop", Normal, 6);
         add(&mut q, "studio", Normal, 1);
         add(&mut q, "studio", Normal, 1);
-        assert_eq!(q.waiting(FULL, &Things::new())[0].id, "4");
+        assert_eq!(q.waiting(FULL, &Things::new())[0].id, "3");
         q.start(2, 0);
         let line = q.waiting(FULL, &Things::new());
         assert_eq!(line[0].id, "3");

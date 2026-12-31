@@ -129,6 +129,11 @@ pub fn parse(mut rest: Vec<String>) -> Result<Options> {
     } else if o.args.first().is_none_or(String::is_empty) {
         return Err("expected -- PROGRAM".into());
     }
+    for (flag, value) in [("--project", &o.project), ("--what", &o.what)] {
+        if value.as_ref().is_some_and(|v| v.chars().count() > 128) {
+            return Err(format!("{flag}: at most 128 characters").into());
+        }
+    }
     o.program = o
         .program
         .or_else(|| program::program(&o.args))
@@ -238,8 +243,10 @@ struct Call {
 pub fn run(mut o: Options, mask: u32, probe: bool) -> Result<Outcome> {
     let start = clock();
     let cwd = env::current_dir()?;
-    o.project.get_or_insert_with(|| project(&cwd));
-    o.what.get_or_insert_with(|| name(Path::new(&o.args[0])));
+    o.project
+        .get_or_insert_with(|| project(&cwd).chars().take(128).collect());
+    o.what
+        .get_or_insert_with(|| name(Path::new(&o.args[0])).chars().take(128).collect());
     let id = crate::files::random()?[..8].to_owned();
     let s = Store::open()?;
     let mut req = Request {

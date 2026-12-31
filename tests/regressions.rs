@@ -149,13 +149,13 @@ fn status_preserves_project_turns() {
     let _new = h.spawn("new", &["--project", "a b"], "true");
     h.find("new");
     let waiting = &h.status()["waiting"];
-    assert_eq!(waiting[0]["what"], "new");
+    assert_eq!(waiting[0]["what"], "old");
     assert_eq!(waiting[0]["why"], "a b: holder runs alone");
-    assert_eq!(waiting[1]["why"], "waits for a b: new");
+    assert_eq!(waiting[1]["why"], "waits for a b: old");
     let text = String::from_utf8(h.call(&["status"], 0).stdout).unwrap();
     assert!(
         text.lines()
-            .any(|l| l.starts_with("NEXT") && l.contains("new"))
+            .any(|l| l.starts_with("NEXT") && l.contains("old"))
     );
     assert!(!text.contains('\t'));
 }

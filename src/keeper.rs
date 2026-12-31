@@ -81,7 +81,7 @@ impl Task<'_> {
             }
             self.job.since = store::now();
             q.counter += 1;
-            q.jobs.push(Entry {
+            q.enqueue(Entry {
                 job: self.job.clone(),
                 arrival: q.counter,
                 queued: self.job.since,

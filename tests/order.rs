@@ -46,8 +46,27 @@ fn fifty_jobs() {
 }
 
 #[test]
+fn old_waiter_without_turn() {
+    let h = Home::new();
+    h.call(&["pause", "1m"], 0);
+    let _run = h.spawn("old", &["--project", "shop"], "true");
+    h.find("old");
+    let mut q = h.queue();
+    q["turns"] = serde_json::json!({"studio":2});
+    q["counter"] = serde_json::json!(2);
+    let tmp = h.root.join("old");
+    write(&tmp, &q.to_string());
+    fs::rename(tmp, h.state.join("queue.json")).unwrap();
+    let _other = h.spawn("new", &["--project", "studio"], "true");
+    h.find("new");
+    assert_eq!(h.queue()["turns"]["shop"], 1);
+    assert_eq!(h.status()["waiting"][0]["what"], "old");
+}
+#[test]
 fn head_of_line_and_turns() {
     let h = Home::new();
+    // Give studio a turn before shop so it is the quieter of the two.
+    h.call(&["run", "--project", "studio", "--", "true"], 0);
     let mut block = h.spawn(
         "block",
         &["--project", "shop", "--cpu", "3", "--mem", "1"],
