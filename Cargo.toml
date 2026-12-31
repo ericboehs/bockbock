@@ -2,6 +2,7 @@
 name = "bockbock"
 version = "0.1.0"
 edition = "2024"
+description = "A pecking order for builds and tests across machines"
 license = "MIT"
 publish = false
 

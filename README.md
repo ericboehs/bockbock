@@ -1,8 +1,7 @@
-<img src="docs/logo.svg" width="120" alt="A white rooster with one eyebrow raised">
-
-# Bock Bock
+<h1><img src="docs/images/banner.webp" alt="Bock Bock: a pecking order for builds and tests across machines" width="100%"></h1>
 
 `bock` gives your projects and coding agents one shared queue for heavy commands on each computer.
+It can also send a job over SSH to wait its turn on another one.
 
 One build runs fine. Start three more from other terminals and even typing slows down.
 Tell `bock` how much CPU and memory each command needs, and it lets projects take turns starting jobs that fit.
