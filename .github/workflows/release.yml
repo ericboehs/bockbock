@@ -1,0 +1,77 @@
+name: Draft release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check tag against Cargo.toml
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          test "$GITHUB_REF_NAME" = "v$version"
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - run: cargo +stable build --locked --release --target "$TARGET" --bin bock
+      - name: Pack binary and documentation
+        run: |
+          folder="bock-$GITHUB_REF_NAME-$TARGET"
+          mkdir "$folder"
+          cp "target/$TARGET/release/bock" LICENSE README.md "$folder/"
+          tar -czf "$folder.tar.gz" "$folder"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bock-${{ matrix.target }}
+          path: '*.tar.gz'
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bock-*
+          merge-multiple: true
+      - run: sha256sum -- *.tar.gz > SHA256SUMS
+      - name: Create draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create --draft --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes "$GITHUB_REF_NAME" ./*.tar.gz SHA256SUMS
