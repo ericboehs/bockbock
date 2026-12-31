@@ -180,7 +180,6 @@ pub fn show(s: &Store, json: bool, out: &mut impl Write) -> Result<()> {
             }
         }
         let runs = group.len();
-
         let (cpu, mem_gb, ..) = group.last().unwrap();
         let wait = median(&mut waits);
         let max = waits[runs - 1];

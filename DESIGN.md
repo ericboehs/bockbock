@@ -325,7 +325,7 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 - Output and results of finished jobs aren't touched, so `bock wait` still brings them.
 - If the connection is lost before the answer came, it ends with 76. Asking again does no harm.
 
-**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, names made of `.bock-` and 32 hex digits, in any folder, in upper or lower case. `bock` names what it left out on stderr. Untracked files that git ignores aren't sent either. A secret in an ordinary file **would** be sent. `bock files` prints one path per line and sends nothing. It escapes names containing control characters and says how many on stderr.
+**What is never sent:** `.env*`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.jks`, `*.keystore`, names made of `.bock-` and 32 hex digits, in any folder, in upper or lower case. `bock` names what it left out on stderr. Untracked files that git ignores aren't sent either. A secret in an ordinary file **would** be sent. `bock files` prints one path per line and sends nothing. It escapes names with control characters or marks that change the direction of text, and says how many on stderr.
 
 **Coming back.** `--bring PATH`, as often as needed, names files or folders the job makes. When the command has ended, however it ended, they are set aside before the warm folder is free for the next job, and then sent. They replace what is at that path in the caller's folder as a whole. Before the job starts, these paths are removed from the warm folder, so an old result can't come back as a new one.
 

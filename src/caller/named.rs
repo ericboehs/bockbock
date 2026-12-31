@@ -90,7 +90,7 @@ pub(super) fn apply(o: &mut Options, name: String, here: bool) -> Result<()> {
         && o.on.is_none()
         && let Some(host) = d.on
     {
-        eprintln!("bock: sending to {host}, named in .bock.toml");
+        let _ = writeln!(io::stderr(), "bock: sending to {host}, named in .bock.toml");
         o.on = Some(host);
     }
     if o.on.is_some() && !o.no_copy && o.bring.is_empty() {

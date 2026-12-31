@@ -686,7 +686,7 @@ impl Session<'_> {
                     .as_ref()
                     .is_err_and(|e| e.to_string() == "connection closed")
             {
-                return Err(format!("connection closed before reply; check the login shell accepts -lc and run bock add {host}").into());
+                return Err(format!("no answer from {host}; if ssh {host} works, run bock add {host} (its login shell must accept -lc)").into());
             }
             if incoming? {
                 last = clock();

@@ -54,8 +54,19 @@ impl Timing {
     }
 }
 
+// Controls and marks that reorder text can make a name look like another one.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+#[test]
+fn hidden_names() {
+    assert_eq!(clean("shop\u{202e}gpj.exe"), "shop\\u{202e}gpj.exe");
+    assert_eq!(clean("a\u{1b}[2K"), "a\\u{1b}[2K");
+    assert_eq!(clean("Cafe\u{301} \"1\""), "Cafe\u{301} \"1\"");
+}
 fn clean(s: &str) -> String {
-    if s.contains(char::is_control) {
+    if s.contains(hidden) {
         s.escape_debug().to_string()
     } else {
         s.into()
@@ -106,7 +117,7 @@ cancel ID
         ("files", []) => {
             let mut escaped = 0;
             for (path, _) in files::project(&folders::root()?, None, || Ok(()))? {
-                if path.contains(char::is_control) {
+                if path.contains(hidden) {
                     writeln!(io::stdout(), "{path:?}")?;
                     escaped += 1;
                 } else {
@@ -114,7 +125,10 @@ cancel ID
                 }
             }
             if escaped > 0 {
-                eprintln!("bock: {escaped} names contain control characters; shown escaped");
+                let _ = writeln!(
+                    io::stderr(),
+                    "bock: {escaped} names contain hidden characters; shown escaped"
+                );
             }
         }
         ("add", [host]) => wire::add(host, env::current_exe()?)?,
@@ -242,7 +256,7 @@ fn main() {
     if !process::CANCEL.load(std::sync::atomic::Ordering::Relaxed)
         || process::writable(2, Duration::from_millis(100))
     {
-        let reason = clean(&end.reason);
+        let reason = clean(&end.reason.replace('\n', " "));
         let wait = end
             .wait
             .map(|a| format!("; bock wait {a}"))
