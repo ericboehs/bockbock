@@ -346,9 +346,11 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
     }
     if json {
         let mut data = json!({"things":totals,"version":1,"has":process::capacity(),"gives":room,"used":used,"running":running,"waiting":waiting});
-        data["outside"] = json!(outside.work);
-        data["available"] = json!(room.remaining(total));
-        data["outside_warnings"] = json!(outside.warnings);
+        if !week.outside.is_empty() {
+            data["outside"] = json!(outside.work);
+            data["available"] = json!(room.remaining(total));
+            data["outside_warnings"] = json!(outside.warnings);
+        }
         match pause {
             Ok(Some(end)) => {
                 data["paused_until"] = json!(end.as_secs() + u64::from(end.subsec_nanos() != 0))

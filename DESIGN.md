@@ -360,9 +360,9 @@ No rsync: macOS ships its own, which lacks options this needs, and comparing by 
 |---|---|
 | `version` | 1 |
 | `has`, `gives`, `used` | `cpu` and `mem_gb` of the computer, of its room at this hour, and what the running jobs together asked for |
-| `outside` | visible outside work, each with `name`, `cpu`, `mem_gb`, never a job number |
-| `available` | `gives` minus `used` and outside work, at least zero for each resource |
-| `outside_warnings` | short messages about incomplete or unavailable sources |
+| `outside` | only with `[[outside]]`: visible outside work, each with `name`, `cpu`, `mem_gb`, never a job number |
+| `available` | only with `[[outside]]`: `gives` minus `used` and outside work, at least zero for each resource |
+| `outside_warnings` | only with `[[outside]]`: short messages about incomplete or unavailable sources |
 | `things` | for each named thing: `gives` and `used` |
 | `paused_until` | only during a pause: when it ends, in seconds since 1970. `null` if `pause.json` can't be read, which counts as a pause until `bock resume`; `pause_error` then says why |
 | `running`, `waiting` | lists of jobs, the waiting ones in the order of the line |

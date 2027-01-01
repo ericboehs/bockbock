@@ -102,7 +102,10 @@ fn outside_workers_and_listener() {
     h.room(6, 9);
     let _listener = Sleeper::new(&h, "Runner.Listener");
     let a = Sleeper::new(&h, "Runner.Worker");
-    assert_eq!(h.status()["outside"], json!([]));
+    let off = h.status();
+    assert!(off.get("outside").is_none());
+    assert!(off.get("outside_warnings").is_none());
+    assert!(off.get("available").is_none());
     room(&h, &config);
     let s = h.status();
     assert_eq!(
