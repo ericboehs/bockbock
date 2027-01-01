@@ -1,10 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2027-01-01
 
 ### Added
 
 - **List computers.** `bock computers` shows the computers you've added or sent jobs to. Use `--json` for scripts. `bock remove NAME` takes a name off the list without stopping jobs.
+
+0.2.0 and 0.3.0 work together, so you can update your computers one at a time.
 
 ## [0.2.0] - 2026-12-31
 
@@ -27,5 +29,6 @@ First release.
 - **Pick up where you left off.** Limit how long you wait, reconnect after a break and read output while a job runs.
 - **Watch the queue.** See why a job waits and compare what finished jobs asked for with what they used. Read status, history and output as JSON.
 
+[0.3.0]: https://github.com/ericboehs/bockbock/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ericboehs/bockbock/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ericboehs/bockbock/releases/tag/v0.1.0

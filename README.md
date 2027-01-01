@@ -49,9 +49,9 @@ Without Rust, take a ready-made build from the [releases page](https://github.co
 For a Mac with Apple silicon:
 
 ```sh
-curl -fL https://github.com/ericboehs/bockbock/releases/download/v0.2.0/bock-v0.2.0-aarch64-apple-darwin.tar.gz | tar xz
+curl -fL https://github.com/ericboehs/bockbock/releases/download/v0.3.0/bock-v0.3.0-aarch64-apple-darwin.tar.gz | tar xz
 mkdir -p ~/.local/bin
-mv bock-v0.2.0-aarch64-apple-darwin/bock ~/.local/bin/
+mv bock-v0.3.0-aarch64-apple-darwin/bock ~/.local/bin/
 ```
 
 The Mac builds aren't notarized, so macOS may block one you download with a browser. `curl` avoids that.
