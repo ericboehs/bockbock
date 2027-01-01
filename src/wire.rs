@@ -567,11 +567,7 @@ impl Session<'_> {
                     && self.req.run.take().is_some()
                     && !self.req.probe
                 {
-                    self.req.remember_pending = true;
-                }
-                if self.req.remember_pending {
-                    self.req.remember_pending =
-                        !crate::computers::remember(host, crate::computers::Lock::Try);
+                    crate::computers::remember(host);
                 }
                 match frame {
                     Frame::Need(missing) if uploading => {
@@ -769,7 +765,7 @@ mv -f "$t" bock'"#,
     if caller::resume(&id, false, None)?.code != 0 {
         return Err("job did not survive disconnect; check KillUserProcesses".into());
     }
-    crate::computers::remember(host, crate::computers::Lock::Wait);
+    crate::computers::remember(host);
     Ok(())
 }
 

@@ -85,7 +85,7 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `jobs/ID/result.json` | exit code or reason. When it exists, the job is over and `output` is complete |
 | `history.jsonl` | one line per finished job: project, words, needs, waited, ran, measured use, how it ended. Never the command. The file grows without trimming; only the last 8 MiB are read |
 | `pause.json` | until when nothing new starts |
-| `computers.json` | other computers, in the order they joined. Writers take `lock` and replace the whole file atomically |
+| `computers.json` | other computers, in the order they joined; at most 64 KiB. Writers take `computers.lock` for a moment and replace the whole file |
 | `calls/ID.json` | for `wait` and `cancel`: on which computer the job is, how much of its output was shown |
 | `folders/` | warm build folders |
 
@@ -353,7 +353,7 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 
 **`bock computers`** lists one name per line, oldest first, without connecting. A successful `bock add` or the first confirmation that a computer accepted a `run` adds its name, exactly as given, once. An `on` in `.bock.toml` counts just like `--on`; `--here`, refused jobs, queries, `wait` and `cancel` never add names. `bock remove NAME` only takes that name off the local list (2 if unknown). Jobs keep running. The next accepted job there adds it at the end.
 
-`bock computers --json` prints one line, for example `{"version":1,"computers":[{"name":"studio"},{"name":"lab-2"}]}`. Within version 1 keys are only added. An empty list is `[]` under `computers` and succeeds. A broken list is an error for `computers`, not for a job. A caller that finds the lock busy tries again as it follows the job or when it saves the call, without waiting for the list.
+`bock computers --json` prints one line, for example `{"version":1,"computers":[{"name":"studio"},{"name":"lab-2"}]}`. Within version 1 keys are only added. An empty list is `[]` under `computers` and succeeds. A broken list is an error for `computers`, not for a job. The name is saved once, when the computer accepts the job. If that fails, `bock` says so once and the next job tries again.
 
 **Updating.** Two computers must have versions of `bock` that speak the same protocol; otherwise a call ends before anything is sent, and says so. Replace the program while the queue of that computer is empty and nobody is sending it a job (a call that is still copying isn't in the queue yet): a job that was started or waits with the old version may be reported as lost (76) once the new one writes something the old one can't read.
 

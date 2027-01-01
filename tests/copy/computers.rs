@@ -133,6 +133,49 @@ fn broken_list() {
 }
 
 #[test]
+fn oversized_list() {
+    let p = Pair::new();
+    let path = p.local.state.join("computers.json");
+    write(&path, &format!("[{{\"name\":\"{}", "a".repeat(1 << 20)));
+    let o = p.call("echo done");
+    assert_eq!(o.stdout, b"done\n");
+    assert!(
+        String::from_utf8_lossy(&o.stderr)
+            .contains("cannot remember studio: computers.json: too large")
+    );
+    check(p.cmd().arg("computers"), 2);
+}
+
+#[test]
+fn full_list_stays_readable() {
+    let p = Pair::new();
+    let path = p.local.state.join("computers.json");
+    let full = format!("[{{\"name\":\"{}\"}}]", "a".repeat(64 * 1024 - 13));
+    write(&path, &full);
+    let o = p.call("echo done");
+    assert_eq!(o.stdout, b"done\n");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("would be too large"));
+    assert_eq!(read(&path), full);
+    check(p.cmd().arg("computers"), 0);
+}
+
+#[test]
+fn a_held_list_costs_half_a_second() {
+    let p = Pair::new();
+    p.call("true");
+    check(p.cmd().args(["remove", "studio"]), 0);
+    let lock = fs::File::open(p.local.state.join("computers.lock")).unwrap();
+    lock.lock().unwrap();
+    let o = p.call("echo done");
+    assert_eq!(o.stdout, b"done\n");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("computers.lock is busy"));
+    check(p.cmd().args(["remove", "studio"]), 2);
+    drop(lock);
+    p.call("true");
+    assert_eq!(list(&p), "studio\n");
+}
+
+#[test]
 fn write_failure() {
     let p = Pair::new();
     fs::create_dir(p.local.state.join("computers.tmp")).unwrap();
@@ -176,7 +219,7 @@ fn busy_lock_does_not_hold_up_output() {
     lock.lock().unwrap();
     write(&p.far.root.join("go"), "");
     until(|| read(&output) == "done\n");
-    assert!(!p.local.state.join("computers.json").exists());
+    assert_eq!(list(&p), "studio\n");
     drop(lock);
     assert!(child.wait().unwrap().success());
     assert_eq!(list(&p), "studio\n");

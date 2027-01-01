@@ -2,9 +2,10 @@ use crate::{Result, Store, process, store, wire};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fs::TryLockError,
-    io::{self, Write},
+    fs::{File, TryLockError},
+    io::{self, Read, Write},
     path::Path,
+    thread,
     time::Duration,
 };
 
@@ -19,12 +20,32 @@ struct List {
     computers: Vec<Computer>,
 }
 
+const LIMIT: usize = 64 * 1024;
+
+// Held only to read and replace the list, so a job never waits for the queue's lock here.
+fn lock(home: &Path) -> Result<File> {
+    let file = store::file(&home.join("computers.lock"))?;
+    for _ in 0..50 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("computers.lock is busy".into())
+}
+
 fn read(path: &Path) -> Result<Vec<Computer>> {
     let Some(file) = store::open(path, false)? else {
         return Ok(vec![]);
     };
-    let computers: Vec<Computer> = serde_json::from_reader(io::BufReader::new(file))
-        .map_err(|e| format!("computers.json: {e}"))?;
+    let mut bytes = vec![];
+    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT {
+        return Err("computers.json: too large".into());
+    }
+    let computers: Vec<Computer> =
+        serde_json::from_slice(&bytes).map_err(|e| format!("computers.json: {e}"))?;
     let mut seen = HashSet::new();
     for c in &computers {
         if wire::check_host(&c.name).is_err() || !seen.insert(&c.name) {
@@ -32,6 +53,13 @@ fn read(path: &Path) -> Result<Vec<Computer>> {
         }
     }
     Ok(computers)
+}
+
+fn save(path: &Path, computers: &[Computer]) -> Result<()> {
+    if serde_json::to_vec(computers)?.len() > LIMIT {
+        return Err("computers.json would be too large".into());
+    }
+    store::save(path, &computers)
 }
 
 pub fn show(json: bool) -> Result<()> {
@@ -59,8 +87,7 @@ pub fn remove(host: &str) -> Result<()> {
     wire::check_host(host)?;
     let unknown = || format!("unknown computer {host}");
     let home = Store::existing_home()?.ok_or_else(unknown)?;
-    let lock = store::file(&home.join("lock"))?;
-    lock.lock()?;
+    let _lock = lock(&home)?;
     let path = home.join("computers.json");
     let mut computers = read(&path)?;
     let i = computers
@@ -68,44 +95,25 @@ pub fn remove(host: &str) -> Result<()> {
         .position(|c| c.name == host)
         .ok_or_else(unknown)?;
     computers.remove(i);
-    store::save(&path, &computers)
+    save(&path, &computers)
 }
 
-pub enum Lock {
-    Try,
-    Wait,
-    Held,
-}
-
-pub fn remember(host: &str, mode: Lock) -> bool {
-    let save = || -> Result<bool> {
+pub fn remember(host: &str) {
+    let add = || -> Result<()> {
         let home = Store::existing_home()?.ok_or("missing state folder")?;
-        let lock;
-        if !matches!(mode, Lock::Held) {
-            lock = store::file(&home.join("lock"))?;
-            if matches!(mode, Lock::Wait) {
-                lock.lock()?;
-            } else {
-                match lock.try_lock() {
-                    Ok(()) => (),
-                    Err(TryLockError::WouldBlock) => return Ok(false),
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
+        let _lock = lock(&home)?;
         let path = home.join("computers.json");
         let mut computers = read(&path)?;
         if !computers.iter().any(|c| c.name == host) {
             computers.push(Computer { name: host.into() });
-            store::save(&path, &computers)?;
+            save(&path, &computers)?;
         }
-        Ok(true)
+        Ok(())
     };
-    save().unwrap_or_else(|e| {
-        if process::writable(2, Duration::ZERO) {
-            let why = crate::clean(&e.to_string());
-            let _ = writeln!(io::stderr(), "bock: cannot remember {host}: {why}");
-        }
-        true
-    })
+    if let Err(e) = add()
+        && process::writable(2, Duration::ZERO)
+    {
+        let why = crate::clean(&e.to_string());
+        let _ = writeln!(io::stderr(), "bock: cannot remember {host}: {why}");
+    }
 }
