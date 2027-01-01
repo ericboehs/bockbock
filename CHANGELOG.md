@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## [0.2.0] - 2026-12-31
 
-- **Work outside the queue.** Set `[[outside]]` in `room.toml` to count GitHub Actions workers or Linux system services before starting jobs. `bock status` shows what it found and what it couldn't read.
+### Added
+
+- **Work outside the queue.** Does a self-hosted GitHub runner share your build computer? Add `[[outside]]` with `github_actions = true` to `room.toml`, and Bock Bock counts the room its jobs take before it starts anything else. For checks in VMs on Linux, name their system services instead. `bock status` lists what it found and says when it couldn't look. It's off until you add it.
+
+Update the computer that runs the queue before you add `[[outside]]`: 0.1.0 refuses a `room.toml` that has it. Otherwise 0.1.0 and 0.2.0 work together.
 
 ## [0.1.0] - 2026-12-31
 
@@ -17,4 +21,5 @@ First release.
 - **Pick up where you left off.** Limit how long you wait, reconnect after a break and read output while a job runs.
 - **Watch the queue.** See why a job waits and compare what finished jobs asked for with what they used. Read status, history and output as JSON.
 
+[0.2.0]: https://github.com/ericboehs/bockbock/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ericboehs/bockbock/releases/tag/v0.1.0
