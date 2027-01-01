@@ -1,4 +1,5 @@
 mod caller;
+mod computers;
 mod files;
 mod folders;
 mod history;
@@ -110,6 +111,8 @@ history [--json] [--on NAME]      compare requests with measured use over the la
 files
 forget --on NAME [PATH]           discard warm folders for this worktree
 add NAME [--binary FILE]
+computers [--json]                list other computers, oldest first, without connecting
+remove NAME                       take a computer off the list without stopping jobs
 wait [--for DURATION] ID
 cancel ID
 --help | --version"
@@ -132,6 +135,9 @@ cancel ID
                 );
             }
         }
+        ("computers", []) => computers::show(false)?,
+        ("computers", [flag]) if flag == "--json" => computers::show(true)?,
+        ("remove", [host]) => computers::remove(host)?,
         ("add", [host]) => wire::add(host, env::current_exe()?)?,
         ("add", [host, flag, path]) if flag == "--binary" => wire::add(host, path.into())?,
         ("init-room", []) => {
@@ -234,12 +240,14 @@ cancel ID
             return Ok(Some(caller::run(opts, mask, false)?));
         }
         ("", _) => return Err("missing command; bock --help lists them".into()),
-        ("cancel" | "files" | "add" | "--version" | "--help" | "-h", _) => {
+        (
+            "cancel" | "files" | "add" | "computers" | "remove" | "--version" | "--help" | "-h",
+            _,
+        ) => {
             return Err(format!("{action}: wrong arguments; see bock --help").into());
         }
         _ => {
-            let commands =
-                "run, wait, cancel, status, output, history, pause, resume, files, forget, add";
+            let commands = "run, wait, cancel, status, output, history, pause, resume, files, forget, add, computers, remove";
             return Err(format!("unknown command {action:?}; try {commands} (bock --help)").into());
         }
     }

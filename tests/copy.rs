@@ -1,4 +1,6 @@
 mod common;
+#[path = "copy/computers.rs"]
+mod computers;
 #[path = "copy/forget.rs"]
 mod forget;
 use common::*;

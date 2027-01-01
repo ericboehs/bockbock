@@ -253,13 +253,19 @@ impl Store {
         }
         Ok(home)
     }
-    pub fn existing() -> Result<Option<Self>> {
+    pub fn existing_home() -> Result<Option<PathBuf>> {
         let home = Self::home()?;
         if !home.try_exists()? {
             return Ok(None);
         }
         directory(&home)?;
         local(&home)?;
+        Ok(Some(home))
+    }
+    pub fn existing() -> Result<Option<Self>> {
+        let Some(home) = Self::existing_home()? else {
+            return Ok(None);
+        };
         if !home.join("jobs").try_exists()? {
             return Ok(None);
         }

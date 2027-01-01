@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **List computers.** `bock computers` shows the computers you've added or sent jobs to. Use `--json` for scripts. `bock remove NAME` takes a name off the list without stopping jobs.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

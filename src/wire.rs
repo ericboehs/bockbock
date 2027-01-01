@@ -562,7 +562,18 @@ impl Session<'_> {
                     }
                     continue;
                 }
-                match serde_json::from_slice(&line).map_err(|_| "invalid frame")? {
+                let frame = serde_json::from_slice(&line).map_err(|_| "invalid frame")?;
+                if matches!(frame, Frame::Heartbeat(true) | Frame::Started)
+                    && self.req.run.take().is_some()
+                    && !self.req.probe
+                {
+                    self.req.remember_pending = true;
+                }
+                if self.req.remember_pending {
+                    self.req.remember_pending =
+                        !crate::computers::remember(host, crate::computers::Lock::Try);
+                }
+                match frame {
                     Frame::Need(missing) if uploading => {
                         let plan = self.req.run.as_ref().unwrap().plan.as_ref().unwrap();
                         let allowed = files::check(&plan.list, None)?;
@@ -661,7 +672,6 @@ impl Session<'_> {
                     Frame::Heartbeat(true) => {
                         // Only follow sends this. Even a buffered beat proves the job
                         // existed; after a long sleep it may already be forgotten.
-                        self.req.run = None;
                         uploading = false;
                         self.copying = false
                     }
@@ -759,6 +769,7 @@ mv -f "$t" bock'"#,
     if caller::resume(&id, false, None)?.code != 0 {
         return Err("job did not survive disconnect; check KillUserProcesses".into());
     }
+    crate::computers::remember(host, crate::computers::Lock::Wait);
     Ok(())
 }
 

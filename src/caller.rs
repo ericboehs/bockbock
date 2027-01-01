@@ -222,6 +222,8 @@ pub struct Request {
     pub announced: bool,
     #[serde(skip)]
     pub probe: bool,
+    #[serde(skip)]
+    pub remember_pending: bool,
     pub run: Option<Options>,
     pub status: Option<crate::status::Query>,
     #[serde(default)]
@@ -426,7 +428,14 @@ fn invoke(
             end.reason = format!("{id}: output failed: {e}; command exited ({code})");
             end.code = 76;
         }
-        if let Err(e) = s.lock().and_then(|_lock| store::save(&path, &call)) {
+        if let Err(e) = s.lock().and_then(|_lock| {
+            if req.remember_pending
+                && let Some(host) = &call.on
+            {
+                crate::computers::remember(host, crate::computers::Lock::Held);
+            }
+            store::save(&path, &call)
+        }) {
             let warning = format!("cannot save call {id}: {e}; wait may show output again");
             let _ = writeln!(io::stderr(), "bock: {}", crate::clean(&warning));
         }

@@ -31,6 +31,8 @@ bock run --for 9m ...
 bock wait --for 9m 7f3a9c2e
 bock run --on studio --bring build/report.xml ...
 bock add studio
+bock computers [--json]
+bock remove studio
 bock files
 bock forget --on studio [PATH]
 bock run ios-tests          named jobs in .bock.toml
@@ -83,6 +85,7 @@ Everything is in `$BOCK_HOME`, by default `$XDG_STATE_HOME/bock` or `~/.local/st
 | `jobs/ID/result.json` | exit code or reason. When it exists, the job is over and `output` is complete |
 | `history.jsonl` | one line per finished job: project, words, needs, waited, ran, measured use, how it ended. Never the command. The file grows without trimming; only the last 8 MiB are read |
 | `pause.json` | until when nothing new starts |
+| `computers.json` | other computers, in the order they joined. Writers take `lock` and replace the whole file atomically |
 | `calls/ID.json` | for `wait` and `cancel`: on which computer the job is, how much of its output was shown |
 | `folders/` | warm build folders |
 
@@ -347,6 +350,10 @@ First `bock` sends a list: path, size, checksum, whether it may be executed, or 
 **`front`** in `room.toml` is a command put in front of every job: `front = ["nice", "-n", "10"]` runs jobs at low priority. It is also how a computer can keep honouring an older lock or queue while moving to this one.
 
 **`bock add NAME`** puts the program into `~/.local/bin` there, writes a first `room.toml` if there is none, and runs a small job: wait for the start notice, cut the connection, come back, see that it went on. If the other computer has another system or processor, `--binary FILE` names the right program.
+
+**`bock computers`** lists one name per line, oldest first, without connecting. A successful `bock add` or the first confirmation that a computer accepted a `run` adds its name, exactly as given, once. An `on` in `.bock.toml` counts just like `--on`; `--here`, refused jobs, queries, `wait` and `cancel` never add names. `bock remove NAME` only takes that name off the local list (2 if unknown). Jobs keep running. The next accepted job there adds it at the end.
+
+`bock computers --json` prints one line, for example `{"version":1,"computers":[{"name":"studio"},{"name":"lab-2"}]}`. Within version 1 keys are only added. An empty list is `[]` under `computers` and succeeds. A broken list is an error for `computers`, not for a job. A caller that finds the lock busy tries again as it follows the job or when it saves the call, without waiting for the list.
 
 **Updating.** Two computers must have versions of `bock` that speak the same protocol; otherwise a call ends before anything is sent, and says so. Replace the program while the queue of that computer is empty and nobody is sending it a job (a call that is still copying isn't in the queue yet): a job that was started or waits with the old version may be reported as lost (76) once the new one writes something the old one can't read.
 

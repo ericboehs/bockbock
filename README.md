@@ -92,6 +92,9 @@ bock run --on studio --for 9m --bring build/report.xml -- make test
 `bock add studio` copies the local executable and checks that a job survives a disconnect.
 For a different OS or processor, use `bock add studio --binary FILE` with a build for that computer.
 
+`bock computers` lists the computers you've added or sent jobs to, without connecting.
+`bock remove studio` takes it off the list until you send it work again. Jobs keep running.
+
 **Check `bock files` before the first remote run.** It lists what would go without sending it.
 Names with hidden characters are shown escaped, one path per line.
 `--on studio` copies tracked files as they are on disk, including uncommitted edits,
