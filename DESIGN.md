@@ -117,9 +117,9 @@ If `room.toml` becomes smaller while jobs run, they finish. If a waiting job no 
 
 ### Work outside the queue
 
-A runner can start quietly and build later. Rather than guessing from load, `[[outside]]` charges a fixed amount per visible `Runner.Worker` outside this queue's process groups or per selected Linux system service, including startup and shutdown. It ignores idle listeners, zombies, exited services and duplicate service aliases. Choose disjoint sources. Names can collide, and permissions or containers can hide processes.
+A runner can start quietly and build later. Rather than guessing from load, `[[outside]]` charges a fixed amount per visible `Runner.Worker` outside this queue's process groups or per selected Linux system service, including startup and shutdown. It ignores idle listeners, zombies, exited services and duplicate service aliases. A room uses only one kind of source so a service and its worker can't count twice. Names can collide, and permissions or containers can hide processes.
 
-Only a head that could start looks, outside the lock, then checks the queue, pause, room and groups again. Status takes its own look. A failed source gives a warning, not a hold. Nothing is saved, stopped or reserved in advance: a short job or one starting just after the look can be missed. This changes free space, never the room used for ordering or refusing oversized jobs. Older `room.toml` readers reject `outside` as unknown.
+Only a head that could start looks, outside the lock, then checks the queue, pause and room again. It looks again if the running job numbers changed or the look is at least two seconds old. Arrivals and starts both advance the queue counter. If new arrivals don't explain every tick, even a job that already finished could have started, so it looks again. A keeper gives systemctl 250 ms on a separate thread and skips further probes while that thread finishes. Status takes its own look. A failed source gives a warning, not a hold. Nothing is saved, stopped or reserved in advance: a short job or one starting just after the look can be missed. This changes free space, never the room used for ordering or refusing oversized jobs. Older `room.toml` readers reject `outside` as unknown.
 
 ### Hours
 

@@ -215,7 +215,8 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
         let (now, room, pause) = s.snapshot(&week, store::wall())?;
         (locked.q, locked.held, now, room, week, pause)
     };
-    let outside = crate::outside::Snapshot::read(&week.outside, room, &crate::outside::groups(&q));
+    let outside =
+        crate::outside::Probe::default().read(&week.outside, room, &crate::outside::groups(&q));
     let things = &week.things;
     let line = q.waiting(room, things);
     let guesses = if json

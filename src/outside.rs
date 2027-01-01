@@ -41,6 +41,12 @@ pub fn validate(rules: &[Rule]) -> Result<()> {
         if r.cpu == Some(0) || r.mem_gb == Some(0) {
             return Err(error("cpu and mem_gb must be positive").into());
         }
+        if (github || r.github_actions.is_some()) && (!seen.is_empty() || r.systemd.is_some()) {
+            return Err(error(
+                "choose either github_actions = true or systemd for the whole file, not both",
+            )
+            .into());
+        }
         match (&r.github_actions, &r.systemd) {
             (Some(true), None) if !github => github = true,
             (Some(true), None) => return Err(error("github_actions already counted").into()),
@@ -83,23 +89,79 @@ pub fn groups(q: &Queue) -> BTreeSet<i32> {
         .collect()
 }
 
-impl Snapshot {
-    fn add(&mut self, name: &str, rule: &Rule, room: Room) {
-        let needs = Room {
-            cpu: rule.cpu.unwrap_or((room.cpu / 2).max(1)),
-            mem_gb: rule.mem_gb.unwrap_or((room.mem_gb / 2).max(1)),
-        };
-        self.used = self.used.plus(needs);
-        self.work.push(Work {
-            name: name.into(),
-            needs,
-        });
+pub struct Look {
+    taken: Duration,
+    counter: u64,
+    running: Vec<u64>,
+}
+impl Look {
+    pub fn new(q: &Queue, taken: Duration) -> Self {
+        Self {
+            taken,
+            counter: q.counter,
+            running: Self::numbers(q).collect(),
+        }
     }
-    pub fn read(rules: &[Rule], room: Room, own: &BTreeSet<i32>) -> Self {
-        let mut snapshot = Self::default();
+    fn numbers(q: &Queue) -> impl Iterator<Item = u64> {
+        q.jobs.iter().filter(|e| e.running).map(|e| e.arrival)
+    }
+    pub fn current(&self, q: &Queue, now: Duration) -> bool {
+        let arrivals = q.jobs.iter().filter(|e| e.arrival > self.counter).count();
+        now - self.taken < Duration::from_secs(2)
+            && Self::numbers(q).eq(self.running.iter().copied())
+            && q.counter.checked_sub(self.counter) == Some(arrivals as u64)
+    }
+}
+
+#[derive(Default)]
+pub struct Probe {
+    #[cfg(any(target_os = "linux", test))]
+    pending: Option<std::thread::JoinHandle<()>>,
+}
+impl Probe {
+    #[cfg(any(target_os = "linux", test))]
+    fn run(
+        &mut self,
+        mut command: std::process::Command,
+        reap: impl FnOnce(std::process::Child) + Send + 'static,
+    ) -> Result<String> {
+        if self.pending.as_ref().is_some_and(|t| !t.is_finished()) {
+            return Err("systemctl still pending".into());
+        }
         let end = Instant::now() + BUDGET;
-        if let Some(r) = rules.iter().find(|r| r.github_actions == Some(true)) {
-            match workers(end) {
+        let (started, receive) = std::sync::mpsc::sync_channel(0);
+        let (return_child, killed) = std::sync::mpsc::channel();
+        let launch = move || match started.send(command.spawn()) {
+            Err(std::sync::mpsc::SendError(Ok(mut child))) => {
+                let _ = child.kill();
+                reap(child);
+            }
+            Ok(()) => {
+                if let Ok(child) = killed.recv() {
+                    reap(child);
+                }
+            }
+            Err(_) => (),
+        };
+        self.pending = Some(std::thread::Builder::new().spawn(launch)?);
+        let mut child = receive.recv_timeout(end.saturating_duration_since(Instant::now()))??;
+        let result = read_reply(&mut child, end);
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = return_child.send(child);
+        } else {
+            self.pending = None;
+        }
+        result
+    }
+
+    pub fn read(&mut self, rules: &[Rule], room: Room, own: &BTreeSet<i32>) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        let Some(r) = rules.first() else {
+            return snapshot;
+        };
+        if r.github_actions == Some(true) {
+            match workers(Instant::now() + BUDGET) {
                 Ok(scan) => {
                     for group in scan.groups {
                         if !own.contains(&group) {
@@ -116,18 +178,20 @@ impl Snapshot {
                     .warnings
                     .push("GitHub Actions: cannot read processes".into()),
             }
-        }
-        let names: Vec<_> = rules
-            .iter()
-            .flat_map(|r| r.systemd.iter().flatten().map(String::as_str))
-            .collect();
-        if !names.is_empty() {
+        } else {
             #[cfg(target_os = "linux")]
-            match probe(std::path::Path::new("/usr/bin/systemctl"), &names, end) {
-                Ok(reply) => snapshot.services(rules, room, &reply),
-                Err(_) => snapshot
-                    .warnings
-                    .push("systemd: cannot read services".into()),
+            {
+                let names: Vec<_> = rules
+                    .iter()
+                    .flat_map(|r| r.systemd.iter().flatten().map(String::as_str))
+                    .collect();
+                let program = std::path::Path::new("/usr/bin/systemctl");
+                match self.run(systemctl(program, &names), reap) {
+                    Ok(reply) => snapshot.services(rules, room, &reply),
+                    Err(_) => snapshot
+                        .warnings
+                        .push("systemd: cannot read services".into()),
+                }
             }
             #[cfg(target_os = "macos")]
             snapshot
@@ -135,6 +199,20 @@ impl Snapshot {
                 .push("systemd: only available on Linux".into());
         }
         snapshot
+    }
+}
+
+impl Snapshot {
+    fn add(&mut self, name: &str, rule: &Rule, room: Room) {
+        let needs = Room {
+            cpu: rule.cpu.unwrap_or((room.cpu / 2).max(1)),
+            mem_gb: rule.mem_gb.unwrap_or((room.mem_gb / 2).max(1)),
+        };
+        self.used = self.used.plus(needs);
+        self.work.push(Work {
+            name: name.into(),
+            needs,
+        });
     }
     #[cfg(any(target_os = "linux", test))]
     fn services(&mut self, rules: &[Rule], room: Room, reply: &str) {
@@ -187,15 +265,15 @@ fn unit(block: &str) -> Result<(&str, bool)> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn probe(program: &std::path::Path, names: &[&str], end: Instant) -> Result<String> {
-    use std::{
-        io::Read,
-        process::{Command, Stdio},
-    };
-    if Instant::now() >= end {
-        return Err("systemctl timed out".into());
-    }
-    let mut child = Command::new(program)
+fn reap(mut child: std::process::Child) {
+    let _ = child.wait();
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn systemctl(program: &std::path::Path, names: &[&str]) -> std::process::Command {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(program);
+    command
         .env_clear()
         .args([
             "show",
@@ -208,42 +286,40 @@ fn probe(program: &std::path::Path, names: &[&str], end: Instant) -> Result<Stri
         .args(names)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let result = (|| -> Result<String> {
-        let mut pipe = child.stdout.take().unwrap();
-        rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK)?;
-        let mut bytes = Vec::new();
-        let mut buf = [0; 8192];
-        while Instant::now() < end {
-            match pipe.read(&mut buf) {
-                Ok(0) => {
-                    if let Some(status) = child.try_wait()? {
-                        if !status.success() {
-                            return Err("systemctl failed".into());
-                        }
-                        return Ok(String::from_utf8(bytes)?);
+        .stdout(Stdio::piped());
+    command
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_reply(child: &mut std::process::Child, end: Instant) -> Result<String> {
+    use std::io::Read;
+    let mut pipe = child.stdout.take().unwrap();
+    rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK)?;
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    while Instant::now() < end {
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                if let Some(status) = child.try_wait()? {
+                    if !status.success() {
+                        return Err("systemctl failed".into());
                     }
+                    return Ok(String::from_utf8(bytes)?);
                 }
-                Ok(n) => {
-                    if bytes.len() + n > 131072 {
-                        return Err("reply too large".into());
-                    }
-                    bytes.extend_from_slice(&buf[..n]);
-                    continue;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                Err(e) => return Err(e.into()),
             }
-            std::thread::sleep(Duration::from_millis(2));
+            Ok(n) => {
+                if bytes.len() + n > 131072 {
+                    return Err("reply too large".into());
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            Err(e) => return Err(e.into()),
         }
-        Err("systemctl timed out".into())
-    })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        std::thread::sleep(Duration::from_millis(2));
     }
-    result
+    Err("systemctl timed out".into())
 }
 
 #[derive(Default)]

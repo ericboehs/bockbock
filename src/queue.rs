@@ -293,6 +293,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     const FULL: Room = Room { cpu: 8, mem_gb: 8 };
     fn add(q: &mut Queue, project: &str, priority: Priority, cpu: u64) {
         q.counter += 1;
@@ -319,6 +320,41 @@ mod tests {
             command: None,
         });
     }
+    #[test]
+    fn outside_start_before_relock() {
+        let mut q = Queue::empty();
+        add(&mut q, "a", Priority::Normal, 5);
+        add(&mut q, "b", Priority::Now, 2);
+        let look = crate::outside::Look::new(&q, Duration::ZERO);
+        q.start(1, 1);
+        assert!(q.jobs[1].guard.is_none());
+        assert!(!look.current(&q, Duration::from_millis(1)));
+        let running = crate::outside::Look::new(&q, Duration::from_millis(1));
+        q.jobs[1].guard = Some(Identity { pid: 42, start: 1 });
+        assert!(running.current(&q, Duration::from_millis(2)));
+        q.jobs.pop();
+        assert!(!running.current(&q, Duration::from_millis(3)));
+    }
+
+    #[test]
+    fn outside_quick_job_before_relock() {
+        let mut q = Queue::empty();
+        let look = crate::outside::Look::new(&q, Duration::ZERO);
+        add(&mut q, "quick", Priority::Now, 2);
+        assert!(look.current(&q, Duration::from_millis(1)));
+        q.start(0, 1);
+        q.jobs.pop();
+        assert!(!look.current(&q, Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn outside_lock_delay() {
+        let q = Queue::empty();
+        let look = crate::outside::Look::new(&q, Duration::from_millis(500));
+        assert!(look.current(&q, Duration::from_millis(2499)));
+        assert!(!look.current(&q, Duration::from_millis(2500)));
+    }
+
     #[test]
     fn start_table() {
         use Priority::*;

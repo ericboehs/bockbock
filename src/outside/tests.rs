@@ -2,6 +2,13 @@ use super::*;
 use std::{fs, os::unix::fs::PermissionsExt};
 
 fn fake(script: &str) -> Result<String> {
+    with_fake(script, |command| Probe::default().run(command, reap))
+}
+
+fn with_fake(
+    script: &str,
+    run: impl FnOnce(std::process::Command) -> Result<String>,
+) -> Result<String> {
     let path = std::env::temp_dir().join(format!("probe-{}", crate::files::random()?));
     fs::create_dir(&path)?;
     let program = path.join("systemctl");
@@ -12,10 +19,43 @@ fn fake(script: &str) -> Result<String> {
         ),
     )?;
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
-    let result = probe(&program, &["example@one.service"], Instant::now() + BUDGET);
+    let result = run(systemctl(&program, &["example@one.service"]));
     fs::remove_dir_all(path)?;
     result
 }
+#[test]
+fn outside_mixed_rules() {
+    let worker: Rule = toml::from_str("github_actions=true").unwrap();
+    let unit: Rule = toml::from_str("systemd=['one.service']").unwrap();
+    for rules in [[worker.clone(), unit.clone()], [unit, worker]] {
+        let error = validate(&rules).unwrap_err().to_string();
+        assert!(error.contains("choose either github_actions = true or systemd"));
+        assert!(error.contains("whole file"));
+    }
+}
+
+#[test]
+fn outside_stuck_reap() {
+    let mut probe = Probe::default();
+    let (release, waiting) = std::sync::mpsc::channel();
+    let start = Instant::now();
+    let result = with_fake("exec sleep 5", |command| {
+        probe.run(command, move |mut child| {
+            use std::os::unix::process::ExitStatusExt;
+            let _ = waiting.recv_timeout(Duration::from_secs(3));
+            assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        })
+    });
+    assert_eq!(result.unwrap_err().to_string(), "systemctl timed out");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let again = with_fake("printf second", |command| probe.run(command, reap));
+    assert_eq!(again.unwrap_err().to_string(), "systemctl still pending");
+    release.send(()).unwrap();
+    probe.pending.take().unwrap().join().unwrap();
+    let ready = with_fake("printf ready", |command| probe.run(command, reap));
+    assert_eq!(ready.unwrap(), "ready");
+}
+
 #[test]
 fn outside_timeout() {
     let start = Instant::now();

@@ -174,7 +174,7 @@ mem_gb = 12
 ```
 
 Each visible `Runner.Worker` takes four processors and 12 GB until it exits. Idle listeners don't count.
-For checks in VMs on Linux, use `systemd = ["checks@one.service", "checks@two.service"]` **instead of** `github_actions = true` to count each running system service. Use separate entries for unrelated work. Leave out either number to use half the current room, rounded down but at least one.
+For checks in VMs on Linux, use `systemd = ["checks@one.service", "checks@two.service"]` **instead of** `github_actions = true` to count each running system service. Choose one kind for the whole file, or the same check could count twice. Leave out either number to use half the current room, rounded down but at least one.
 
 `bock status` lists outside work and warns if a source can't be read. An unreadable source counts as nothing.
 Detection comes **after** a check starts. Running jobs keep going, so leave spare room if a check must fit at once.

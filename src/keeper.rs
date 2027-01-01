@@ -98,6 +98,7 @@ impl Task<'_> {
         let mut last = clock();
         let mut cancelled = None;
         let mut sample = None;
+        let mut probe = crate::outside::Probe::default();
         loop {
             let previous = sample.take();
             let look = self.store.look();
@@ -130,18 +131,18 @@ impl Task<'_> {
                         && l.q.blocked(&self.job, room, things).is_none()
                     {
                         if !self.room.outside.is_empty() {
-                            let groups = crate::outside::groups(&l.q);
                             let rules = &self.room.outside;
-                            let Some((old, capacity, owned, used)) = previous else {
+                            let Some((old, capacity, look, used)) = previous else {
+                                let groups = crate::outside::groups(&l.q);
+                                let look = crate::outside::Look::new(&l.q, clock());
                                 drop(l);
-                                let used =
-                                    crate::outside::Snapshot::read(rules, room, &groups).used;
-                                sample = Some((rules.clone(), room, groups, used));
+                                let used = probe.read(rules, room, &groups).used;
+                                sample = Some((rules.clone(), room, look, used));
                                 continue;
                             };
                             if old != *rules
                                 || capacity != room
-                                || owned != groups
+                                || !look.current(&l.q, clock())
                                 || l.q.blocked_with(&self.job, room, things, used).is_some()
                             {
                                 drop(l);
