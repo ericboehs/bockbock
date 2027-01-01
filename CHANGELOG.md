@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Work outside the queue.** Set `[[outside]]` in `room.toml` to count GitHub Actions workers or Linux system services before starting jobs. `bock status` shows what it found and what it couldn't read.
+
 ## [0.1.0] - 2026-12-31
 
 First release.

@@ -105,15 +105,21 @@ mem_gb = 24    # memory for jobs
 
 Without the file, a computer gives three quarters of its processors and memory. This counts the host, not container or CPU set limits. Set smaller numbers in a container.
 
-A job starts when what it asks for fits in the room, minus what running jobs asked for. These are **declared needs, not measured load**:
+A job starts when what it asks for fits in the room, minus what running jobs asked for and any configured outside work it can see. These are **declared needs, not measured load**:
 
 - Load is a bad signal at the moment that matters. Builds start quietly, so five waiting jobs would all see an idle computer and start together.
 - Declared needs can be explained ("needs 6 processors, 3 are free"), tested and predicted.
-- The price: a wrong number hurts, and work outside the queue isn't seen. Leave space for that in `room.toml`. The needs aren't enforced either; a job finds its numbers in `BOCK_CPU` and `BOCK_MEM_GB` and should pass them on, for example as `make -j$BOCK_CPU`.
+- The price: a wrong number hurts, and unconfigured work outside the queue isn't seen. Leave space for that in `room.toml`. The needs aren't enforced either; a job finds its numbers in `BOCK_CPU` and `BOCK_MEM_GB` and should pass them on, for example as `make -j$BOCK_CPU`.
 
-`--alone` means nothing runs beside the job. It waits until nothing runs, and nothing starts until it is done.
+`--alone` waits for running jobs and visible outside work to finish. No queued job starts beside it, but outside work still can.
 
 If `room.toml` becomes smaller while jobs run, they finish. If a waiting job no longer fits at all, it ends with an error instead of blocking the line for ever.
+
+### Work outside the queue
+
+A runner can start quietly and build later. Rather than guessing from load, `[[outside]]` charges a fixed amount per visible `Runner.Worker` outside this queue's process groups or per selected Linux system service, including startup and shutdown. It ignores idle listeners, zombies, exited services and duplicate service aliases. Choose disjoint sources. Names can collide, and permissions or containers can hide processes.
+
+Only a head that could start looks, outside the lock, then checks the queue, pause, room and groups again. Status takes its own look. A failed source gives a warning, not a hold. Nothing is saved, stopped or reserved in advance: a short job or one starting just after the look can be missed. This changes free space, never the room used for ordering or refusing oversized jobs. Older `room.toml` readers reject `outside` as unknown.
 
 ### Hours
 
@@ -165,7 +171,7 @@ simulator = 3
 - A computer that has no such thing refuses the job. If `room.toml` takes the thing away while a job waits for it, the job ends with an error. If the count becomes smaller, running jobs keep their numbers.
 - What a job leaves behind in the thing, such as a simulator that still runs, is the business of the next job. `bock` stops processes, it doesn't clean up things.
 - Names consist of small letters, digits and `_`, begin with a letter, and have at most 30 characters. `job`, `cpu`, `mem_gb`, `home`, `ssh` and names that begin with `test_` are taken.
-- `bock` only knows its own jobs. A simulator started around it isn't seen.
+- Only queued jobs reserve named things. A simulator started around the queue isn't seen.
 
 ## Order
 
@@ -354,6 +360,9 @@ No rsync: macOS ships its own, which lacks options this needs, and comparing by 
 |---|---|
 | `version` | 1 |
 | `has`, `gives`, `used` | `cpu` and `mem_gb` of the computer, of its room at this hour, and what the running jobs together asked for |
+| `outside` | visible outside work, each with `name`, `cpu`, `mem_gb`, never a job number |
+| `available` | `gives` minus `used` and outside work, at least zero for each resource |
+| `outside_warnings` | short messages about incomplete or unavailable sources |
 | `things` | for each named thing: `gives` and `used` |
 | `paused_until` | only during a pause: when it ends, in seconds since 1970. `null` if `pause.json` can't be read, which counts as a pause until `bock resume`; `pause_error` then says why |
 | `running`, `waiting` | lists of jobs, the waiting ones in the order of the line |
@@ -372,7 +381,7 @@ Every job has `id`, `project`, `what`, `cpu`, `mem_gb`, `alone`, `priority` (`no
 
 **`program`** is only a name, 1 to 40 characters of `A-Z a-z 0-9 . _ + -`, starting with a letter or digit; never an argument, a path or the command line. `--program NAME` says it; a NAME that breaks this rule ends the call with 2, an empty one means none. Without the option `bock` takes the last path part of the command. For a wrapper it takes the program behind it: `env`, `nice`, `nohup`, `time`, `timeout`, `caffeinate`, `xcrun`, `npx`, `bundle exec`, `mise exec ... --`, and a shell with `-c` and a single simple command. When that isn't plain to see, for instance because of an option `bock` doesn't know, there is no `program`: better none than a wrong one, or part of an argument. A guess contains a letter, and a word with `=`, `:` or `@` in it is never one. It changes nothing about the job and isn't shown to people in `bock status`.
 
-**`starts_in_s`** is a guess. `bock` plays the queue forward by its own rule and lets every job take the median time of its kind (the same project and `what`) from the history, if at least three of that kind ended by themselves in the last 14 days. A job without such a median, one that already runs longer than it, or one that is held is taken as never ending. What can't start under these assumptions gets no guess; nor does anything during a pause, or after the next change of the room by the hour. New jobs, `--now` and whatever else delays a job aren't foreseen.
+**`starts_in_s`** is a guess. `bock` plays the queue forward by its own rule and lets every job take the median time of its kind (the same project and `what`) from the history, if at least three of that kind ended by themselves in the last 14 days. A job without such a median, one that already runs longer than it, or one that is held is taken as never ending. What can't start under these assumptions gets no guess; nor does anything during a pause, with visible outside work or a probe warning, or after the next change of the room by the hour. New jobs, `--now` and whatever else delays a job aren't foreseen.
 
 **`bock output [--json] [--tail BYTES] [--on NAME] ID`** gives the last bytes of what a job printed, 65536 if nothing else is said and at most 262144, also while it runs. ID is the whole number. It doesn't change what `bock wait` shows. Like `status`, it looks at the queue and can recover dead jobs, including killing a group it can identify. `--json` prints one line:
 
@@ -436,7 +445,7 @@ Beside `jobs` stands `recent`: the finished jobs themselves, newest first, at mo
 
 ## What it doesn't do
 
-No containers, pipelines, timers or "run B after A". No splitting of one build over several computers, no compiler cache, no users or permissions, no web page, no Windows. It doesn't pause or move running jobs and doesn't see work started around it.
+No containers, pipelines, timers or "run B after A". No splitting of one build over several computers, no compiler cache, no users or permissions, no web page, no Windows. It doesn't pause or move running jobs or control work started around it.
 
 | Instead of | because |
 |---|---|

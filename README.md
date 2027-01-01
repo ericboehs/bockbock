@@ -74,7 +74,7 @@ Put your command after `--`. By default it runs here, in the current folder.
 - `--cpu 2 --mem 4` asks for two processors and 4 GB of memory. Omit either to ask for half the current allowance for that resource, rounded down but at least one.
 - `--what tests` labels the job in status and history. `--project shop` sets whose turn it uses. Git worktrees normally share the main folder's name.
 - `--now` goes ahead of normal jobs. `--night` goes last, even in daylight. Neither interrupts running jobs.
-- `--alone` waits for other jobs to finish and runs by itself.
+- `--alone` waits for other jobs to finish and keeps other queued jobs from starting beside it.
 - `--limit 20m` stops the command after 20 minutes of running, not waiting. The default is one hour. Use `s`, `m` or `h`.
 
 ## Run on another computer
@@ -162,6 +162,25 @@ For your own scripts, `bock status --json` and `bock history --json` print the s
 and the history also lists the latest finished jobs. `--label TEXT` or the variable `BOCK_LABEL`
 marks a job there, for example with the session that started it.
 
+## Work outside the queue
+
+Share a computer with a self-hosted GitHub Actions runner? Add this to `room.toml`:
+
+```toml
+[[outside]]
+github_actions = true
+cpu = 4
+mem_gb = 12
+```
+
+Each visible `Runner.Worker` takes four processors and 12 GB until it exits. Idle listeners don't count.
+For checks in VMs on Linux, use `systemd = ["checks@one.service", "checks@two.service"]` **instead of** `github_actions = true` to count each running system service. Use separate entries for unrelated work. Leave out either number to use half the current room, rounded down but at least one.
+
+`bock status` lists outside work and warns if a source can't be read. An unreadable source counts as nothing.
+Detection comes **after** a check starts. Running jobs keep going, so leave spare room if a check must fit at once.
+If you control the launcher, it's better to reserve room first: `bock run --cpu 4 --mem 12 -- make check`.
+Older versions reject `[[outside]]` as an unknown field. Update the computer that runs the queue before adding it.
+
 ## Name a job
 
 Put `.bock.toml` at the root of your Git repository:
@@ -195,11 +214,11 @@ belongs to the command. Otherwise, for bock run:
 
 ## When not to use it
 
-- Each user account has its own queue. Accounts don't see each other's jobs.
+- Each user account has its own queue. Queues don't share job records.
 - Jobs run as the same user, with no protection from each other. Don't run untrusted code.
 - Job output has no size limit and can fill the disk. History grows too; `bock` reads only the last 8 MiB.
 - The default room doesn't account for container limits. Set `room.toml` to match them.
-- `bock` sees only jobs started through it in the same queue. CPU and memory requests are promises, not limits. Set your build's worker count accordingly.
+- By default `bock` sees only jobs started through it in the same queue. CPU and memory requests are promises, not limits. Set your build's worker count accordingly.
 - Keep versions in sync on all computers. Their protocol versions must match.
 - A secret in an ordinary project file **will travel with the file**. The filename filters don't inspect contents.
 
