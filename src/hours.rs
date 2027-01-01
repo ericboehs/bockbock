@@ -17,6 +17,7 @@ struct Hours {
 pub struct Week {
     rooms: Vec<Room>,
     pub things: Things,
+    pub outside: Vec<crate::outside::Rule>,
 }
 fn minute(s: &str) -> Result<usize> {
     if let [
@@ -68,7 +69,11 @@ impl Week {
             };
             apply().map_err(|e| format!("room.toml: hours entry {}: {e}", i + 1))?;
         }
-        Ok(Self { rooms, things })
+        Ok(Self {
+            rooms,
+            things,
+            outside: Vec::new(),
+        })
     }
     fn at(&self, m: usize) -> Room {
         self.rooms[m % self.rooms.len()]

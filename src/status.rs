@@ -215,9 +215,12 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
         let (now, room, pause) = s.snapshot(&week, store::wall())?;
         (locked.q, locked.held, now, room, week, pause)
     };
+    let outside = crate::outside::Snapshot::read(&week.outside, room, &crate::outside::groups(&q));
     let things = &week.things;
     let line = q.waiting(room, things);
     let guesses = if json
+        && outside.work.is_empty()
+        && outside.warnings.is_empty()
         && !line.is_empty()
         && pause == Ok(None)
         && let Ok(times) = crate::history::medians(s, now.as_secs())
@@ -238,12 +241,13 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
     let mut running = vec![];
     let mut waiting = vec![];
     let used = q.used();
+    let total = used.plus(outside.used);
 
     if !json {
         writeln!(
             out,
             "{} of {} processors, {} of {} GB in use\n",
-            used.cpu, room.cpu, used.mem_gb, room.mem_gb
+            total.cpu, room.cpu, total.mem_gb, room.mem_gb
         )?;
         match pause {
             Ok(Some(end)) => writeln!(
@@ -257,7 +261,17 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
         for (n, v) in totals.as_object().unwrap() {
             writeln!(out, "{n}: {} of {} in use", v["used"], v["gives"])?;
         }
-        if q.jobs.is_empty() {
+        for work in &outside.work {
+            writeln!(
+                out,
+                "outside  {}  {} cpu  {} GB",
+                work.name, work.needs.cpu, work.needs.mem_gb
+            )?;
+        }
+        for warning in &outside.warnings {
+            writeln!(out, "outside  {warning}")?;
+        }
+        if q.jobs.is_empty() && outside.work.is_empty() {
             writeln!(out, "Nothing runs, nothing waits.")?
         }
     }
@@ -286,7 +300,8 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
             let why = if !busy && pause != Ok(None) {
                 "paused".into()
             } else if i == 0 || busy {
-                q.blocked(j, room, things).unwrap_or_else(|| "ready".into())
+                q.blocked_with(j, room, things, outside.used)
+                    .unwrap_or_else(|| "ready".into())
             } else {
                 format!("waits for {}: {}", line[0].project, line[0].what)
             };
@@ -331,6 +346,9 @@ fn show(l: store::Locked<'_>, s: &Store, json: bool, out: &mut impl Write) -> Re
     }
     if json {
         let mut data = json!({"things":totals,"version":1,"has":process::capacity(),"gives":room,"used":used,"running":running,"waiting":waiting});
+        data["outside"] = json!(outside.work);
+        data["available"] = json!(room.remaining(total));
+        data["outside_warnings"] = json!(outside.warnings);
         match pause {
             Ok(Some(end)) => {
                 data["paused_until"] = json!(end.as_secs() + u64::from(end.subsec_nanos() != 0))

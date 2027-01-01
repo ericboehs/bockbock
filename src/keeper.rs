@@ -97,7 +97,9 @@ impl Task<'_> {
 
         let mut last = clock();
         let mut cancelled = None;
+        let mut sample = None;
         loop {
+            let previous = sample.take();
             let look = self.store.look();
             cancelled =
                 cancelled.or_else(|| self.stop_reason(&mut lease).unwrap_or(Some("cancelled")));
@@ -127,6 +129,26 @@ impl Task<'_> {
                         && l.q.waiting(room, things)[0].id == self.job.id
                         && l.q.blocked(&self.job, room, things).is_none()
                     {
+                        if !self.room.outside.is_empty() {
+                            let groups = crate::outside::groups(&l.q);
+                            let rules = &self.room.outside;
+                            let Some((old, capacity, owned, used)) = previous else {
+                                drop(l);
+                                let used =
+                                    crate::outside::Snapshot::read(rules, room, &groups).used;
+                                sample = Some((rules.clone(), room, groups, used));
+                                continue;
+                            };
+                            if old != *rules
+                                || capacity != room
+                                || owned != groups
+                                || l.q.blocked_with(&self.job, room, things, used).is_some()
+                            {
+                                drop(l);
+                                sleep(self.time.look);
+                                continue;
+                            }
+                        }
                         l.q.start(i, now.as_secs());
                         self.job = l.q.jobs[i].job.clone();
                         l.save()?;

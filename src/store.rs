@@ -215,6 +215,8 @@ pub struct Config {
     pub things: Things,
     #[serde(default)]
     hours: Vec<toml::Value>,
+    #[serde(default)]
+    outside: Vec<crate::outside::Rule>,
     cpu: Option<u64>,
     mem_gb: Option<u64>,
     #[serde(default)]
@@ -379,6 +381,7 @@ impl Store {
                     return Err(format!("room.toml: invalid thing {n} or count").into());
                 }
             }
+            crate::outside::validate(&config.outside)?;
             return Ok(config);
         }
         Ok(Config::default())
@@ -390,7 +393,9 @@ impl Store {
             cpu: c.cpu.unwrap_or((r.cpu * 3 / 4).max(1)),
             mem_gb: c.mem_gb.unwrap_or((r.mem_gb * 3 / 4).max(1)),
         };
-        crate::hours::Week::new(base, c.things, c.hours)
+        let mut week = crate::hours::Week::new(base, c.things, c.hours)?;
+        week.outside = c.outside;
+        Ok(week)
     }
     pub fn lock(&self) -> Result<Locked<'_>> {
         self.lock_with(file(&self.0.join("lock"))?)

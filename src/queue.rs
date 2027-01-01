@@ -12,7 +12,14 @@ impl Room {
         self.cpu <= room.cpu && self.mem_gb <= room.mem_gb
     }
 
-    fn remaining(self, used: Self) -> Self {
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            cpu: self.cpu.saturating_add(other.cpu),
+            mem_gb: self.mem_gb.saturating_add(other.mem_gb),
+        }
+    }
+
+    pub fn remaining(self, used: Self) -> Self {
         Self {
             cpu: self.cpu.saturating_sub(used.cpu),
             mem_gb: self.mem_gb.saturating_sub(used.mem_gb),
@@ -253,16 +260,25 @@ impl Queue {
     }
 
     pub fn blocked(&self, first: &Job, room: Room, things: &Things) -> Option<String> {
+        self.blocked_with(first, room, things, Room::default())
+    }
+    pub fn blocked_with(
+        &self,
+        first: &Job,
+        room: Room,
+        things: &Things,
+        outside: Room,
+    ) -> Option<String> {
         if let Some(reason) = self.busy(first, room, things) {
             return Some(reason);
         }
-        if first.alone && self.running().next().is_some() {
+        if first.alone && (outside.cpu > 0 || self.running().next().is_some()) {
             return Some("runs alone, waits until nothing runs".into());
         }
         if let Some(j) = self.running().find(|j| j.alone) {
             return Some(format!("{}: {} runs alone", j.project, j.what));
         }
-        let free = room.remaining(self.used());
+        let free = room.remaining(self.used()).remaining(outside);
         let Room { cpu, mem_gb } = first.needs;
         if cpu > free.cpu {
             Some(format!("needs {cpu} processors, {} are free", free.cpu))

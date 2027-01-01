@@ -4,6 +4,7 @@ mod folders;
 mod history;
 mod hours;
 mod keeper;
+mod outside;
 mod process;
 mod queue;
 mod status;
