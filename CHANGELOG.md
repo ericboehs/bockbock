@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.0] - 2026-12-31
+
+First release.
 
 ### Added
 
@@ -10,3 +12,5 @@
 - **Work over ssh.** Check which files will go, run from a copy of your checkout and bring results back. Reuse the build folder or forget it.
 - **Pick up where you left off.** Limit how long you wait, reconnect after a break and read output while a job runs.
 - **Watch the queue.** See why a job waits and compare what finished jobs asked for with what they used. Read status, history and output as JSON.
+
+[0.1.0]: https://github.com/ericboehs/bockbock/releases/tag/v0.1.0

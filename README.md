@@ -44,6 +44,18 @@ cargo install --locked --path .
 ```
 
 By default, Cargo puts `bock` in `~/.cargo/bin`. Make sure that's on your `PATH`.
+
+Without Rust, take a ready-made build from the [releases page](https://github.com/ericboehs/bockbock/releases).
+For a Mac with Apple silicon:
+
+```sh
+curl -fL https://github.com/ericboehs/bockbock/releases/download/v0.1.0/bock-v0.1.0-aarch64-apple-darwin.tar.gz | tar xz
+mkdir -p ~/.local/bin
+mv bock-v0.1.0-aarch64-apple-darwin/bock ~/.local/bin/
+```
+
+The Mac builds aren't notarized, so macOS may block one you download with a browser. `curl` avoids that.
+
 There's no service to start. To copy work to another computer, you need Git and SSH.
 `bock add` installs `bock` in `~/.local/bin` there.
 
